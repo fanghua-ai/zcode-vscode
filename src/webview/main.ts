@@ -1,5 +1,5 @@
 import { cacheDraftPreview, forgetDraftPreview, cacheImageThumbnail } from "../draftImagePreview";
-import { errorGuidance } from "../errorGuidance";
+import { errorGuidance, type RecoveryStage, type ErrorGuidance } from "../errorGuidance";
 import { lucideIcon } from "../lucideIcons";
 import { fileMentions, type MentionChoice } from "./fileMentions";
 import { renderMessageImages, clearMessageThumbnailLoads, renderDraftImages, imageThumbnail, showImagePreview, closeImagePreview, showDraftPreview, refreshImageLabels, CLOSE, type ImageTarget } from "./imageAttachments";
@@ -303,7 +303,7 @@ let completionRevealRaf = 0;
 let holdStreams = false;
 let sessionConnected = false;
 let workspaceRequired: false | "folder" | "path" = false;
-let lastSetup: { reason: string; hint: string; picker: PickerModel[]; planUnavailable: boolean } | null = null;
+let lastSetup: { reason: string; hint: string; picker: PickerModel[]; planUnavailable: boolean; stage: RecoveryStage } | null = null;
 let viewGen = 0;
 let runningSessions = new Set<string>();
 let turnWorkStarted = 0;
@@ -1057,7 +1057,9 @@ function beginStartupWait(phase: string, waitedSeconds = 0): void {
   if (!startupWait || startupWait.key !== phase) {
     clearStartupWait();
     startupWait = { key: phase, startedAt };
-  } else startupWait.startedAt = startedAt;
+  } else if (waitedSeconds > 0) {
+    startupWait.startedAt = Math.min(startupWait.startedAt, startedAt);
+  }
   const paint = () => {
     if (!startupWait) return;
     showStartupWait(startupWait.key, Math.floor((Date.now() - startupWait.startedAt) / 1000));
@@ -1162,6 +1164,7 @@ function formatTokens(n: number): string {
 }
 
 type UsageQuotaLine = {
+  startBucket?: import("../credentials").StartQuotaBucket;
   label: string;
   remainingPercent?: number;
   usedPercent?: number;
@@ -1374,15 +1377,30 @@ function compactReset(value?:number, dateOnly=false): string {
   return `↻ ${same ? "" : `${date.getMonth()+1}/${date.getDate()} `}${clock}`;
 }
 
+let bucketBoundaryTimer: number | undefined;
 function renderUsagePanel(): void {
+  window.clearTimeout(bucketBoundaryTimer);
   const msg = currentUsage ?? {};
-  const quota = (msg.quota ?? []).filter(row =>
+  const startFamily = /^(?:account|builtin):(bigmodel|zai)-start-plan$/.exec(currentSessionModel?.providerId ?? "")?.[1];
+  const now = Date.now();
+  let nextBoundary = Infinity;
+  const quota = (msg.quota ?? []).filter(row => {
+    const bucket = row.startBucket;
+    if (!bucket) return true;
+    if (bucket.family !== startFamily) return false;
+    const serverNow = now + bucket.clockOffset;
+    for (const time of [bucket.startsAt, bucket.endsAt]) {
+      if (time && time > serverNow) nextBoundary = Math.min(nextBoundary, time - serverNow);
+    }
+    return !bucket.endsAt || bucket.endsAt > serverNow;
+  }).filter(row =>
     Number.isFinite(row.remainingPercent) ||
     (Number.isFinite(row.remainingCount) && row.remainingCount! >= 0) ||
     (Number.isFinite(row.nextResetTime) && row.nextResetTime! > 0) ||
     (typeof row.currency === "string" && /^[A-Z]{3}$/.test(row.currency) && Number.isFinite(row.remainingAmount) && row.remainingAmount! >= 0) ||
     (Array.isArray(row.metrics) && row.metrics.some(isUsageQuotaMetric))
   );
+  if (nextBoundary <= 2147483647) bucketBoundaryTimer = window.setTimeout(renderUsagePanel, nextBoundary);
   const hasContext = typeof msg.max === "number" && Number.isFinite(msg.max) && msg.max > 0 &&
     typeof msg.used === "number" && Number.isFinite(msg.used) && msg.used >= 0;
   const ratio = hasContext ? Math.max(0, Math.min(1, msg.used! / msg.max!)) : 0;
@@ -1428,6 +1446,9 @@ function renderUsagePanel(): void {
         row.nextResetTime ? t("重置时间：{0}", { 0: formatReset(row.nextResetTime) }) : "",
       ];
     const detail = tipLines([
+      ...(row.startBucket ? [row.startBucket.planName,
+        row.startBucket.startsAt && row.startBucket.startsAt > now + row.startBucket.clockOffset
+          ? t("生效时间：{0}", { 0: formatReset(row.startBucket.startsAt) }) : undefined] : []),
       ...detailLines,
       ...(Array.isArray(row.metrics) ? row.metrics.filter(isUsageQuotaMetric).map(formatUsageMetricLine) : []),
     ]);
@@ -1446,14 +1467,22 @@ function renderUsagePanel(): void {
   const quotaBrief = (row?: UsageQuotaLine) => row && typeof row.currency === "string" && /^[A-Z]{3}$/.test(row.currency) && Number.isFinite(row.remainingAmount)
     ? formatMoney(row.remainingAmount!, row.currency)
     : compactReset(row?.nextResetTime);
-  const fiveHourUsed = quotaUsed(fiveHour);
+  const modelKey = currentSessionModel?.modelId.toLowerCase().replace(/_/g, "-");
+  const buckets = quota.filter(row => row.startBucket?.models.some(id => id.toLowerCase().replace(/_/g, "-") === modelKey)
+    && (!row.startBucket.startsAt || row.startBucket.startsAt <= now + row.startBucket.clockOffset));
+  const ringRow = startFamily ? (buckets.length === 1 ? buckets[0] : undefined) : fiveHour;
+  const multiple = buckets.length > 1;
+  fiveHourRing.querySelector("text")!.textContent = multiple ? String(buckets.length) : "";
+  const fiveHourUsed = quotaUsed(ringRow);
   const fiveHourRatio = typeof fiveHourUsed === "number" ? fiveHourUsed / 100 : 0;
   fiveHourValue.style.strokeDasharray = String(circumference);
   fiveHourValue.style.strokeDashoffset = String(circumference * (1 - fiveHourRatio));
   fiveHourRing.classList.toggle("hot", fiveHourRatio >= .9);
   fiveHourRing.classList.toggle("warn", fiveHourRatio >= .75 && fiveHourRatio < .9);
-  const fiveHourQuotaTip = fiveHour ? quotaDetails.get(fiveHour)! : "";
-  fiveHourRingTip.toggleAttribute("hidden", fiveHourUsed === undefined);
+  const fiveHourQuotaTip = buckets.length
+    ? [currentSessionModel!.modelId, ...buckets.map(row => quotaDetails.get(row))].join("\n\n")
+    : ringRow ? quotaDetails.get(ringRow)! : "";
+  fiveHourRingTip.toggleAttribute("hidden", !multiple && fiveHourUsed === undefined);
   paintUsageCell(document.getElementById("usage-context")!, t("上下文"), hasContext ? percent : undefined, contextHover, hasContext ? compactContext(msg.used!, msg.max!) : "");
   for (let index = 0; index < displayQuota.length; index++) {
     const row = displayQuota[index];
@@ -1476,7 +1505,9 @@ function renderUsagePanel(): void {
       ? formatMoney(row.remainingAmount!, row.currency)
       : metricOnly && firstMetric ? formatUsageMetricValue(firstMetric) : brief;
     const countValue = countOnly ? row.remainingCount!.toLocaleString(getUiLanguage()) : mainValue;
-    paintUsageCell(cell, label, quotaUsed(row), quotaDetails.get(row) ?? "", brief, displayMode, countValue, !amountOnly || !!metricBrief);
+    const sourceLabel = row.startBucket?.planName && quota.some(other => other !== row && other.label === row.label)
+      ? label + " · " + row.startBucket.planName : label;
+    paintUsageCell(cell, sourceLabel, quotaUsed(row), quotaDetails.get(row) ?? "", brief, displayMode, countValue, !amountOnly || !!metricBrief);
   }
   for (const id of ["usage-five-hour", "usage-weekly"]) {
     const cell = document.getElementById(id)!;
@@ -1523,7 +1554,7 @@ function refreshEmptyGreeting(): void {
 
 function reopenSetup(): void {
   if (!lastSetup || setupEl.classList.contains("open") || overlayMode === "setup-models") return;
-  showSetup(lastSetup.reason, lastSetup.hint, lastSetup.picker, lastSetup.planUnavailable);
+  showSetup(lastSetup.reason, lastSetup.hint, lastSetup.picker, lastSetup.planUnavailable, lastSetup.stage);
 }
 
 function syncConnAction(): void {
@@ -2135,8 +2166,7 @@ function toggleAllTurns(): void {
   });
 }
 
-function errorActions(text: string, allowRetryLast: boolean): Array<{ act: string; label: string }> {
-  const guidance = errorGuidance(text);
+function errorActions(guidance: ErrorGuidance, allowRetryLast: boolean): Array<{ act: string; label: string }> {
   const actions: Array<{ act:string; label:string }> = [{ act: guidance.action, label: guidance.label }];
   if (allowRetryLast && sentQuestions().at(-1)) actions.push({ act: "retryLast", label: "重试" });
   if (guidance.action !== "retry") actions.push({ act: "retry", label: guidance.category === "model" || guidance.category === "general" ? "重新读取登录" : "重新连接" });
@@ -2144,7 +2174,7 @@ function errorActions(text: string, allowRetryLast: boolean): Array<{ act: strin
   return actions;
 }
 
-function addErrorMessage(text: string, rejectedDraft?: ComposerDraft, allowRetryLast = true): void {
+function addErrorMessage(text: string, rejectedDraft?: ComposerDraft, allowRetryLast = true, guidance = errorGuidance(text)): void {
   const question = sentQuestions().at(-1);
   const ownerSessionId = currentSessionId;
   const ownerViewGen = viewGen;
@@ -2156,8 +2186,7 @@ function addErrorMessage(text: string, rejectedDraft?: ComposerDraft, allowRetry
   const el = document.createElement("div");
   el.className = "message error";
   el.dataset.sessionId = ownerSessionId;
-  const guidance = errorGuidance(text);
-  const actions = errorActions(text, allowRetryLast)
+  const actions = errorActions(guidance, allowRetryLast)
     .map(
       (a) =>
         `<button type="button" data-act="${escapeText(a.act)}" ${uiLabelAttributes(a.label)}>${escapeText(t(a.label))}</button>`
@@ -5972,14 +6001,14 @@ function selectSetupModel(model: PickerModel): void {
   post({ type: "selectModel", providerId: model.providerId, modelId: model.modelId, restart: true });
 }
 
-function showSetup(reason: string, hint: string, picker: PickerModel[], planUnavailable = false): void {
+function showSetup(reason: string, hint: string, picker: PickerModel[], planUnavailable = false, stage: RecoveryStage = "login"): void {
   if (overlayMode === "setup-models") closeOverlay({ dismissSetup: true });
-  lastSetup = { reason, hint, picker: picker.slice(), planUnavailable };
+  lastSetup = { reason, hint, picker: picker.slice(), planUnavailable, stage };
   workspaceRequired = false;
   setupEl.classList.add("open");
   syncConnAction();
   const apiModels = setupApiModels(picker);
-  const guidance = errorGuidance(reason || hint);
+  const guidance = errorGuidance(reason || hint, stage);
   setUiLabel(setupTitle, planUnavailable ? "当前套餐不可用" : guidance.title);
   setUiLabel(setupHint, planUnavailable
     ? apiModels.length
@@ -5988,7 +6017,7 @@ function showSetup(reason: string, hint: string, picker: PickerModel[], planUnav
     : guidance.hint);
   const recovery = document.getElementById("setup-recovery")!;
   const actions = [["retry", "重新读取登录"], ["copyDiagnostics", "复制诊断信息"], ["showLog", "打开日志"], ["community", "社区提问"]];
-  if (apiModels.length) actions.unshift(["useApiKey", "使用 API Key"]);
+  if (apiModels.length) actions.splice(planUnavailable ? 0 : 1, 0, ["useApiKey", "使用 API Key"]);
   recovery.innerHTML = `<details class="error-details"><summary ${uiLabelAttributes("错误详情")}>${t("错误详情")}</summary><pre>${escapeText([reason,hint].filter(Boolean).join("\n"))}</pre></details>
     <div class="err-actions">${actions.map(([act,label])=>`<button type="button" data-act="${act}" ${uiLabelAttributes(label)}>${t(label)}</button>`).join("")}</div>`;
   recovery.querySelectorAll<HTMLButtonElement>("button").forEach(button => button.addEventListener("click",()=>{
@@ -7416,21 +7445,23 @@ function fileUri(fsPath: string): string {
   const absolute = slash.startsWith("/") ? slash : `/${slash}`;
   return `file://${absolute.split("/").map(encodeURIComponent).join("/")}`;
 }
-const mentions = fileMentions(input, document.getElementById("composer")!, () => draftSessionId,
+const mentions = fileMentions(input, document.getElementById("composer")!, composerDraftKey,
   (requestId,text,sessionId) => post({type:"searchWorkspaceFiles",requestId,text,sessionId}),
   () => referenceSessions,
   (choice: MentionChoice,sessionId) => {
-    if (sessionId !== draftSessionId || holdStreams) return;
+    if (sessionId !== composerDraftKey() || (holdStreams && !startupWait)) return false;
     if (choice.kind === "session") {
+      if (!sessionConnected) return false;
       addExplicitSessionReference(choice.session);
       return;
     }
     const file = choice.file;
     if (/\.(png|jpe?g|webp|gif)$/i.test(file.path)) {
+      if (!attachmentInputReady()) return false;
       post({ type: "attachFileUris", sessionId, uris: [fileUri(file.path)], maxImages: Math.max(0, IMAGE_MAX_COUNT - imageDrafts.length) });
       return;
     }
-    addExplicitChip(file);
+    return addExplicitChip(file);
   });
 
 let slashCommands: Array<{ name: string; description: string; inputHint: string }> = [];
@@ -8825,8 +8856,11 @@ window.addEventListener("message", (event) => {
       const nextCurrentModel = msg.current?.providerId && msg.current?.modelId
         ? { providerId: msg.current.providerId, modelId: msg.current.modelId }
         : undefined;
-      if (!sameSessionModel(currentSessionModel, nextCurrentModel)) sessionThoughtOptions = [];
-      currentSessionModel = nextCurrentModel;
+      if (!sameSessionModel(currentSessionModel, nextCurrentModel)) {
+        sessionThoughtOptions = [];
+        currentSessionModel = nextCurrentModel;
+        renderUsagePanel();
+      }
       currentModelLabel = msg.current
         ? `${msg.current.providerId}/${msg.current.modelId}`
         : "";
@@ -8845,8 +8879,9 @@ window.addEventListener("message", (event) => {
     case "new_session_defaults":
       newSessionDefaults = msg.defaults && typeof msg.defaults === "object" ? msg.defaults : {};
       defaultModelChoices = Array.isArray(msg.models) ? msg.models : models;
-      if (msg.currentModel?.providerId && msg.currentModel?.modelId) {
+      if (msg.currentModel?.providerId && msg.currentModel?.modelId && !sameSessionModel(currentSessionModel, msg.currentModel)) {
         currentSessionModel = { providerId: msg.currentModel.providerId, modelId: msg.currentModel.modelId };
+        renderUsagePanel();
       }
       renderNewSessionSettings();
       break;
@@ -8856,7 +8891,7 @@ window.addEventListener("message", (event) => {
       workspaceRequired = false;
       clearStartupWait();
       setStatus("warn", msg.planUnavailable ? t("当前套餐不可用") : msg.reason || t("Setup needed"));
-      showSetup(msg.reason || t("Setup needed"), msg.hint || "", msg.picker || [], msg.planUnavailable === true);
+      showSetup(msg.reason || t("Setup needed"), msg.hint || "", msg.picker || [], msg.planUnavailable === true, msg.recoveryStage);
       updateComposerActions();
       if (!messagesEl.querySelector(".message")) emptyState();
       break;
@@ -8986,9 +9021,11 @@ window.addEventListener("message", (event) => {
       settleReplyFooters();
       {
         const text = msg.message || t("Session error");
-        setStatus("error", t(errorGuidance(text).title));
-        announce(t(errorGuidance(text).title));
-        addErrorMessage(text, undefined, !msg.failedCreate && !msg.failedSwitchTo);
+        const stage = msg.recoveryStage ?? (msg.failedCreate ? "create" : msg.failedSwitchTo ? "restore" : undefined);
+        const guidance = errorGuidance(text, stage);
+        setStatus("error", t(guidance.title));
+        announce(t(guidance.title));
+        addErrorMessage(text, undefined, !msg.failedCreate && !msg.failedSwitchTo, guidance);
       }
       break;
     case "copied":
@@ -9158,6 +9195,15 @@ window.addEventListener("message", (event) => {
       addUserInputCard(msg);
       break;
     case "editorContext": break; // Context is now always explicitly selected.
+    case "addContextText":
+      if (typeof msg.text === "string") {
+        input.value = input.value ? input.value + "\n\n" + msg.text : msg.text;
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+        input.dispatchEvent(new Event("input"));
+        showToast(t("已附加到对话"));
+      }
+      break;
     case "addChip":
       if (msg.chip && addExplicitChip(msg.chip)) {
         input.focus();

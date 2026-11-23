@@ -354,6 +354,7 @@ export interface ZCodeClientOptions {
   resolveProviderAuth?: typeof resolveProviderRequestAuth;
   readQuotaPlan?: typeof readPlanSelection;
   fetchPlanQuota?: typeof fetchPlanQuota;
+  startPlanAccess?: () => Parameters<typeof fetchPlanQuota>[2];
   fetchProviderQuota?: (providerId: string) => Promise<QuotaLine[] | null>;
   rememberedModel?: (sessionId: string) =>
     | { providerId: string; modelId: string }
@@ -920,6 +921,7 @@ export class ZCodeClient {
     const accountSync = this.syncAccountProviders();
     if (opts?.createNew) {
       await accountSync;
+      if (!(await this.startupLoginAllowsAttach())) return;
       await this.createSession(true, opts.newSessionDefaults, opts.requiredModel);
       return;
     }
@@ -928,6 +930,12 @@ export class ZCodeClient {
     } finally {
       await accountSync;
     }
+  }
+
+  private async startupLoginAllowsAttach(): Promise<boolean> {
+    if (!this.opts.pendingLogin) return !this.disposed;
+    const resolved = await this.opts.pendingLogin;
+    return !this.disposed && resolved.ok && !!resolved.runtime;
   }
 
   private async openStartupSession(opts?: {
@@ -946,11 +954,19 @@ export class ZCodeClient {
       if (this.startupError) throw this.startupError;
       logWarn("session/list failed during startup", e);
     }
+    // The list can load in parallel, but the session must not become usable
+    // before the selected account or Start Plan has been validated.
+    if (!(await this.startupLoginAllowsAttach())) return;
     if (!listed) {
-      if (opts?.resumeSessionId) {
+      const sessionId = opts?.chooseResume
+        ? opts.chooseResume([], new Set())
+        : opts?.resumeSessionId;
+      if (sessionId) {
         try {
-          logInfo("Resuming remembered session", opts.resumeSessionId);
-          await this.resumeSession(opts.resumeSessionId, undefined, ZCodeClient.startupResumeTimeoutMs);
+          logInfo("Resuming remembered session", sessionId);
+          // The list just failed. Resume can use the remembered model and
+          // recover the rest of the metadata from the session snapshot.
+          await this.resumeSession(sessionId, { sessionId, title: "" }, ZCodeClient.startupResumeTimeoutMs);
           return;
         } catch (e) {
           if (this.startupError) throw this.startupError;
@@ -2890,6 +2906,7 @@ export class ZCodeClient {
 
   private async refreshPlanQuota(): Promise<void> {
     if (this.disposed || !this.viewVisible) return;
+    const startPlanAccess = this.opts.startPlanAccess?.();
     const request = ++this.quotaRequest;
     const isCurrent = this.sessionScope();
     const model = this.sessionModel;
@@ -2933,7 +2950,7 @@ export class ZCodeClient {
     }
     try {
       const readPlan = this.opts.fetchPlanQuota ?? fetchPlanQuota;
-      const quota = await readPlan(plan, this.desktopAppVersion);
+      const quota = await readPlan(plan, this.desktopAppVersion, startPlanAccess);
       if (!this.viewVisible || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) return;
       this.lastPlanQuota = quota;
       this.lastQuota = quota;

@@ -2,7 +2,7 @@
   "name": "zcode-desktop-chat",
   "displayName": "ZCode Chat",
   "description": "在 VS Code 右侧边栏里和 ZCode 智能体对话，复用桌面端的登录、模型和会话。Chat with the ZCode agent in the VS Code secondary side bar using the desktop app's account, models, and sessions.",
-  "version": "2.2.8",
+  "version": "2.2.9",
   "publisher": "fanghua",
   "author": "fanghua",
   "license": "MIT",
@@ -144,9 +144,89 @@
       {
         "command": "zcode.setQuotaApiKey",
         "title": "%command.setQuotaApiKey.title%"
+      },
+      {
+        "command": "zcode.addTerminalSelection",
+        "title": "%command.addTerminalSelection.title%",
+        "enablement": "terminalTextSelected"
+      },
+      {
+        "command": "zcode.addTerminalSelection.zh-CN",
+        "title": "ZCode: 把终端选区加入对话",
+        "enablement": "terminalTextSelected"
+      },
+      {
+        "command": "zcode.addTerminalSelection.zh-TW",
+        "title": "ZCode: 將終端機選取內容加入對話",
+        "enablement": "terminalTextSelected"
+      },
+      {
+        "command": "zcode.addTerminalSelection.en",
+        "title": "ZCode: Add Terminal Selection to Chat",
+        "enablement": "terminalTextSelected"
+      },
+      {
+        "command": "zcode.addProblems",
+        "title": "%command.addProblems.title%"
+      },
+      {
+        "command": "zcode.addProblems.zh-CN",
+        "title": "ZCode: 把问题加入对话"
+      },
+      {
+        "command": "zcode.addProblems.zh-TW",
+        "title": "ZCode: 將問題加入對話"
+      },
+      {
+        "command": "zcode.addProblems.en",
+        "title": "ZCode: Add Problems to Chat"
       }
     ],
     "menus": {
+      "terminal/context": [
+        {
+          "command": "zcode.addTerminalSelection",
+          "when": "terminalTextSelected && config.zcode.language == auto",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addTerminalSelection.zh-CN",
+          "when": "terminalTextSelected && config.zcode.language == zh-CN",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addTerminalSelection.zh-TW",
+          "when": "terminalTextSelected && config.zcode.language == zh-TW",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addTerminalSelection.en",
+          "when": "terminalTextSelected && config.zcode.language == en",
+          "group": "zcode"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "zcode.addProblems",
+          "when": "view == workbench.panel.markers.view && config.zcode.language == auto",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addProblems.zh-CN",
+          "when": "view == workbench.panel.markers.view && config.zcode.language == zh-CN",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addProblems.zh-TW",
+          "when": "view == workbench.panel.markers.view && config.zcode.language == zh-TW",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addProblems.en",
+          "when": "view == workbench.panel.markers.view && config.zcode.language == en",
+          "group": "zcode"
+        }
+      ],
       "explorer/context": [
         {
           "command": "zcode.addExplorerFiles",
@@ -258,6 +338,38 @@
         },
         {
           "command": "zcode.addExplorerFiles.en",
+          "when": "config.zcode.language == en"
+        },
+        {
+          "command": "zcode.addTerminalSelection",
+          "when": "terminalTextSelected && config.zcode.language == auto"
+        },
+        {
+          "command": "zcode.addTerminalSelection.zh-CN",
+          "when": "terminalTextSelected && config.zcode.language == zh-CN"
+        },
+        {
+          "command": "zcode.addTerminalSelection.zh-TW",
+          "when": "terminalTextSelected && config.zcode.language == zh-TW"
+        },
+        {
+          "command": "zcode.addTerminalSelection.en",
+          "when": "terminalTextSelected && config.zcode.language == en"
+        },
+        {
+          "command": "zcode.addProblems",
+          "when": "config.zcode.language == auto"
+        },
+        {
+          "command": "zcode.addProblems.zh-CN",
+          "when": "config.zcode.language == zh-CN"
+        },
+        {
+          "command": "zcode.addProblems.zh-TW",
+          "when": "config.zcode.language == zh-TW"
+        },
+        {
+          "command": "zcode.addProblems.en",
           "when": "config.zcode.language == en"
         }
       ]

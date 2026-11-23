@@ -39,7 +39,22 @@ test("common diagnostics map to actionable recovery instead of log-only errors",
   assert.equal(errorGuidance("会话同步失败：401 Unauthorized").category,"login");
   assert.equal(errorGuidance("Session sync failed: ZCode error -32602: Invalid params").category,"compatibility");
   assert.notEqual(errorGuidance("Model API returned invalid params").category,"compatibility");
-  assert.match(errorGuidance('ZCode error -32602: Invalid params').hint,/参数有误/);
+  assert.match(errorGuidance('ZCode error -32602: Invalid params').hint,/回退到之前可用的桌面端版本/);
+});
+test("unknown failures retain their operation; known causes take precedence", () => {
+  for (const stage of ["login", "create", "restore", "startup"] as const) {
+    const guidance = errorGuidance("opaque backend failure", stage);
+    assert.equal(guidance.category, stage);
+    for (const key of [guidance.title, guidance.hint]) {
+      assert.notEqual(translate(key, "en"), key);
+      assert.ok(traditionalMessages[key]);
+    }
+    assert.match(errorGuidance("ZCode error -32601: Unknown method", stage).hint, /如果最近升级.*回退/);
+    for (const cause of ["401 Unauthorized", "ECONNRESET", "余额不足", "No available model", "opaque backend failure"]) {
+      assert.doesNotMatch(errorGuidance(cause, stage).hint, /回退/);
+    }
+  }
+  assert.match(errorGuidance("ZCODE_CREDENTIAL_FORMAT_UNSUPPORTED").hint, /如果最近升级.*回退/);
 });
 test("all recovery labels and instructions are translated without translating diagnostics",()=>{
   for(const [source] of cases){const guidance=errorGuidance(source);for(const key of [guidance.title,guidance.hint,guidance.label]){

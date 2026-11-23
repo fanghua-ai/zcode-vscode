@@ -336,6 +336,18 @@ test("spawn overlaps the plan exchange only when an access token is already stor
   }), false);
 });
 
+test("Start Plan can start in parallel with a valid desktop JWT alone", () => {
+  const settings = {
+    ...teamSettings,
+    providerFamilyConnectionSelections: { bigmodel: { kind: "start-plan" as const } },
+  };
+  const credentials = { "oauth:active_provider": "bigmodel", zcodejwttoken: "TEST-JWT" };
+  assert.equal(localLoginCanOverlapSpawn({ settings, credentials }), true);
+  assert.equal(localLoginCanOverlapSpawn({ settings, credentials, preferredProviderId: "account:bigmodel-start-plan" }), true);
+  assert.equal(localLoginCanOverlapSpawn({ settings, credentials: { ...credentials, "oauth:active_provider": "zai" } }), false);
+  assert.equal(localLoginCanOverlapSpawn({ settings: teamSettings, credentials }), false);
+});
+
 test("desktop inventory keeps its last verified state during failed reads and recovers on the next save", async () => {
   const fs = require("node:fs") as typeof import("node:fs");
   const os = require("node:os") as typeof import("node:os");

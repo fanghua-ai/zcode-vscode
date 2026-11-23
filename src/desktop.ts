@@ -22,7 +22,10 @@ import {
   readV2Settings,
   tryPlanOAuth,
   checkStartPlanAccess,
+  createStartupStartPlanCheck,
   readStartPlanAuth,
+  startPlanAuthFromCredentials,
+  readCredentials,
   hasPersonalCodingPlan,
   planAuthErrorDetails,
   zcodeDir,
@@ -537,11 +540,20 @@ export function localLoginCanOverlapSpawn(opts?: {
   const explicit = opts?.preferredProviderId
     || parseModelOverride(opts?.modelOverride ?? "")?.providerId
     || "";
+  const plan = readPlanSelection(settings);
   const family = explicit
     ? (isAccountPlanProvider(explicit) || explicit.startsWith("account:") ? familyOfProvider(explicit) : undefined)
-    : readPlanSelection(settings)?.family;
-  if (explicit && !family) return false;
-  return !!family && hasPlanOAuthToken(family, credentials);
+    : plan?.family;
+  if (!family) return false;
+  if (explicit ? isStartPlanProvider(explicit) : plan?.kind === "start-plan") {
+    try {
+      const stored = credentials === undefined ? readCredentials() : credentials;
+      return !!stored && !!startPlanAuthFromCredentials(family, stored);
+    } catch {
+      return false;
+    }
+  }
+  return hasPlanOAuthToken(family, credentials);
 }
 
 function oauthTarget(
@@ -1124,6 +1136,26 @@ export async function isSessionModelAvailable(model: { providerId: string; model
   return managed || readV2Config()?.provider?.[model.providerId]?.enabled !== false;
 }
 
+type RuntimePlanChecks = {
+  startPlanAccess?: typeof checkStartPlanAccess;
+  personalPlanEntitlement?: typeof hasPersonalCodingPlan;
+};
+
+export function createStartupPlanChecks(): Required<RuntimePlanChecks> {
+  const confirmed = new Map<PlanFamily, { apiKey: string; until: number }>();
+  return {
+    startPlanAccess: createStartupStartPlanCheck(),
+    async personalPlanEntitlement(family, apiKey) {
+      const cached = confirmed.get(family);
+      if (cached?.apiKey === apiKey && Date.now() < cached.until) return true;
+      confirmed.delete(family);
+      const entitled = await hasPersonalCodingPlan(family, apiKey);
+      if (entitled === true) confirmed.set(family, { apiKey, until: Date.now() + 5_000 });
+      return entitled;
+    },
+  };
+}
+
 export async function resolveRuntime(opts?: {
   appVersion?: string | null;
   modelOverride?: string;
@@ -1131,7 +1163,7 @@ export async function resolveRuntime(opts?: {
   preferredModelId?: string;
   /** Existing sessions must never silently resolve an unavailable model to another provider/model. */
   strictPreferredProvider?: boolean;
-}): Promise<ResolveResult> {
+} & RuntimePlanChecks): Promise<ResolveResult> {
   const [config, settings, shortcutState] = await Promise.all([
     readRuntimeConfig(),
     readV2SettingsWithRetry(),
@@ -1266,7 +1298,7 @@ export async function resolveRuntime(opts?: {
     if (kind === "start-plan") {
       try {
         exchangedLogin = true;
-        const access = await checkStartPlanAccess(family, opts?.appVersion);
+        const access = await (opts?.startPlanAccess ?? checkStartPlanAccess)(family, opts?.appVersion);
         if (access === "unavailable") {
           unavailablePlans.add(planKey);
           return null;
@@ -1300,7 +1332,7 @@ export async function resolveRuntime(opts?: {
       // Keep a resolved personal credential when the subscription service
       // cannot confirm entitlement. The model endpoint still enforces access.
       try {
-        const personalPlanAbsent = (await hasPersonalCodingPlan(family, apiKey)) === false;
+        const personalPlanAbsent = (await (opts?.personalPlanEntitlement ?? hasPersonalCodingPlan)(family, apiKey)) === false;
         if (personalPlanAbsent) unavailablePlans.add(planKey);
         return !personalPlanAbsent;
       }
@@ -1503,12 +1535,13 @@ export async function resolveRuntime(opts?: {
 export async function resolveRuntimeForSession(model: {
   providerId: string;
   modelId: string;
-}, appVersion?: string | null): Promise<ResolvedRuntime | null | false> {
+}, appVersion?: string | null, checks?: RuntimePlanChecks): Promise<ResolvedRuntime | null | false> {
   const resolved = await resolveRuntime({
     preferredProviderId: model.providerId,
     preferredModelId: model.modelId,
     strictPreferredProvider: true,
     appVersion,
+    ...checks,
   });
   // A verified entitlement denial is as definitive as a disabled registry
   // entry. Reserve null for checks that could not establish availability.

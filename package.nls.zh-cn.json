@@ -1,4 +1,6 @@
 {
+  "command.addProblems.title": "ZCode: 把问题加入对话",
+  "command.addTerminalSelection.title": "ZCode: 把终端选区加入对话",
   "command.addExplorerFiles.title": "ZCode: 把文件加入对话",
   "diagnostics.exportHelp": "复制或导出诊断信息时会自动脱敏；完成后请自行再检查一遍。",
   "command.showChromeSettings.title": "ZCode: 打开显示设置",

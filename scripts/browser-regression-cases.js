@@ -618,7 +618,14 @@
   const disabled={...deepseek,modelId:'disabled-model',disabledReason:'Disabled'};
   const personal={providerId:'account:bigmodel-individual-coding-plan',providerName:'Personal',modelId:'GLM-5.3',hasKey:true};
   const picker=[deepseek,custom,disabled,personal];
+  emit({type:'setup',reason:'opaque backend failure',picker,recoveryStage:'create'});
+  check(document.getElementById('setup-title').textContent==='未能创建新会话','API-key recovery lost the creation stage');
+  emit({type:'setup',reason:'ZCode error -32601: Unknown method',picker,recoveryStage:'create'});
+  check(document.getElementById('setup-hint').textContent.includes('回退到之前可用的桌面端版本'),'protocol error during creation hid the compatibility advice');
+  emit({type:'setup',reason:'Original plan check',picker});
+  check(document.querySelector('#setup-recovery button').dataset.act==='retry'&&document.getElementById('setup-title').textContent==='无法完成桌面端登录检查','inconclusive sign-in check must prioritize retry');
   emit({type:'setup',reason:'Original plan check',planUnavailable:true,picker});
+  check(document.querySelector('#setup-recovery button').dataset.act==='useApiKey','confirmed entitlement failure should prioritize the available key');
   const setup=document.getElementById('setup'), overlay=document.getElementById('overlay');
   const useKey=()=>setup.querySelector('[data-act="useApiKey"]');
   check(setup.querySelector('#setup-title').textContent==='当前套餐不可用','confirmed plan failure was shown as a login error');
@@ -1536,7 +1543,40 @@ $\htmlStyle{position:fixed}{denied}$`;
  });
  await test('composer actions share size and vertical alignment',()=>{reset();emit({type:'status',sessionId:'A',status:'running'});type('SIZE_TEST');const rects=['insert-now-btn','send-btn','stop-btn','context-meter','model-chip','mode-chip','thought-chip'].map(id=>document.getElementById(id).getBoundingClientRect());check(rects.every(r=>r.height===28),'composer control height differs');check(rects.slice(0,3).every(r=>r.width===28),'action button size differs');check(rects.every(r=>Math.abs(r.top-rects[0].top)<=1),'composer controls are misaligned');});
  await test('context ring and usage bar share warning thresholds and clear stale warnings',()=>{reset();const meter=document.getElementById('context-meter');const ring=meter.querySelector('.context-ring');const five=meter.querySelector('.five-hour-ring');const cell=document.getElementById('usage-context');for(const [used,warm,hot] of [[80,true,false],[95,false,true],[20,false,false]]){emit({type:'context_usage',used,max:100});check(ring.classList.contains('warn')===warm&&cell.classList.contains('warm')===warm,'ring and bar warning disagree');check(ring.classList.contains('hot')===hot&&cell.classList.contains('hot')===hot,'ring and bar critical state disagree');}emit({type:'context_usage',used:50,max:100,quota:[{label:'5 小时',remainingPercent:5,usedPercent:95}]});check(five.classList.contains('hot')&&!ring.classList.contains('hot')&&!ring.classList.contains('warn'),'five-hour ring thresholds diverge');emit({type:'context_usage'});check(!ring.classList.contains('warn')&&!ring.classList.contains('hot'),'unknown context retained warning');check(!five.classList.contains('warn')&&!five.classList.contains('hot'),'stale five-hour warning retained');});
- await test('five-hour ring never borrows the first non-five-hour quota bucket',()=>{reset();const ring=document.querySelector('.five-hour-ring');const tip=document.getElementById('five-hour-ring-tip');emit({type:'context_usage',used:1,max:100,quota:[{label:'每周',remainingPercent:5,usedPercent:95},{label:'DeepSeek',remainingAmount:2,currency:'CNY'}]});check(tip.hidden,'ring appeared without a five-hour percentage bucket');check(!ring.classList.contains('hot')&&!ring.classList.contains('warn'),'non-five-hour quota colored the ring');emit({type:'context_usage',used:1,max:100,quota:[{label:'每周',remainingPercent:100,usedPercent:0},{label:'5 小时',remainingPercent:5,usedPercent:95}]});check(!tip.hidden&&ring.classList.contains('hot'),'ring did not use the explicit five-hour bucket');});
+ await test('terminal output and diagnostics append to the current draft without sending',()=>{
+  reset();
+  type('Explain this failure');
+  const input=document.getElementById('input');
+  const terminal='Terminal selection\n````text\noutput with ```\n````';
+  const diagnostic='VS Code problems\n```text\nsrc/app.ts:2:3 [Error ts 2322] Type mismatch\n```';
+  emit({type:'addContextText',text:terminal});
+  emit({type:'addContextText',text:diagnostic});
+  const expected=['Explain this failure',terminal,diagnostic].join('\n\n');
+  check(input.value===expected&&input.selectionStart===expected.length,'context was not appended intact');
+  check(!window.sent.some(message=>message.type==='send'),'context insertion sent the draft');
+  check(JSON.stringify(window.savedState.composerDrafts).includes('Type mismatch'),'context was not persisted with the draft');
+ });
+ await test('Start Plan ring follows the confirmed family, model and active quota periods',()=>{
+  reset();
+  const select=(modelId,providerId='account:bigmodel-start-plan')=>emit({type:'models',current:{providerId,modelId},available:[]});
+  const tip=document.getElementById('five-hour-ring-tip'), count=tip.querySelector('text');
+  for(const version of ['5.3','5.4']){
+   const full='GLM-'+version, flash=full+'-Flash';
+   const bucket=(id,label,pct,range={})=>({label,remainingPercent:pct,startBucket:{family:'bigmodel',models:[id.toLowerCase()],clockOffset:0,...range}});
+   const day=bucket(flash,'Daily',8), other=bucket(full,'Standard',60), night=bucket(flash,'Night',85);
+   select(flash);
+   emit({type:'context_usage',quota:[other,day,night]});
+   check(!tip.hidden&&count.textContent==='2'&&tip.title.includes('Night')&&tip.title.includes('Daily')&&!tip.title.includes('Standard'),'overlapping buckets should show both Flash balances');
+   select(full);
+   check(!tip.hidden&&!count.textContent&&tip.title.includes('Standard')&&!tip.title.includes('Daily'),'model switch retained Flash balances');
+   select(flash,'builtin:bigmodel-start-plan');
+   emit({type:'context_usage',quota:[day,bucket(flash,'Upcoming',80,{startsAt:Date.now()+60000}),bucket(flash,'Expired',12,{endsAt:Date.now()-1})]});
+   check(!count.textContent&&tip.title.includes('Daily')&&!tip.title.includes('Upcoming')&&tip.querySelector('svg').classList.contains('hot'),'single current bucket did not drive percentage ring');
+   select(flash,'account:zai-start-plan');
+   check(tip.hidden,'another family inherited the cached daily quota');
+  }
+ });
+ await test('five-hour ring never borrows the first non-five-hour quota bucket',()=>{reset();emit({type:'models',current:{providerId:'account:bigmodel-team-coding-plan',modelId:'GLM-5.3'},available:[]});const ring=document.querySelector('.five-hour-ring');const tip=document.getElementById('five-hour-ring-tip');emit({type:'context_usage',used:1,max:100,quota:[{label:'每周',remainingPercent:5,usedPercent:95},{label:'DeepSeek',remainingAmount:2,currency:'CNY'}]});check(tip.hidden,'ring appeared without a five-hour percentage bucket');check(!ring.classList.contains('hot')&&!ring.classList.contains('warn'),'non-five-hour quota colored the ring');emit({type:'context_usage',used:1,max:100,quota:[{label:'每周',remainingPercent:100,usedPercent:0},{label:'5 小时',remainingPercent:5,usedPercent:95}]});check(!tip.hidden&&ring.classList.contains('hot'),'ring did not use the explicit five-hour bucket');});
  await test('toolbar keyboard focus remains inside its clipping container',()=>{reset();emit({type:'models',current:{providerId:'vendor',modelId:'GLM-5.3'}});const root=document.documentElement;const names=['--vscode-foreground','--vscode-textLink-foreground'];const prev=names.map(n=>root.style.getPropertyValue(n));try{root.style.setProperty(names[0],'#333333');root.style.setProperty(names[1],'#006ab1');const model=document.getElementById('model-chip');model.focus();const style=getComputedStyle(model);check(model.matches(':focus-visible')&&style.outlineStyle!=='none','keyboard focus indicator missing');const rect=model.getBoundingClientRect();const parent=model.parentElement.getBoundingClientRect();const spread=parseFloat(style.outlineWidth)+parseFloat(style.outlineOffset);check(rect.top-spread>=parent.top-.1&&rect.bottom+spread<=parent.bottom+.1,'toolbar clips keyboard focus outline');}finally{names.forEach((n,i)=>prev[i]?root.style.setProperty(n,prev[i]):root.style.removeProperty(n));}});
  await test('model picker keeps keyboard focus on the same model when its catalog refreshes',()=>{
   reset();
@@ -3296,6 +3336,23 @@ $\htmlStyle{position:fixed}{denied}$`;
   check(document.getElementById('thought-chip').getAttribute('aria-label').includes('Low')||document.getElementById('thought-chip').getAttribute('aria-label').includes('低'),'reasoning rollback did not restore the confirmed choice');
   document.getElementById('plan-indicator').click();const request=sent.filter(item=>item.type==='setMode').at(-1);check(request?.mode==='build'&&request.sessionId==='A'&&request.viewGen===gen,'leaving plan used an unconfirmed permission or lost ownership');
  });
+await test('startup allows a file reference before sending is enabled',async()=>{
+ reset('startup-source');
+ emit({type:'status',status:'connecting',phase:'restoring'});
+ const input=document.getElementById('input');
+ const button=document.getElementById('send-btn');
+ input.focus();type('Review @startup');
+ input.setSelectionRange(input.value.length,input.value.length);
+ input.dispatchEvent(new Event('input'));
+ await new Promise(resolve=>setTimeout(resolve,150));
+ const request=sent.filter(message=>message.type==='searchWorkspaceFiles').at(-1);
+ check(request?.text==='startup'&&button.disabled,'startup did not let the user search with sending disabled');
+ emit({type:'workspace_files',requestId:request.requestId,sessionId:request.sessionId,files:[{relPath:'startup.ts',path:'/test/startup.ts'}]});
+ document.querySelector('#file-mentions [role="option"]').click();
+ check(document.querySelector('#attachments').textContent.includes('startup.ts')&&button.disabled,'startup did not retain the selected file');
+ emit({type:'session_ready',sessionId:'startup-source',viewGen:gen});
+ check(!button.disabled&&input.value.startsWith('Review')&&document.querySelector('#attachments').textContent.includes('startup.ts'),'ready lost the draft reference');
+});
 await test('startup status separates service startup from restoring the last chat',async()=>{
  reset();emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
  const label=document.getElementById('conn-label');

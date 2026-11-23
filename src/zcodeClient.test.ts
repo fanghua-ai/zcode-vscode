@@ -50,6 +50,7 @@ interface Internals {
   applyNewSessionDefaults: (defaults: NewSessionDefaults) => Promise<void>;
   setModel: (providerId: string, modelId: string) => Promise<void>;
   openStartupSession: (opts?: {
+    resumeSessionId?: string;
     chooseResume?: (listed: import("./zcodeClient").SessionSummary[], rejected: ReadonlySet<string>) => string | undefined;
   }) => Promise<void>;
 }
@@ -534,6 +535,27 @@ test("startup follows the filtered choice and does not resume a stale first row"
   assert.deepEqual(resumed, []);
   assert.equal(created, 1);
   assert.equal(state.sessionId, "NEW");
+});
+
+test("startup list failure resumes an eligible remembered chat without listing again", async t => {
+  const { client, state } = fixture();
+  t.after(() => client.dispose());
+  const calls: string[] = [];
+  client.listSessions = async () => {
+    calls.push("list");
+    throw new Error("list unavailable");
+  };
+  state.sendRequest = async (method) => {
+    calls.push(method);
+    throw new Error("simulated resume failure");
+  };
+  state.createSession = async () => { calls.push("create"); };
+  await state.openStartupSession({ resumeSessionId: "REMEMBERED", chooseResume: () => "REMEMBERED" });
+  assert.deepEqual(calls, ["list", "session/resume", "create"]);
+
+  calls.length = 0;
+  await state.openStartupSession({ resumeSessionId: "ARCHIVED", chooseResume: () => undefined });
+  assert.deepEqual(calls, ["list", "create"]);
 });
 
 test("rapid switches are serialized and the last requested session wins", async () => {
@@ -1727,6 +1749,28 @@ test("session attach waits for the in-flight desktop login before exchanging aga
   assert.equal(finished, true);
   assert.equal(calls, 0);
   client.dispose();
+});
+
+test("overlapped startup lists chats before login but does not resume after denial", async () => {
+  const login = deferred<{ ok: false; picker: [] }>();
+  const client = new ZCodeClient({ binaryPath: "/unused", workspacePath: "/test", pendingLogin: login.promise, onEvent: () => {} });
+  const state = client as unknown as {
+    openStartupSession: (options: { resumeSessionId: string }) => Promise<void>;
+    listSessions: () => Promise<Array<{ sessionId: string }>>;
+  };
+  let listed = false;
+  state.listSessions = async () => { listed = true; return [{ sessionId: "REMEMBERED" }]; };
+  client.resumeSession = async () => { assert.fail("resume started before Start Plan access was confirmed"); };
+  try {
+    const opening = state.openStartupSession({ resumeSessionId: "REMEMBERED" });
+    await tick();
+    assert.ok(listed, "the list waited on login");
+    login.resolve({ ok: false, picker: [] });
+    await opening;
+    assert.equal(client.currentSessionId, null);
+  } finally {
+    client.dispose();
+  }
 });
 
 test("a new session created during the overlapped startup login is configured from that login", async () => {

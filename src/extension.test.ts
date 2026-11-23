@@ -11,7 +11,7 @@ import { readConfiguredProviderApiKey } from "./credentials";
 import { SendStatusUnknownError, ZCodeClient } from "./zcodeClient";
 import { StartupTiming } from "./startupTiming";
 import type { AvailableModel } from "./zcodeClient";
-import { Uri, setTestLanguage, setTestFiles, workspace, window as testWindow, commands, recoveryCalls, recoveryNotices, setInformationChoice, configUpdates, resetConfigValues, setConfigInspection } from "./testSupport/vscode";
+import { Uri, env as testEnv, setTestLanguage, setTestFiles, workspace, window as testWindow, commands, recoveryCalls, recoveryNotices, setInformationChoice, configUpdates, resetConfigValues, setConfigInspection } from "./testSupport/vscode";
 import { DiffDocuments } from "./diffDocuments";
 
 function deferred() {
@@ -120,6 +120,23 @@ test("Explorer files wait for the composer and preserve unsaved text in a multi-
     { path: a, relPath: "a.ts" },
     { path: b, relPath: "b.ts", snapshot: "", languageId: "typescript" },
   ]);
+});
+
+test("terminal command without a selection preserves non-text clipboard formats", async t => {
+  const f = fixture();
+  t.after(f.dispose);
+  // An image-only clipboard reads as empty text. Any writeText would destroy it.
+  Object.defineProperty(testWindow, "activeTerminal", { configurable: true, value: {} });
+  Object.defineProperty(testEnv.clipboard, "readText", { configurable: true, value: async () => "" });
+  t.after(() => {
+    Reflect.deleteProperty(testWindow, "activeTerminal");
+    Reflect.deleteProperty(testEnv.clipboard, "readText");
+  });
+  const writes = t.mock.method(testEnv.clipboard, "writeText");
+  await f.provider.insertTerminalSelection();
+  assert.equal(writes.mock.callCount(), 0);
+  assert.equal(recoveryCalls.at(-1)?.command, "workbench.action.terminal.copySelection");
+  assert.equal(f.posted.some(msg => msg.type === "addContextText"), false);
 });
 
 test("Markdown file links open workspace images and reject stale or escaping paths", async () => {
@@ -1036,6 +1053,22 @@ test("session refresh distinguishes a failed first load from a stale list", asyn
   archivedOnly.dispose();
   activeOnly.dispose();
   moved.dispose();
+});
+
+test("the composer receives local context while backend startup is pending", async () => {
+  const f = fixture();
+  const startup = deferred();
+  Object.assign(f.state, {
+    starting: startup.promise,
+    pendingContextText: ["terminal output"],
+    pushSessionState: async () => {},
+  });
+  Object.assign(f.state.client, { refreshSkillCatalog() {}, refreshSubagentCatalog() {} });
+  const ready = f.state.onWebviewMessage({ type: "ready" });
+  assert.ok(f.posted.some(message => message.type === "addContextText" && message.text === "terminal output"));
+  assert.ok(!f.posted.some(message => message.type === "session_ready"));
+  startup.resolve();
+  await ready;
 });
 
 test("startup status names the phase and reports a long wait without technical details", () => {

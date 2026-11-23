@@ -1,5 +1,27 @@
 # 更新日志 / Changelog
 
+## 2.2.9 — 2026-11-23
+
+### 中文
+- 启动时会话列表读取失败后，恢复上次会话前会跳过重复查询，减少超时等待。
+- 个人 Coding Plan 在同次启动恢复会话时复用已确认的订阅资格，减少一次重复查询。
+- Start Plan 登录验证可与服务启动并行，同次启动会复用刚验证过的额度响应，减少重复请求。
+- 等待连接或恢复会话时，可先用 `@` 添加普通文件引用；从编辑器、终端和「问题」面板加入的内容也会立即进入草稿。
+- 可把终端选中的输出和「问题」面板里的诊断加入对话草稿。
+- Start Plan 的额度圆圈随当前模型切换；同一模型有多份有效额度时显示份数，悬停可分别查看。
+- 登录设置遇到问题时优先提供重新读取登录；确认套餐不可用时，优先提供已配置的 API Key。
+- 新建和恢复会话失败时提示对应操作。遇到协议或凭据格式不兼容，会提示检查扩展更新；若最近升级过桌面端，可考虑暂时回退。
+
+### English
+- If the startup session list fails to load, recovery can reopen the previous chat without a second list request.
+- Individual Coding Plan reuses confirmed subscription eligibility when restoring a chat during the same startup.
+- Start Plan validation can overlap service startup, and the initial quota response can be reused during the same startup.
+- Add file references with `@` while connecting or restoring a chat. Context added from the editor, terminal, and Problems panel appears in the draft during startup.
+- Add selected terminal output and diagnostics from the Problems panel to the chat draft.
+- The Start Plan quota ring follows the selected model. When several allowances apply, it shows their count with individual balances on hover.
+- Sign-in recovery prioritizes reloading desktop credentials. When the plan is confirmed unavailable, a configured API key is offered first.
+- Chat creation and restore errors identify the failed operation. Protocol or credential format errors suggest checking for an extension update and, if the desktop app was recently upgraded, temporarily returning to a working desktop version.
+
 ## 2.2.8 — 2026-11-20
 
 ### 中文

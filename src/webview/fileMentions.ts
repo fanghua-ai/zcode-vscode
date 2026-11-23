@@ -13,7 +13,7 @@ export function fileMentions(
   owner: () => string,
   request: (id: string, query: string, sessionId: string) => void,
   getSessions: () => SessionReference[],
-  choose: (choice: MentionChoice, sessionId: string) => void,
+  choose: (choice: MentionChoice, sessionId: string) => boolean | void,
 ) {
   const popup = document.createElement("div");
   popup.id = "file-mentions";
@@ -86,8 +86,11 @@ export function fileMentions(
       close();
       return;
     }
-    input.setRangeText("", active.start, active.end, "end");
-    choose(choice, active.sessionId);
+    if (choose(choice, active.sessionId) === false) {
+      close();
+      return;
+    }
+    input.setRangeText("", now.start, now.end, "end");
     close();
     input.dispatchEvent(new Event("input"));
     input.focus();

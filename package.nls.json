@@ -1,4 +1,6 @@
 {
+  "command.addProblems.title": "ZCode: Add Problems to Chat",
+  "command.addTerminalSelection.title": "ZCode: Add Terminal Selection to Chat",
   "command.addExplorerFiles.title": "ZCode: Add to Chat",
   "diagnostics.exportHelp": "Copied or exported diagnostics are automatically redacted. Please review them again before sharing.",
   "command.showChromeSettings.title": "ZCode: Open display settings",

@@ -2,10 +2,11 @@
 export const COMMUNITY_URL = "https://marketplace.visualstudio.com/items?itemName=fanghua.zcode-desktop-chat#qna";
 export type RecoveryAction = "pickModel" | "retry" | "binaryPath" | "nodePath";
 export interface ErrorGuidance { category: string; title: string; hint: string; action: RecoveryAction; label: string }
-export function errorGuidance(message: string): ErrorGuidance {
+export type RecoveryStage = "login" | "create" | "restore" | "startup";
+export function errorGuidance(message: string, stage?: RecoveryStage): ErrorGuidance {
   if (message === "ZCODE_CREDENTIAL_FORMAT_UNSUPPORTED") return {
     category: "compatibility", title: "当前扩展不支持此 ZCode 凭据格式", action: "retry", label: "重新读取登录",
-    hint: "请核对 ZCode 桌面端和扩展版本，并更新扩展后重试。仍有问题时，请复制诊断信息并反馈。",
+    hint: "请更新扩展后重新读取登录。如果最近升级了 ZCode 桌面端且仍无法读取凭据，可考虑暂时回退到之前可用的桌面端版本。",
   };
   if (message === "ZCODE_CREDENTIAL_KEYCHAIN_UNAVAILABLE") return {
     category: "login", title: "无法读取 ZCode 系统钥匙串凭据", action: "retry", label: "重新读取登录",
@@ -14,7 +15,7 @@ export function errorGuidance(message: string): ErrorGuidance {
   // Explicit RPC schema failures take precedence over field names such as apiKey or quota.
   if (/\bZCode error -3260[12]\b|unrecognized key|method not found|unknown method|schema mismatch|协议.*不匹配|版本.*不支持/i.test(message)) return {
     category:"compatibility", title:"当前版本可能不支持这项操作", action:"retry", label:"重新连接",
-    hint:"ZCode 服务端未识别这项请求，或请求参数不符合要求。桌面端升级可能改变 app-server 协议，也可能是扩展发送的参数有误。请核对桌面端与扩展版本后重新连接。仍有问题时，请复制诊断信息并反馈。",
+    hint:"ZCode 服务端未识别这项请求，或请求参数不符合要求。请核对桌面端与扩展版本，更新扩展后重试。如果最近升级了 ZCode 桌面端且问题仍在，可考虑暂时回退到之前可用的桌面端版本。",
   };
   if (/zcode\.nodePath|Node\.js.*(?:not found|无法|不存在)|node runtime|spawn.*node.*ENOENT|运行时.*(?:不存在|无法启动)/i.test(message)) return {
     category:"runtime", title:"无法启动 ZCode 运行时", action:"nodePath", label:"设置运行时路径",
@@ -47,6 +48,22 @@ export function errorGuidance(message: string): ErrorGuidance {
   if (/会话同步失败|會話同步失敗|Session sync failed/i.test(message)) return {
     category:"synchronization", title:"会话暂时未能同步", action:"retry", label:"重新连接",
     hint:"请重新连接以恢复当前会话的聊天记录。若仍无法同步，请复制诊断信息并反馈。",
+  };
+  if (stage === "create") return {
+    category: "create", title: "未能创建新会话", hint: "请重试新建会话。若问题持续，请展开错误详情并复制脱敏日志反馈。",
+    action: "retry", label: "重新连接",
+  };
+  if (stage === "restore") return {
+    category: "restore", title: "未能打开已有会话", hint: "请重新打开这条会话。若仍失败，可在 ZCode 桌面端确认同一工作区里能否打开它。",
+    action: "retry", label: "重新连接",
+  };
+  if (stage === "startup") return {
+    category: "startup", title: "未能启动聊天服务", hint: "请重新连接。若仍失败，请展开错误详情并复制脱敏日志反馈。",
+    action: "retry", label: "重新连接",
+  };
+  if (stage === "login") return {
+    category: "login", title: "无法完成桌面端登录检查", hint: "请确认同一账号可在 ZCode 桌面端发送消息，再点击重新读取登录。若仍失败，请复制脱敏日志反馈。",
+    action: "retry", label: "重新读取登录",
   };
   return {
     category:"general", title:"这次操作未能完成", action:"retry", label:"重新连接",

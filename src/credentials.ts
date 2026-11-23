@@ -981,7 +981,17 @@ export async function tryPlanOAuth(
   }
 }
 
+export interface StartQuotaBucket {
+  family: PlanFamily;
+  models: string[];
+  planName?: string;
+  startsAt?: number;
+  endsAt?: number;
+  clockOffset: number;
+}
+
 export interface QuotaLine {
+  startBucket?: StartQuotaBucket;
   label: string;
   /** 0–100, share of the pool still unused, when the provider exposes a limit. */
   remainingPercent?: number;
@@ -1016,9 +1026,10 @@ export async function fetchPlanQuota(plan: {
   family: PlanFamily;
   kind: "individual-coding-plan" | "team-coding-plan" | "start-plan";
   team?: OrgProject;
-}, appVersion?: string | null): Promise<PlanQuotaLimit[]> {
+}, appVersion?: string | null, startPlanAccess = checkStartPlanAccess): Promise<PlanQuotaLimit[]> {
   if (plan.kind === "start-plan") {
-    return fetchStartPlanQuota(plan.family, appVersion);
+    const access = await startPlanAccess(plan.family, appVersion);
+    return access && access !== "unavailable" ? access.quota : [];
   }
 
   // Team plans exchange a key with the desktop's org and project.
@@ -1060,11 +1071,15 @@ interface StartPlanBalanceResponse {
       status?: string;
       starts_at?: number | string | null;
       ends_at?: number | string | null;
-      entitlements?: Array<{ effective_at?: number | string | null }>;
+      entitlements?: Array<{ entitlement_id?: string; show_name?: string; effective_at?: number | string | null }>;
     }>;
     balances?: Array<{
       user_plan_id?: string;
       plan_id?: string;
+      bucket_id?: string;
+      entitlement_id?: string;
+      period_start?: number | string | null;
+      period_end?: number | string | null;
       show_name?: string;
       meter?: string;
       total_units?: number | string | null;
@@ -1095,6 +1110,10 @@ export async function readStartPlanAuth(family: PlanFamily): Promise<PlanAuth | 
     logDebug("Start Plan credential unavailable", { family, reason: "credentials_read_failed" });
     return null;
   }
+  return startPlanAuthFromCredentials(family, credentials);
+}
+
+export function startPlanAuthFromCredentials(family: PlanFamily, credentials: Record<string, string>): PlanAuth | null {
   const active = credentials[CRED_KEYS.activeProvider]?.trim();
   const ownsSharedJwt = active === family || (family === "bigmodel" &&
     (active === "zai_cn" || !!linkedBigModelToken(credentials)));
@@ -1120,6 +1139,24 @@ type StartPlanAccess = {
 export async function readStartPlanAccess(family: PlanFamily, appVersion?: string | null): Promise<StartPlanAccess | null> {
   const result = await checkStartPlanAccess(family, appVersion);
   return result === "unavailable" ? null : result;
+}
+
+/** Reuse a recent successful balance only within the caller's startup. */
+export function createStartupStartPlanCheck(): typeof checkStartPlanAccess {
+  const balances = new Map<PlanFamily, { version: string | null | undefined; until: number; access: StartPlanAccess }>();
+  return async (family, version) => {
+    const cached = balances.get(family);
+    if (cached && cached.version === version && Date.now() < cached.until) {
+      const auth = await readStartPlanAuth(family);
+      if (auth?.apiKey === cached.access.auth.apiKey && Date.now() < cached.until) return cached.access;
+    }
+    balances.delete(family);
+    const access = await checkStartPlanAccess(family, version);
+    if (access && access !== "unavailable") {
+      balances.set(family, { version, until: Date.now() + 5_000, access });
+    }
+    return access;
+  };
 }
 
 /** Distinguish confirmed unavailability from a missing credential or inconclusive response. */
@@ -1171,16 +1208,18 @@ export async function checkStartPlanAccess(family: PlanFamily, appVersion?: stri
   if (!Array.isArray(response.data?.plans)) return null;
   const plans = response.data.plans;
   const now = finiteNonNegative(response.data?.server_time) ?? Date.now() / 1000;
-  const activePlans = plans.filter((plan) => {
+  const currentPlans = plans.filter((plan) => {
     const status = plan.status?.trim().toLowerCase();
-    const id = plan.plan_id?.trim().toLowerCase() ?? "";
-    const name = plan.name?.trim().toLowerCase() ?? "";
     const start = finitePositive(plan.starts_at);
     const end = finitePositive(plan.ends_at);
     return status === "active" &&
-      ((!id && !name) || id.includes("start-plan") || id.includes("start plan") || name.includes("start-plan") || name.includes("start plan")) &&
       (start === null || start <= now) &&
       (end === null || end > now);
+  });
+  const activePlans = currentPlans.filter(plan => {
+    const id = plan.plan_id?.trim().toLowerCase() ?? "";
+    const name = plan.name?.trim().toLowerCase() ?? "";
+    return (!id && !name) || /start[- ]plan/.test(id) || /start[- ]plan/.test(name);
   });
   if (activePlans.length === 0) {
     logInfo("No active Start Plan found", { family, planCount: plans.length });
@@ -1189,25 +1228,29 @@ export async function checkStartPlanAccess(family: PlanFamily, appVersion?: stri
   }
 
   const balances = Array.isArray(response.data?.balances) ? response.data.balances : [];
-  const ownedBalances = balances.filter((balance) => activePlans.some((plan) =>
+  const owner = (balance: typeof balances[number]) => currentPlans.find(plan =>
     balance.user_plan_id && plan.user_plan_id
       ? balance.user_plan_id === plan.user_plan_id
       : !!balance.plan_id && balance.plan_id === plan.plan_id,
-  ));
-  if (ownedBalances.length !== balances.length) {
-    logWarn("Start Plan balance contains buckets without an active plan", {
-      ignoredBucketCount: balances.length - ownedBalances.length,
-    });
-  }
-
-  const modelIds = ownedBalances.filter(balance => {
-    const expires = finitePositive(balance.expires_at);
-    return expires === null || expires > now;
-  }).flatMap(balance => {
+  );
+  const buckets = balances.flatMap(balance => {
+    const plan = owner(balance);
+    if (!plan) return [];
+    const entitlement = plan.entitlements?.find(entry => entry.entitlement_id && entry.entitlement_id === balance.entitlement_id);
+    const start = Math.max(finitePositive(balance.period_start) ?? 0, finitePositive(entitlement?.effective_at) ?? 0);
+    const resetSeconds = finitePositive(balance.expires_at);
+    const end = Math.min(finitePositive(balance.period_end) ?? Infinity, resetSeconds ?? Infinity, finitePositive(plan.ends_at) ?? Infinity);
     const capabilities = (balance.capabilities ?? []).filter(value => typeof value === "string")
       .map(value => value.trim()).filter(value => /^model:/i.test(value)).map(value => value.slice(6).trim()).filter(Boolean);
-    return capabilities.length ? capabilities : [balance.show_name?.trim() || ""];
-  }).filter(Boolean).map(value => OFFICIAL_GLM_MODEL_NAMES.get(value.toLowerCase()) ?? value);
+    const models = capabilities.length ? capabilities : [balance.show_name?.trim() || ""].filter(Boolean);
+    return [{ balance, plan, entitlement, start, end, resetSeconds, models }];
+  });
+  const ownedModelBuckets = buckets.filter(({ balance, plan, models }) =>
+    activePlans.includes(plan) && (!balance.meter || balance.meter === "model_usage") && models.length);
+  const modelIds = ownedModelBuckets.filter(({ start, end }) => start <= now && now < end)
+    .flatMap(bucket => bucket.models).map(value => OFFICIAL_GLM_MODEL_NAMES.get(value.toLowerCase()) ?? value);
+  // A known, entirely inactive catalog must not fall back to desktop default models.
+  if (ownedModelBuckets.length && !modelIds.length) return "unavailable";
   const seenModels = new Set<string>();
   const models = modelIds.filter(value => {
     const key = value.toLowerCase();
@@ -1225,18 +1268,35 @@ export async function checkStartPlanAccess(family: PlanFamily, appVersion?: stri
     activePlanCount: activePlans.length, modelCount: models.length });
   recordDiagnosticEvent("start_plan_catalog", { family, modelCount: models.length,
     hasGlm53: seenModels.has("glm-5.3"), hasGlm53Flash: seenModels.has("glm-5.3-flash") });
-  const quota = ownedBalances
-    .map((balance): PlanQuotaLimit | null => {
+  const clockOffset = now * 1000 - Date.now();
+  const seenBuckets = new Set<string>();
+  const quota = buckets
+    .map(({ balance, plan, entitlement, start, end, resetSeconds, models: matchedModels }): PlanQuotaLimit | null => {
       const total = finiteNonNegative(balance.total_units);
       // `available_units` subtracts in-flight reservations; the desktop quota
       // display uses the server's remaining_units instead.
       const remaining = finiteNonNegative(balance.remaining_units);
       if (total === null || total <= 0 || remaining === null) return null;
       const remainingPercent = Math.max(0, Math.min(100, (remaining / total) * 100));
-      const resetSeconds = finitePositive(balance.expires_at);
-      const label = balance.show_name?.trim() || balance.meter?.trim() || "体验额度";
+      // Separate promotional plans may fund an already entitled model. They
+      // contribute balances only and never add models to the login catalog.
+      if (!activePlans.includes(plan) && ((balance.meter && balance.meter !== "model_usage") ||
+          /coding[- ]plan/i.test([plan.plan_id, plan.name].join(" ")) ||
+          !matchedModels.some(id => seenModels.has(id.toLowerCase())))) return null;
+      if (end <= now || end <= start) return null;
+      if (balance.bucket_id) {
+        const key = JSON.stringify([plan.user_plan_id || plan.plan_id, balance.bucket_id, start, end]);
+        if (seenBuckets.has(key)) return null;
+        seenBuckets.add(key);
+      }
+      const label = entitlement?.show_name?.trim() || balance.show_name?.trim() || matchedModels.join(" / ") || balance.meter?.trim() || "体验额度";
       return {
         label,
+        startBucket: { family, models: !balance.meter || balance.meter === "model_usage" ? matchedModels : [],
+          planName: plan.name?.trim() || plan.plan_id, clockOffset,
+          ...(start ? { startsAt: start * 1000 } : {}),
+          ...(Number.isFinite(end) ? { endsAt: end * 1000 } : {}),
+        },
         remainingPercent,
         usedPercent: 100 - remainingPercent,
         remainingCount: remaining,
@@ -1245,10 +1305,6 @@ export async function checkStartPlanAccess(family: PlanFamily, appVersion?: stri
     })
     .filter((row): row is PlanQuotaLimit => row !== null);
   return { auth, models, quota };
-}
-
-async function fetchStartPlanQuota(family: PlanFamily, appVersion?: string | null): Promise<PlanQuotaLimit[]> {
-  return (await readStartPlanAccess(family, appVersion))?.quota ?? [];
 }
 
 /** Null means the service did not establish whether the subscription exists. */
