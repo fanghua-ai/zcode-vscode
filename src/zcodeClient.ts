@@ -9,14 +9,16 @@ import { ChildProcess, spawn } from "child_process";
 import * as fs from "fs";
 import * as readline from "readline";
 import { sameWorkspacePath } from "./workspacePath";
-import { listWorkspacePathVariants, sessionsFinishedSince, persistEmptySessionMode, loadSessionExecutionState, saveSessionRestoreIntent } from "./taskIndex";
+import { cliSessionStoreEmpty, persistCliSession, listWorkspacePathVariants, sessionsFinishedSince, loadSubagentMessages, persistEmptySessionMode, loadSessionExecutionState, saveSessionRestoreIntent } from "./taskIndex";
 import { logDebug, logError, logInfo, logWarn } from "./log";
+import { redactSecrets } from "./redact";
 import {
   ResolvedRuntime,
   ResolveResult,
   appServerEnv,
   buildAccountProviderSync,
-  isDesktopOauthProvider,
+  isAccountPlanProvider,
+  isStartPlanProvider,
   modelContextWindow,
   readPlanSelection,
   readConfiguredDefaultModel,
@@ -27,9 +29,9 @@ import {
   workspaceObject,
 } from "./desktop";
 import { fetchPlanQuota, invalidatePlanAuth, type PlanQuotaLimit, type QuotaLine, type PlanAuth } from "./credentials";
-import { desktopVersion } from "./diagnostics";
+import { desktopVersion, modelFailureDetails, recordDiagnosticEvent } from "./diagnostics";
 import { DESKTOP_PLUGIN_OVERLAY_ENV } from "./desktopPluginOverlay";
-import { appServerLaunch, startupExitMessage } from "./serverPath";
+import { appServerLaunch, readCliVersion, startupExitMessage } from "./serverPath";
 import { StartupTiming } from "./startupTiming";
 import { FileChange, parseFileChange } from "./toolFiles";
 import {
@@ -45,8 +47,13 @@ import {
   type GoalState,
 } from "./conversation";
 import { parseGoalCommand, type GoalCommand } from "./goalCommand";
-import { sameSessionModel, type NewSessionDefaults } from "./newSessionDefaults";
+import { sameSessionModel, type NewSessionDefaults, type SessionModelChoice } from "./newSessionDefaults";
 import { localSubagents, mergeSubagentCatalog } from "./subagentCatalog";
+
+function matchesStartPlanModel(runtime: ResolvedRuntime, model: SessionModelChoice): boolean {
+  return sameDesktopLogin(runtime, model.providerId)
+    && Object.keys(runtime.models).some(id => id.toLowerCase() === model.modelId.toLowerCase());
+}
 
 export interface ZCodeRequest {
   id: string | number;
@@ -99,6 +106,36 @@ export interface HistoryWork {
   interrupted?: boolean;
 }
 
+export interface SubagentTool {
+  toolCallId?: string;
+  toolName: string;
+  status: string;
+  inputText?: string;
+  outputText?: string;
+  fileChange?: FileChange;
+}
+
+export type SubagentTimelineEntry =
+  | { id: string; kind: "reasoning" | "text"; text: string }
+  | ({ id: string; kind: "tool" } & SubagentTool);
+
+export interface SubagentActivity {
+  agentId?: string;
+  childSessionId: string;
+  parentToolCallId: string;
+  agentType?: string;
+  title?: string;
+  status: string;
+  summary?: string;
+  startedAt?: number;
+  endedAt?: number;
+  detailsState?: "idle" | "loading" | "loaded" | "unavailable";
+  prompt?: string;
+  thinking?: string;
+  tools?: SubagentTool[];
+  timeline?: SubagentTimelineEntry[];
+}
+
 export type HistoryStep =
   | { kind: "reasoning"; text: string; partId?: string }
   | { kind: "text"; text: string; partId?: string }
@@ -117,9 +154,11 @@ export type HistoryStep =
       inputText?: string;
       outputText?: string;
       fileChange?: FileChange;
+      subagents?: SubagentActivity[];
     };
 
 export interface HistoryItem {
+  backgroundTurnStart?: true;
   turnId?: string;
   rowId?: number;
   logEpoch?: string;
@@ -142,6 +181,7 @@ export interface HistoryItem {
     inputText?: string;
     outputText?: string;
     fileChange?: FileChange;
+    subagents?: SubagentActivity[];
   }>;
 }
 
@@ -216,6 +256,8 @@ export interface PermissionRequest {
   rpcIds: Array<string | number>;
   requestId: string;
   sessionId?: string;
+  /** Shown against the current session only because the protocol omitted sessionId. */
+  inferredSession?: boolean;
   toolCallId?: string;
   toolName: string;
   reason?: string;
@@ -240,6 +282,8 @@ export interface UserInputRequest {
   rpcIds: Array<string | number>;
   requestId: string;
   sessionId?: string;
+  /** Shown against the current session only because the protocol omitted sessionId. */
+  inferredSession?: boolean;
   toolName?: string;
   prompt?: string;
   questions: UserInputQuestion[];
@@ -260,6 +304,7 @@ export interface ZCodeEvent {
     | "session_ready"
     | "skill_catalog"
     | "subagent_catalog"
+    | "subagent_details"
     | "session_error"
     | "sync_status"
     | "assistant_text"
@@ -279,6 +324,7 @@ export interface ZCodeEvent {
     | "conversation_sync"
     | "queue_sync"
     | "goal_state"
+    | "conversation_activity"
     | "session_activity"
     | "session_defaults_warning"
     | "raw";
@@ -287,6 +333,7 @@ export interface ZCodeEvent {
 
 export interface ZCodeClientOptions {
   binaryPath: string;
+  desktopAppVersion?: string | null;
   nodePath?: string;
   workspacePath: string;
   env?: Record<string, string>;
@@ -309,6 +356,7 @@ export interface ZCodeClientOptions {
   resolveProviderAuth?: typeof resolveProviderRequestAuth;
   readQuotaPlan?: typeof readPlanSelection;
   fetchPlanQuota?: typeof fetchPlanQuota;
+  startPlanAccess?: () => Parameters<typeof fetchPlanQuota>[2];
   fetchProviderQuota?: (providerId: string) => Promise<QuotaLine[] | null>;
   rememberedModel?: (sessionId: string) =>
     | { providerId: string; modelId: string }
@@ -324,12 +372,38 @@ interface HistoryDelivery {
   rows: readonly ConvRow[];
 }
 
+interface SubagentDetailsState extends SubagentActivity {
+  tools: SubagentTool[];
+  timeline: SubagentTimelineEntry[];
+  publishTimer: ReturnType<typeof setTimeout> | null;
+  parentSessionId: string;
+  generation: number;
+  liveToolIds: Set<string>;
+  streamSources: Map<string, "model" | "part">;
+  subscribed: boolean;
+}
+
+interface KnownSubagentRow {
+  activity: SubagentActivity;
+  parentSessionId: string;
+  generation: number;
+}
+
 interface Pending {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
   timer?: NodeJS.Timeout;
   method?: string;
   timing?: StartupTiming;
+  unknownSendStatus?: () => SendStatusUnknownError;
+}
+
+/** The request left this client, but the backend's decision was not received. */
+export class SendStatusUnknownError extends LocalizedError {
+  constructor(readonly running = false) {
+    super("发送状态未确认，请先查看当前对话。");
+    this.name = "SendStatusUnknownError";
+  }
 }
 
 const BASE_SESSION_MODES = new Set(["build", "edit", "yolo", "auto"]);
@@ -363,13 +437,18 @@ export class ZCodeClient {
   private sessionId: string | null = null;
   /** False while resume/create has selected an id the server has not activated. */
   private sessionReadable = true;
-  /** False until that activation and its conversation subscription both finish. */
-  private sessionSynced = false;
+  /** Set after activation and the conversation subscription both finish. */
+  private sessionAttachment?: "created" | "resumed";
   /** Counts resume RPCs that the server may still be executing. */
   private resumeRequests = 0;
   /** Resume ids whose client deadline passed; the server keeps running them. */
   private lateResumes = new Map<string | number, NodeJS.Timeout>();
   private historyCache: { sessionId: string; items: HistoryItem[] } | null = null;
+  private readonly subagentDetails = new Map<string, SubagentDetailsState>();
+  private readonly knownSubagents = new Map<string, KnownSubagentRow>();
+  private readonly subagentToolOwners = new Map<string, { childSessionId: string; generation: number }>();
+  /** Keep child event streams from being reported as independent background sessions. */
+  private readonly subagentSessionOwners = new Map<string, string>();
   private static readonly historyPage = 200;
   private static readonly startupResumeTimeoutMs = 90_000;
   private static readonly sessionListTimeoutMs = 20_000;
@@ -383,6 +462,8 @@ export class ZCodeClient {
   private slashCommands: Array<{ name: string; description: string; inputHint: string }> = [];
   private defaultRuntime: ResolvedRuntime | null;
   private sessionRuntime: ResolvedRuntime | null;
+  /** Keep a failed Start setup from retrying with a stale paid/personal default. */
+  private startSessionRuntime: ResolvedRuntime | null = null;
   private runtimeNeedsRevalidation = false;
   private pendingPermissions = new Map<string, PermissionRequest>();
   private pendingUserInputs = new Map<string, UserInputRequest>();
@@ -430,6 +511,9 @@ export class ZCodeClient {
   private activeTiming: StartupTiming | undefined;
   /** Same provider already has a key. A 401 makes the next align exchange a fresh one. */
   private loginStale = false;
+  private readonly rejectedAuthFingerprints = new Set<string>();
+  private readonly turnAuth = new Map<string, Map<string, string>>();
+  private readonly providersNeedingAuthRefresh = new Set<string>();
   /** session/subscribe just applied settings, so the follow-up reads can reuse them. */
   private snapshotSettingsFresh = false;
   private snapshotModelFresh = false;
@@ -449,6 +533,7 @@ export class ZCodeClient {
   private conversationViewKey = "";
   private queueViewKey = "";
   private goalViewKey = "";
+  private publishedActivity?: ConversationReplica["activity"];
   private projectionStatusKey = "";
   private conversationTopic = "";
   private conversationSubId = "";
@@ -456,11 +541,13 @@ export class ZCodeClient {
   private replica: ConversationReplica | null = null;
   private pendingConversationFrames: unknown[] | null = null;
   private resyncGeneration: number | null = null;
+  private terminalResyncGeneration: number | null = null;
   private resyncFailures = 0;
   private resyncRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private projectionTruncated = false;
   private historyRowIds = new Map<string, number>();
   private snapshotWait: (() => void) | null = null;
+  private snapshotWaitReject: ((error: Error) => void) | null = null;
   private lastContext: { used: number; max: number } | null = null;
   private modelWindow: number | null = null;
   private lastQuota: QuotaLine[] = [];
@@ -474,7 +561,7 @@ export class ZCodeClient {
 
   constructor(opts: ZCodeClientOptions) {
     this.opts = opts;
-    this.desktopAppVersion = desktopVersion(opts.binaryPath);
+    this.desktopAppVersion = opts.desktopAppVersion === undefined ? desktopVersion(opts.binaryPath) : opts.desktopAppVersion;
     this.defaultRuntime = opts.runtime ?? null;
     this.sessionRuntime = opts.runtime ?? null;
   }
@@ -522,11 +609,6 @@ export class ZCodeClient {
     this.defaultRuntime = runtime;
   }
 
-  stageSessionModel(model: { providerId: string; modelId: string } | null): void {
-    this.setSessionModel(model);
-    if (this.quotaStarted) void this.refreshPlanQuota();
-  }
-
   setTiming(timing: StartupTiming | undefined): void {
     this.activeTiming = timing;
   }
@@ -569,10 +651,28 @@ export class ZCodeClient {
       && this.historyDelivery.rows === this.conversationRows;
   }
 
+  private isRejectedAuth(apiKey: string): boolean {
+    return this.rejectedAuthFingerprints.size > 0
+      && this.rejectedAuthFingerprints.has(createHash("sha256").update(apiKey).digest("hex"));
+  }
+
+  private rejectAuth(apiKey: string): void {
+    this.rejectedAuthFingerprints.add(createHash("sha256").update(apiKey).digest("hex"));
+    invalidatePlanAuth(apiKey);
+    if ((this.sessionRuntime ?? this.defaultRuntime)?.apiKey === apiKey) this.loginStale = true;
+  }
+
+  private rememberTurnAuth(sessionId: string, turnId: string, providerId: string, apiKey: string): void {
+    const id = JSON.stringify([sessionId, turnId]);
+    let providers = this.turnAuth.get(id);
+    if (!providers) this.turnAuth.set(id, providers = new Map());
+    providers.set(providerId, apiKey);
+  }
+
   private reusableRuntime(model: { providerId: string }): ResolvedRuntime | null {
-    if (this.loginStale) return null;
+    if (this.loginStale || this.providersNeedingAuthRefresh.has(model.providerId)) return null;
     for (const runtime of [this.sessionRuntime, this.defaultRuntime]) {
-      if (runtime && sameDesktopLogin(runtime, model.providerId)) return runtime;
+      if (runtime && sameDesktopLogin(runtime, model.providerId) && !this.isRejectedAuth(runtime.apiKey)) return runtime;
     }
     return null;
   }
@@ -617,7 +717,7 @@ export class ZCodeClient {
           logWarn("Desktop disabled or removed this session model", model);
           return;
         }
-        if (resolved) {
+        if (resolved && !this.isRejectedAuth(resolved.apiKey)) {
           this.loginStale = false;
           this.sessionRuntime = { ...resolved, modelId: model.modelId };
           logInfo("Reusing desktop login for session model", {
@@ -640,21 +740,21 @@ export class ZCodeClient {
       this.activeTiming?.addCount("loginReuse");
       return;
     }
-    if (this.loginStale) {
-      // Resolving failed: never restore the cached key that caused the 401.
+    if (this.loginStale || this.providersNeedingAuthRefresh.has(model.providerId)) {
+      // Keep requiring a fresh lookup if resolving failed after a 401.
       this.sessionRuntime = null;
       logWarn("No refreshed desktop login for session model", model);
       return;
     }
-    if (this.sessionRuntime?.providerId === model.providerId) {
+    if (this.sessionRuntime?.providerId === model.providerId && !this.isRejectedAuth(this.sessionRuntime.apiKey)) {
       this.sessionRuntime = { ...this.sessionRuntime, modelId: model.modelId };
       return;
     }
-    if (this.defaultRuntime?.providerId === model.providerId) {
+    if (this.defaultRuntime?.providerId === model.providerId && !this.isRejectedAuth(this.defaultRuntime.apiKey)) {
       this.sessionRuntime = { ...this.defaultRuntime, modelId: model.modelId };
       return;
     }
-    if (isDesktopOauthProvider(model.providerId)) {
+    if (isAccountPlanProvider(model.providerId)) {
       this.sessionRuntime = null;
       logWarn("No current desktop login for this session's coding-plan model", model);
       return;
@@ -673,10 +773,22 @@ export class ZCodeClient {
     return this.lastTitle;
   }
 
+  get currentSlashCommands(): ReadonlyArray<(typeof this.slashCommands)[number]> {
+    return this.slashCommands;
+  }
+
+  get viewChanging(): boolean {
+    return !this.acceptLive;
+  }
+
   get sessionAttached(): boolean {
     // A resumed session can be read before its conversation subscription
     // finishes. Retry stays available until both steps succeed.
-    return !!this.sessionId && this.sessionReadable && this.sessionSynced;
+    return !!this.sessionId && this.sessionReadable && !!this.sessionAttachment;
+  }
+
+  get attachedNewSessionId(): string | null {
+    return this.sessionAttachment === "created" && this.sessionReadable && this.proc && childIsRunning(this.proc) ? this.sessionId : null;
   }
 
   /** Preload that hides desktop viewer plugins, or undefined when it cannot apply. */
@@ -702,6 +814,7 @@ export class ZCodeClient {
     createNew?: boolean;
     applyModel?: boolean;
     newSessionDefaults?: NewSessionDefaults;
+    requiredModel?: SessionModelChoice;
     chooseResume?: (
       listed: SessionSummary[],
       rejected: ReadonlySet<string>
@@ -723,12 +836,13 @@ export class ZCodeClient {
       ...process.env,
       ...appServerEnv(binaryPath),
       ...(this.opts.env ?? {}),
+      ...(this.desktopAppVersion ? { ZCODE_APP_VERSION: this.desktopAppVersion } : {}),
       ...(preloadPath && args[0] === "--require" ? { [DESKTOP_PLUGIN_OVERLAY_ENV]: "1", ZCODE_VSCODE_ALLOWED_PLUGINS: JSON.stringify(this.opts.allowedDesktopPlugins ?? []) } : {}),
     }, this.opts.compileCachePath);
     this.activeTiming?.note("runtimeCompileCacheRequested", !!env.NODE_COMPILE_CACHE && env.NODE_DISABLE_COMPILE_CACHE !== "1");
     if (launch.electronAsNode) env.ELECTRON_RUN_AS_NODE = "1";
 
-    logInfo("Starting app-server", { cmd, args, cwd: workspacePath });
+    logInfo("Starting app-server", { cmd, args, cwd: workspacePath, appVersion: env.ZCODE_APP_VERSION ?? null });
 
     this.startupError = null;
     this.serverReady = false;
@@ -798,10 +912,20 @@ export class ZCodeClient {
       crlfDelay: Infinity,
     });
     this.rl.on("line", (line) => this.handleLine(line));
+    const logStreamError = (stream: string) => (error: unknown) => {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      logWarn(`ZCode ${stream} stream error`, code ?? "stream-error");
+    };
+    proc.stdin.on("error", logStreamError("stdin"));
+    proc.stdout.on("error", logStreamError("stdout"));
+    proc.stderr.on("error", logStreamError("stderr"));
+    this.rl.on("error", logStreamError("stdout readline"));
+    this.errRl.on("error", logStreamError("stderr readline"));
     const accountSync = this.syncAccountProviders();
     if (opts?.createNew) {
       await accountSync;
-      await this.createSession(true, opts.newSessionDefaults);
+      if (!(await this.startupLoginAllowsAttach())) return;
+      await this.createSession(true, opts.newSessionDefaults, opts.requiredModel);
       return;
     }
     try {
@@ -809,6 +933,12 @@ export class ZCodeClient {
     } finally {
       await accountSync;
     }
+  }
+
+  private async startupLoginAllowsAttach(): Promise<boolean> {
+    if (!this.opts.pendingLogin) return !this.disposed;
+    const resolved = await this.opts.pendingLogin;
+    return !this.disposed && resolved.ok && !!resolved.runtime;
   }
 
   private async openStartupSession(opts?: {
@@ -827,11 +957,19 @@ export class ZCodeClient {
       if (this.startupError) throw this.startupError;
       logWarn("session/list failed during startup", e);
     }
+    // The list can load in parallel, but the session must not become usable
+    // before the selected account or Start Plan has been validated.
+    if (!(await this.startupLoginAllowsAttach())) return;
     if (!listed) {
-      if (opts?.resumeSessionId) {
+      const sessionId = opts?.chooseResume
+        ? opts.chooseResume([], new Set())
+        : opts?.resumeSessionId;
+      if (sessionId) {
         try {
-          logInfo("Resuming remembered session", opts.resumeSessionId);
-          await this.resumeSession(opts.resumeSessionId, undefined, ZCodeClient.startupResumeTimeoutMs);
+          logInfo("Resuming remembered session", sessionId);
+          // The list just failed. Resume can use the remembered model and
+          // recover the rest of the metadata from the session snapshot.
+          await this.resumeSession(sessionId, { sessionId, title: "" }, ZCodeClient.startupResumeTimeoutMs);
           return;
         } catch (e) {
           if (this.startupError) throw this.startupError;
@@ -865,7 +1003,8 @@ export class ZCodeClient {
   }
 
   private async syncAccountProviders(): Promise<void> {
-    const payload = buildAccountProviderSync(this.opts.binaryPath);
+    await this.awaitStartupLogin();
+    const payload = buildAccountProviderSync(this.opts.binaryPath, this.defaultRuntime);
     if (!payload) return;
     const started = Date.now();
     try {
@@ -886,7 +1025,7 @@ export class ZCodeClient {
   private failPending(error: Error): void {
     for (const [, pending] of this.pending) {
       if (pending.timer) clearTimeout(pending.timer);
-      pending.reject(error);
+      pending.reject(pending.unknownSendStatus?.() ?? error);
     }
     this.pending.clear();
     this.clearLateResumes();
@@ -1062,14 +1201,23 @@ export class ZCodeClient {
     };
   }
 
-  private async createSession(applyModel: boolean, newSessionDefaults?: NewSessionDefaults): Promise<void> {
+  private async createSession(
+    applyModel: boolean,
+    newSessionDefaults?: NewSessionDefaults,
+    requiredModel?: SessionModelChoice,
+    viewGen?: number
+  ): Promise<void> {
     // The desktop login may still be exchanging while the process starts. A new
     // session must be configured from that login, not from a missing default.
     await this.awaitStartupLogin();
     if (this.disposed) return;
     this.releaseStopWait();
-    this.runtimeNeedsRevalidation = true;
     this.sessionGeneration++;
+    this.denyInferredInteractions("Session changed");
+    for (const state of this.subagentDetails.values()) if (state.publishTimer) clearTimeout(state.publishTimer);
+    this.subagentDetails.clear();
+    this.knownSubagents.clear();
+    this.subagentToolOwners.clear();
     this.snapshotSettingsFresh = false;
     this.snapshotModelFresh = false;
     this.snapshotModelCatalog = undefined;
@@ -1077,7 +1225,7 @@ export class ZCodeClient {
     this.stopping = false;
     this.sessionId = null;
     this.sessionReadable = false;
-    this.sessionSynced = false;
+    this.sessionAttachment = undefined;
     this.lastContext = null;
     this.modelWindow = null;
     this.setSessionModel(null);
@@ -1088,6 +1236,10 @@ export class ZCodeClient {
     this.liveModelReady = false;
 
     const createdRuntime = this.defaultRuntime;
+    this.startSessionRuntime = createdRuntime && isStartPlanProvider(createdRuntime.providerId) ? createdRuntime : null;
+    // The caller just resolved Start access (or verified the same desktop JWT
+    // during an outage). Keep this decision through the new session attachment.
+    this.runtimeNeedsRevalidation = !this.startSessionRuntime;
     this.setSessionModel(createdRuntime ? { providerId: createdRuntime.providerId, modelId: createdRuntime.modelId } : null);
     this.sessionRuntime = createdRuntime;
     const created = await this.sendRequest("session/create", {
@@ -1098,33 +1250,43 @@ export class ZCodeClient {
     // creation is in flight. Its identity must not win over the create response.
     if (created?.session?.sessionId) this.sessionId = created.session.sessionId;
 
-    if (!this.sessionId) {
-      this.opts.onEvent({
-        type: "session_error",
-        data: {
-          message:
-            "Session created but sessionId was not captured from requestRuntimePreferences",
-        },
-      });
-      return;
-    }
+    if (!this.sessionId) throw new LocalizedError("会话已创建，但没有返回会话编号。");
 
     this.sessionReadable = true;
     const stillThisSession = this.sessionScope();
-    await this.afterSessionAttached("created", applyModel, createdRuntime, undefined, newSessionDefaults);
-    if (stillThisSession()) this.sessionSynced = true;
+    if (cliSessionStoreEmpty()) {
+      // v4 commands need a saved parent row even before the first prompt.
+      // A fresh store has no older row from which to copy the CLI version.
+      const version = await readCliVersion(this.opts).catch(error => {
+        logWarn("Could not read the CLI version for the first session", error);
+        return undefined;
+      });
+      if (!stillThisSession()) return;
+      if (version) persistCliSession({
+        sessionId: this.sessionId, workspacePath: this.opts.workspacePath, title: this.lastTitle,
+        mode: newSessionDefaults?.mode ?? "build",
+      }, version);
+    }
+    await this.afterSessionAttached("created", applyModel, createdRuntime, { viewGen, newSessionDefaults, requiredModel });
+    if (stillThisSession()) this.sessionAttachment = "created";
   }
 
   async resumeSession(sessionId: string, known?: SessionSummary, timeoutMs = 30000): Promise<void> {
-    return this.serializeSessionChange(() => this.resumeSessionInner(sessionId, known, timeoutMs));
+    return this.serializeSessionChange(() => this.resumeSessionInner(sessionId, undefined, known, timeoutMs));
   }
 
-  private async resumeSessionInner(sessionId: string, known?: SessionSummary, timeoutMs = 30000): Promise<void> {
+  private async resumeSessionInner(sessionId: string, viewGen?: number, known?: SessionSummary, timeoutMs = 30000): Promise<void> {
     await this.modeChanges.get(sessionId)?.catch(() => {});
     const changingSession = this.sessionId !== sessionId;
+    if (changingSession) this.startSessionRuntime = null;
     this.releaseStopWait();
     this.runtimeNeedsRevalidation = true;
     this.sessionGeneration++;
+    if (changingSession) this.denyInferredInteractions("Session changed");
+    for (const state of this.subagentDetails.values()) if (state.publishTimer) clearTimeout(state.publishTimer);
+    this.subagentDetails.clear();
+    this.knownSubagents.clear();
+    this.subagentToolOwners.clear();
     this.snapshotSettingsFresh = false;
     this.snapshotModelFresh = false;
     this.snapshotModelCatalog = undefined;
@@ -1138,7 +1300,7 @@ export class ZCodeClient {
     }
     this.sessionId = sessionId;
     this.sessionReadable = false;
-    this.sessionSynced = false;
+    this.sessionAttachment = undefined;
     this.seenRowIds.clear();
     this.seenToolCallIds.clear();
     this.lastTitle = "";
@@ -1200,10 +1362,10 @@ export class ZCodeClient {
       resumedSnapshot = undefined;
     });
     if (!stillThisResume()) return;
-    await this.afterSessionAttached("resumed", false, null, resumedSnapshot as SessionSnapshot | undefined);
+    await this.afterSessionAttached("resumed", false, null, { viewGen, resumedSnapshot: resumedSnapshot as SessionSnapshot | undefined });
     // Subscription failure throws above. Readable stays true, but this session
     // is not attached until the conversation catch-up succeeds.
-    if (stillThisResume()) this.sessionSynced = true;
+    if (stillThisResume()) this.sessionAttachment = "resumed";
     if (!this.liveModelReady || !this.lastTitle) await this.adoptResumedModel();
   }
 
@@ -1225,6 +1387,7 @@ export class ZCodeClient {
       if (!this.historyDelivered(this.sessionId)) this.publishTranscript();
       this.publishQueue();
       this.publishGoal();
+      this.publishActivity();
       this.publishProjectionStatus(true);
     }
     this.replayPendingInteractions();
@@ -1246,16 +1409,16 @@ export class ZCodeClient {
     return !!owner && owner === this.sessionId;
   }
 
-  async newSession(defaults?: NewSessionDefaults): Promise<void> {
-    return this.serializeSessionChange(() => this.createSession(true, defaults));
+  async newSession(defaults?: NewSessionDefaults, requiredModel?: SessionModelChoice, viewGen?: number): Promise<void> {
+    return this.serializeSessionChange(() => this.createSession(true, defaults, requiredModel, viewGen));
   }
 
-  async switchSession(sessionId: string): Promise<{
+  async switchSession(sessionId: string, viewGen?: number): Promise<{
     items: HistoryItem[];
     truncated: boolean;
   }> {
     return this.serializeSessionChange(async () => {
-      await this.resumeSessionInner(sessionId);
+      await this.resumeSessionInner(sessionId, viewGen);
       return this.loadHistory();
     });
   }
@@ -1264,8 +1427,12 @@ export class ZCodeClient {
     kind: "created" | "resumed",
     applyModel: boolean,
     createdRuntime: ResolvedRuntime | null = null,
-    resumedSnapshot?: SessionSnapshot,
-    newSessionDefaults?: NewSessionDefaults
+    { viewGen, resumedSnapshot, newSessionDefaults, requiredModel }: {
+      viewGen?: number;
+      resumedSnapshot?: SessionSnapshot;
+      newSessionDefaults?: NewSessionDefaults;
+      requiredModel?: SessionModelChoice;
+    } = {}
   ): Promise<void> {
     if (!this.sessionId) return;
     this.lastContext = null;
@@ -1278,6 +1445,8 @@ export class ZCodeClient {
       && !!resumedSnapshot.settings;
     const isCurrent = this.sessionScope();
     let attachedSnapshot: SessionSnapshot | undefined;
+    let reportedModel: { providerId: string; modelId: string } | undefined;
+    let preferredModel: { providerId: string; modelId: string } | undefined;
     try {
       const subscribeStarted = Date.now();
       const sub = ((await this.sendRequest("session/subscribe", {
@@ -1317,21 +1486,51 @@ export class ZCodeClient {
       this.applySnapshotSettings(sub?.snapshot);
       if (sub?.snapshot) this.noteSnapshotCompleteness(sub.snapshot);
       this.noteRevision(sub?.snapshot?.runtime?.stateRevision);
-      const snapModel = extractModel(
+      reportedModel = extractModel(
         sub?.snapshot?.session?.model ||
           sub?.snapshot?.settings?.model?.current ||
           sub?.session?.model
       );
-      if (snapModel) {
-        await this.alignAndEmitModel(snapModel);
+      const startPlanRuntime = requestedRuntime && isStartPlanProvider(requestedRuntime.providerId) ? requestedRuntime : null;
+      const matchesStart = !startPlanRuntime || (reportedModel &&
+        matchesStartPlanModel(startPlanRuntime, reportedModel));
+      if (!requiredModel && reportedModel && requestedRuntime && !startPlanRuntime) {
+        preferredModel = this.newSessionModelPreference(requestedRuntime, reportedModel, attachedSnapshot);
+      }
+      if (reportedModel && matchesStart && !preferredModel && (!requiredModel || sameSessionModel(requiredModel, reportedModel))) {
+        await this.alignAndEmitModel(reportedModel);
+        if (!isCurrent()) return;
         this.liveModelReady = true;
       }
     } catch (e) {
       logWarn("session/subscribe failed", e);
     }
 
+    const announceTitle = () => this.opts.onEvent({
+      type: "session_title", data: { title: this.lastTitle || "新会话", sessionId: this.sessionId },
+    });
     try {
-      if (kind === "created" && !this.liveModelReady && attachedSnapshot?.settings?.model?.available?.length === 0) {
+      if (requiredModel && !this.liveModelReady) {
+        // Recovery was an explicit provider choice. Confirm it even when
+        // the initial catalog is incomplete before making the chat usable.
+        announceTitle();
+        await this.setModel(requiredModel.providerId, requiredModel.modelId);
+        if (!isCurrent()) return;
+      } else if (preferredModel && reportedModel) {
+        // The backend may report its built-in default before loading the
+        // workspace registry. Index the new identity before selecting a model.
+        announceTitle();
+        const runtime = await this.opts.resolveSessionRuntime?.(preferredModel);
+        if (!isCurrent()) return;
+        if (runtime) {
+          this.setSessionRuntime(runtime);
+          await this.setModel(preferredModel.providerId, preferredModel.modelId);
+        } else {
+          await this.alignAndEmitModel(reportedModel);
+          if (!isCurrent()) return;
+          this.liveModelReady = true;
+        }
+      } else if (kind === "created" && !(requestedRuntime && isStartPlanProvider(requestedRuntime.providerId)) && !this.liveModelReady && attachedSnapshot?.settings?.model?.available?.length === 0) {
         // Announce the created identity first: the host persists its workspace
         // metadata on session_ready. Configuring a shell before that can make
         // even valid providers appear absent from the workspace registry.
@@ -1342,7 +1541,7 @@ export class ZCodeClient {
         const registered = available.find(model => !model.disabledReason &&
           model.providerId === requestedRuntime.providerId && model.modelId === requestedRuntime.modelId);
         if (registered) await this.setModel(registered.providerId, registered.modelId);
-        else await this.ensureSessionModel(attachedSnapshot);
+        else await this.ensureSessionModel(attachedSnapshot, isStartPlanProvider(requestedRuntime.providerId) ? requestedRuntime : undefined);
       } else await this.ensureSessionModel(attachedSnapshot);
     } catch (e) {
       logWarn("Could not apply model to session", e);
@@ -1361,10 +1560,7 @@ export class ZCodeClient {
     if (hasNewDefaults) {
       // Index the identity before applying explicit defaults. Cold workspaces
       // can populate their model registry only after the host persists it.
-      this.opts.onEvent({
-        type: "session_title",
-        data: { title: this.lastTitle, sessionId: this.sessionId },
-      });
+      if (!preferredModel) announceTitle();
       if (!this.liveModelReady) {
         try { await this.ensureSessionModel(); }
         catch (error) {
@@ -1378,13 +1574,10 @@ export class ZCodeClient {
     this.activeTiming?.mark("sessionAttachedMs");
     this.opts.onEvent({
       type: "session_ready",
-      data: { sessionId: this.sessionId, kind, title: this.lastTitle, slashCommands: this.slashCommands },
+      data: { sessionId: this.sessionId, kind, title: this.lastTitle, slashCommands: this.slashCommands, viewGen },
     });
     if (!hasNewDefaults) {
-      this.opts.onEvent({
-        type: "session_title",
-        data: { title: this.lastTitle, sessionId: this.sessionId },
-      });
+      if (!preferredModel) announceTitle();
       if (kind === "created" && !this.liveModelReady) {
         // session_title has now let the host index this identity. Resolve the
         // advertised/CLI default here so reasoning controls are ready on return.
@@ -1403,6 +1596,29 @@ export class ZCodeClient {
     this.refreshSubagentCatalog();
   }
 
+  private newSessionModelPreference(
+    runtime: ResolvedRuntime,
+    reported: { providerId: string; modelId: string },
+    snapshot?: SessionSnapshot,
+  ): { providerId: string; modelId: string } | undefined {
+    if (!this.opts.resolveSessionRuntime || !Array.isArray(snapshot?.settings?.model?.available)) return;
+    if (reported.modelId === runtime.modelId && sameDesktopLogin(runtime, reported.providerId)) return;
+    const { available } = modelsFromSnapshot(snapshot);
+    const requested = available.find(model => !model.disabledReason &&
+      model.modelId === runtime.modelId && sameDesktopLogin(runtime, model.providerId));
+    if (requested) return requested;
+    // A cold snapshot can contain only the built-in account placeholder,
+    // even when the workspace accepts a configured API model after indexing.
+    if (runtime.source.endsWith("-oauth") || (available.length && !isAccountPlanProvider(reported.providerId))) return;
+    const configured = !isAccountPlanProvider(runtime.providerId) && Object.hasOwn(runtime.models, runtime.modelId)
+      ? { providerId: runtime.providerId, modelId: runtime.modelId }
+      : (this.opts.readDefaultModel ?? (() => readConfiguredDefaultModel(runtime, this.opts.binaryPath)))();
+    if (configured && !isAccountPlanProvider(configured.providerId) && !sameSessionModel(configured, reported) &&
+        !available.some(model => model.disabledReason && sameSessionModel(model, configured))) {
+      return configured;
+    }
+  }
+
   private async applyNewSessionDefaults(defaults: NewSessionDefaults): Promise<void> {
     const warn = (message: string) => this.opts.onEvent({ type: "session_defaults_warning", data: { message } });
     let requestedModelApplied = !defaults.model || sameSessionModel(defaults.model, this.sessionModel);
@@ -1413,7 +1629,8 @@ export class ZCodeClient {
         // that are selectable from the desktop/configured provider catalog.
         // Treat the saved choice like a manual model selection and let the
         // backend command decide whether it is actually usable.
-        const runtime = await this.opts.resolveSessionRuntime?.(defaults.model);
+        const runtime = this.startSessionRuntime && !matchesStartPlanModel(this.startSessionRuntime, defaults.model)
+          ? false : await this.opts.resolveSessionRuntime?.(defaults.model);
         if (!isCurrent()) return;
         if (runtime === false) {
           requestedModelApplied = false;
@@ -1645,9 +1862,11 @@ export class ZCodeClient {
     const sessionId = this.sessionId;
     const generation = this.sessionGeneration;
     if (!sessionId) return { items: [], more: false };
-    const beforeRowId = this.historyRowIds.get(oldestId);
-    if (beforeRowId !== undefined && this.replica) {
-      const epoch = this.replica.logEpoch;
+    const replica = this.replica;
+    if (replica && replica.seq !== null && replica.topic === `conversation/${sessionId}`) {
+      const epoch = replica.logEpoch;
+      const beforeRowId = this.historyRowIds.get(oldestId);
+      if (beforeRowId === undefined) throw new LocalizedError("会话历史已更新，请重新加载更早的消息。");
       let before = beforeRowId;
       let more = false;
       let items: HistoryItem[] = [];
@@ -1655,7 +1874,10 @@ export class ZCodeClient {
         const result = await this.sendRequest("v4/conversation/rowsRange", {
           sessionId, clientMode: "desktop-continuous", beforeRowId: before, limit: 200,
         }) as { rows: unknown[]; hasMore: boolean; atLogEpoch: string };
-        if (this.sessionId !== sessionId || this.sessionGeneration !== generation || result.atLogEpoch !== epoch) return { items: [], more: false };
+        if (this.sessionId !== sessionId || this.sessionGeneration !== generation) return { items: [], more: false };
+        if (this.replica !== replica || replica.logEpoch !== epoch || result.atLogEpoch !== epoch) {
+          throw new LocalizedError("会话历史已更新，请重新加载更早的消息。");
+        }
         const rows = result.rows.map(slimRow).filter((row): row is ConvRow => row !== null);
         items = [...this.projectionHistory(rows), ...items];
         more = result.hasMore;
@@ -1683,6 +1905,191 @@ export class ZCodeClient {
       if (at >= 0 && at < end) start = at;
     }
     return { items: all.slice(start, end), more: start > 0 };
+  }
+
+  async loadSubagentDetails(parentToolCallId: string, childSessionId: string): Promise<void> {
+    const parentSessionId = this.sessionId;
+    if (!parentSessionId || !parentToolCallId || !childSessionId) return;
+    const generation = this.sessionGeneration;
+    const known = this.knownSubagents.get(childSessionId);
+    if (!known || known.parentSessionId !== parentSessionId || known.generation !== generation
+        || known.activity.parentToolCallId !== parentToolCallId) return;
+
+    const existing = this.subagentDetails.get(childSessionId);
+    if (existing?.parentSessionId === parentSessionId && existing.generation === generation) {
+      if (existing.detailsState === "loading" || existing.detailsState === "loaded") {
+        this.publishSubagentDetails(existing);
+        return;
+      }
+    }
+    if (existing?.publishTimer) clearTimeout(existing.publishTimer);
+    const state: SubagentDetailsState = {
+      ...known.activity,
+      parentSessionId,
+      generation,
+      detailsState: "loading",
+      tools: existing?.tools ?? [],
+      thinking: existing?.thinking,
+      timeline: existing?.timeline ?? [],
+      publishTimer: null,
+      liveToolIds: existing?.liveToolIds ?? new Set(),
+      streamSources: existing?.streamSources ?? new Map(),
+      subscribed: existing?.subscribed ?? false,
+    };
+    this.subagentDetails.set(childSessionId, state);
+    this.subagentSessionOwners.set(childSessionId, parentSessionId);
+    this.publishSubagentDetails(state);
+
+    const isCurrent = () => !this.disposed && this.sessionId === parentSessionId
+      && this.sessionGeneration === generation && this.subagentDetails.get(childSessionId) === state;
+    try {
+      // Child sessions are already active while their Agent call is running.
+      // Subscribe before reading the transcript so later tool updates are not missed.
+      if (state.status === "running" && !state.subscribed) {
+        try {
+          await this.sendRequest("session/subscribe", {
+            sessionId: childSessionId,
+            deliveryKind: "desktop-continuous",
+            includeSnapshot: false,
+          }, 10000);
+          state.subscribed = true;
+        } catch (error) {
+          logDebug("Could not subscribe to subagent updates", userFacingError(error));
+        }
+      }
+      if (!isCurrent()) return;
+      let pageItems: HistoryItem[] | undefined;
+      // Active child sessions can expose their live message view. Completed
+      // children are no longer active app-server sessions, so read their
+      // persisted transcript directly instead of trying to resume them.
+      if (state.status === "running") {
+        try { pageItems = (await this.fetchMessages(200, childSessionId)).items; }
+        catch (error) { logDebug("Could not read live subagent transcript", userFacingError(error)); }
+      }
+      if (!pageItems) {
+        try {
+          const stored = loadSubagentMessages(parentSessionId, childSessionId, 200);
+          if (stored) pageItems = stored
+            .map(item => this.normalizeHistoryItem(item, childSessionId))
+            .filter((item): item is HistoryItem => item !== null);
+        } catch (error) {
+          logDebug("Could not read persisted subagent transcript", userFacingError(error));
+        }
+      }
+      if (!pageItems) pageItems = (await this.fetchMessages(200, childSessionId)).items;
+      if (!isCurrent()) return;
+      const userPrompt = pageItems.find(item => item.role === "user" && item.text.trim())?.text;
+      if (userPrompt) state.prompt = userPrompt;
+      const thinking = pageItems.flatMap(item => {
+        if (item.role !== "assistant") return [];
+        const text = item.work?.text?.trim()
+          || item.steps?.filter(step => step.kind === "reasoning").map(step => step.text).join("\n\n").trim();
+        return text ? [text] : [];
+      }).join("\n\n");
+      if (thinking) state.thinking = thinking;
+      const snapshotTimeline: SubagentTimelineEntry[] = [];
+      for (const [itemIndex, item] of pageItems.entries()) {
+        if (item.role !== "assistant") continue;
+        const fallbackSteps: HistoryStep[] = item.steps?.length ? item.steps : [
+          ...(item.work?.text ? [{ kind: "reasoning" as const, text: item.work.text }] : []),
+          ...item.tools.map(tool => ({ kind: "tool" as const, ...tool })),
+        ];
+        fallbackSteps.forEach((step, stepIndex) => {
+          if (step.kind === "reasoning" || step.kind === "text") {
+            if (step.text.trim()) snapshotTimeline.push({
+              id: `${step.kind}:${step.partId ?? `${item.id ?? itemIndex}:${stepIndex}`}`,
+              kind: step.kind,
+              text: step.text,
+            });
+          } else if (step.kind === "tool") {
+            snapshotTimeline.push({
+              id: `tool:${step.toolCallId ?? `${item.id ?? itemIndex}:${stepIndex}`}`,
+              kind: "tool",
+              toolCallId: step.toolCallId,
+              toolName: step.toolName,
+              status: step.status,
+              inputText: step.inputText,
+              outputText: step.outputText,
+              ...(step.fileChange ? { fileChange: step.fileChange } : {}),
+            });
+          }
+        });
+      }
+      const snapshotTools = pageItems.flatMap(item => item.role === "assistant" ? item.tools : []);
+      const toolsById = new Map(state.tools.map((tool, index) => [tool.toolCallId || `snapshot:${index}`, tool]));
+      snapshotTools.forEach((tool, index) => {
+        const key = tool.toolCallId || `snapshot:${index}`;
+        if (tool.toolCallId && state.liveToolIds.has(tool.toolCallId)) return;
+        const previous = toolsById.get(key);
+        if (previous && isTerminalToolStatus(previous.status) && !isTerminalToolStatus(tool.status)) return;
+        toolsById.set(key, {
+          toolCallId: tool.toolCallId,
+          toolName: tool.toolName,
+          status: tool.status,
+          inputText: tool.inputText,
+          outputText: tool.outputText,
+          ...(tool.fileChange ? { fileChange: tool.fileChange } : {}),
+        });
+      });
+      state.tools = [...toolsById.values()];
+      const liveToolsById = new Map(state.tools
+        .filter((tool): tool is SubagentTool & { toolCallId: string } => !!tool.toolCallId && state.liveToolIds.has(tool.toolCallId))
+        .map(tool => [tool.toolCallId, tool]));
+      const liveTextById = new Map(state.timeline
+        .filter((entry): entry is Extract<SubagentTimelineEntry, { kind: "reasoning" | "text" }> => entry.kind !== "tool")
+        .map(entry => [entry.id, entry]));
+      state.timeline = snapshotTimeline.map(entry => {
+        if (entry.kind === "tool") {
+          const live = entry.toolCallId ? liveToolsById.get(entry.toolCallId) : undefined;
+          return live ? { ...entry, ...live } : entry;
+        }
+        const live = liveTextById.get(entry.id);
+        return live ? { ...entry, text: mergeSubagentStreamedText(entry.text, live.text) } : entry;
+      });
+      const timelineEntryIds = new Set(state.timeline.map(entry => entry.id));
+      for (const entry of liveTextById.values()) {
+        if (!timelineEntryIds.has(entry.id)) state.timeline.push(entry);
+      }
+      const timelineToolIds = new Set(state.timeline.flatMap(entry => entry.kind === "tool" && entry.toolCallId ? [entry.toolCallId] : []));
+      for (const tool of liveToolsById.values()) {
+        if (!timelineToolIds.has(tool.toolCallId)) state.timeline.push({ id: `tool:${tool.toolCallId}`, kind: "tool", ...tool });
+      }
+      state.detailsState = "loaded";
+      this.publishSubagentDetails(state);
+    } catch (error) {
+      if (!isCurrent()) return;
+      state.detailsState = state.timeline.length || state.tools.length ? "loaded" : "unavailable";
+      logDebug("Could not read subagent transcript", userFacingError(error));
+      this.publishSubagentDetails(state);
+    }
+  }
+
+  private publishSubagentDetails(state: SubagentDetailsState): void {
+    if (state.publishTimer) clearTimeout(state.publishTimer);
+    state.publishTimer = null;
+    if (this.sessionId !== state.parentSessionId || state.generation !== this.sessionGeneration
+        || this.subagentDetails.get(state.childSessionId) !== state) return;
+    const {
+      parentSessionId,
+      generation: _generation,
+      liveToolIds: _liveToolIds,
+      streamSources: _streamSources,
+      subscribed: _subscribed,
+      publishTimer: _publishTimer,
+      ...activity
+    } = state;
+    this.opts.onEvent({
+      type: "subagent_details",
+      data: { sessionId: parentSessionId, parentToolCallId: activity.parentToolCallId, activity },
+    });
+  }
+
+  private scheduleSubagentDetailsPublish(state: SubagentDetailsState): void {
+    if (state.publishTimer) return;
+    state.publishTimer = setTimeout(() => {
+      state.publishTimer = null;
+      this.publishSubagentDetails(state);
+    }, 50);
   }
 
   private async fetchMessages(
@@ -1732,6 +2139,7 @@ export class ZCodeClient {
           status?: string;
           input?: unknown;
           output?: unknown;
+          metadata?: unknown;
           error?: string;
         };
       }>;
@@ -1810,7 +2218,8 @@ export class ZCodeClient {
           fileChange: parseFileChange(
             toolName,
             part.state?.input,
-            part.state?.output
+            part.state?.output,
+            part.state?.metadata
           ) ?? undefined,
         };
         tools.push(tool);
@@ -1852,6 +2261,8 @@ export class ZCodeClient {
   async readAvailableModels(reuseSnapshot = false): Promise<{
     current?: { providerId: string; modelId: string };
     available: AvailableModel[];
+    /** False when the read failed or the snapshot carried no catalog; `available` is then not a registry. */
+    known: boolean;
   }> {
     const cached = this.snapshotModelCatalog;
     this.snapshotModelCatalog = undefined;
@@ -1860,7 +2271,7 @@ export class ZCodeClient {
       return { ...cached.models, current: this.confirmedModel() ?? cached.models.current };
     }
     const snapshot = await this.readSessionSnapshot();
-    if (!snapshot) return { available: [] };
+    if (!snapshot) return { available: [], known: false };
     return modelsFromSnapshot(snapshot);
   }
 
@@ -1918,6 +2329,7 @@ export class ZCodeClient {
     const replica = this.replica;
     if (!replica) return;
     const previous = replica.rows;
+    const previousEpoch = replica.logEpoch;
     const previousGoalChecks = replica.goal?.verifications.length ?? 0;
     const result = replica.receive(logical);
     if (result === "resync") {
@@ -1926,6 +2338,7 @@ export class ZCodeClient {
     }
     if (result !== "applied") return;
     for (const patch of usagePatchesInFrame(logical)) this.emitContextUsage(patch);
+    if (previousEpoch !== replica.logEpoch) this.historyRowIds.clear();
     this.conversationRows = replica.rows;
     this.lastLogEpoch = replica.logEpoch;
     this.conversationRevision = replica.revision ?? null;
@@ -1943,6 +2356,7 @@ export class ZCodeClient {
     // A goal often arrives on the same frame as the new user row. Publish it
     // before the structural transcript path returns.
     this.publishGoal();
+    this.publishActivity();
     // The completion sentence is stored on the turn when the check finishes.
     // That write is not a new question, so without a redraw it waits for the
     // next send. A restored session already shows it, because loading reads
@@ -1970,17 +2384,23 @@ export class ZCodeClient {
       return !old || old.marker?.fromProvider !== row.marker.fromProvider || old.marker?.fromModel !== row.marker.fromModel
         || old.marker?.toProvider !== row.marker.toProvider || old.marker?.toModel !== row.marker.toModel;
     });
+    const subagentChanged = replica.rows.some(row => {
+      if (row.kind !== "subagent") return false;
+      const old = previous.find(item => item.rowId === row.rowId);
+      return !old || JSON.stringify(old) !== JSON.stringify(row);
+    }) || previous.some(row => row.kind === "subagent" && !replica.rows.some(next => next.rowId === row.rowId));
     // The completion header can arrive after its reasoning and answer rows.
     // Redraw then so a work fold does not stay on its generic label.
     const turnHeaderChanged = replica.rows.some(row => {
-      if (row.kind !== "turnHeader" || row.state === "running" || row.state === "prewarming") return false;
+      if (row.kind !== "turnHeader") return false;
       const old = previous.find(item => item.rowId === row.rowId);
+      if (row.state === "running" || row.state === "prewarming") return row.origin === "backgroundResult" && !old;
       return !old || old.state !== row.state || old.startedAt !== row.startedAt
         || old.endedAt !== row.endedAt || old.activeMs !== row.activeMs;
     });
     // Structural corrections replace the transcript; ordinary streamed text
     // updates exactly one stable row without rebuilding the view.
-    if (snapshot || finishedGoalMarker || compactMarkerChanged || modelMarkerChanged || turnHeaderChanged || goalCheckRecorded || previous.some(row => !replica.rows.some(next => next.rowId === row.rowId)) ||
+    if (snapshot || finishedGoalMarker || compactMarkerChanged || modelMarkerChanged || subagentChanged || turnHeaderChanged || goalCheckRecorded || previous.some(row => !replica.rows.some(next => next.rowId === row.rowId)) ||
         replica.rows.some(row => row.kind === "userInput" && !previous.some(old => old.rowId === row.rowId))) {
       this.publishTranscript();
       this.publishProjectionStatus(true);
@@ -1989,6 +2409,11 @@ export class ZCodeClient {
     }
     for (const row of replica.rows) {
       const old = previous.find(item => item.rowId === row.rowId);
+      // A projected tool result can carry richer metadata than tool.updated.
+      if (row.kind === "toolCall" && (row.output !== old?.output || row.display !== old?.display)) {
+        const tool = normalizeToolRow({ ...row });
+        if (tool.fileChange?.diffPreview !== undefined) this.emitToolCall(tool);
+      }
       if ((row.kind === "assistantText" || row.kind === "reasoning") &&
           (row.text !== old?.text || row.state !== old?.state)) {
         this.opts.onEvent({
@@ -2039,6 +2464,11 @@ export class ZCodeClient {
     const data = { sessionId: this.sessionId, status, message };
     const key = JSON.stringify(data);
     if (!force && key === this.projectionStatusKey) return;
+    if (status === "error" && key !== this.projectionStatusKey) {
+      const details = modelFailureDetails(this.replica?.control?.lastError);
+      logWarn("Model turn failed", details);
+      recordDiagnosticEvent("model_turn_failed", details);
+    }
     this.projectionStatusKey = key;
     this.opts.onEvent({ type: "status", data });
   }
@@ -2049,7 +2479,34 @@ export class ZCodeClient {
 
   private projectionHistory(rows = this.conversationRows): HistoryItem[] {
     const items: HistoryItem[] = [];
-    const turnHeaders = new Map([...this.conversationRows, ...rows].filter(row => row.kind === "turnHeader" && row.turnId).map(row => [row.turnId, row]));
+    const allRows = [...new Map([...this.conversationRows, ...rows].map(row => [row.rowId, row])).values()];
+    const currentRows = new Map(this.conversationRows.map(row => [row.rowId, row]));
+    const turnHeaders = new Map(allRows.filter(row => row.kind === "turnHeader" && row.turnId).map(row => [row.turnId, row]));
+    const subagentsByToolCall = new Map<string, SubagentActivity[]>();
+    for (const row of allRows) {
+      if (row.kind !== "subagent" || !row.parentToolCallId || !row.childSessionId) continue;
+      const currentRow = currentRows.get(row.rowId);
+      const activityFromRow = subagentActivityFromRow(currentRow?.childSessionId === row.childSessionId ? currentRow : row);
+      if (this.sessionId) this.knownSubagents.set(row.childSessionId, {
+        activity: activityFromRow,
+        parentSessionId: this.sessionId,
+        generation: this.sessionGeneration,
+      });
+      const cached = this.subagentDetails.get(row.childSessionId);
+      const activity: SubagentActivity = {
+        ...activityFromRow,
+        ...(cached?.parentSessionId === this.sessionId && cached.generation === this.sessionGeneration ? {
+          detailsState: cached.detailsState,
+          prompt: cached.prompt,
+          thinking: cached.thinking,
+          tools: cached.tools,
+          timeline: cached.timeline,
+        } : { detailsState: "idle" as const }),
+      };
+      const list = subagentsByToolCall.get(row.parentToolCallId) ?? [];
+      list.push(activity);
+      subagentsByToolCall.set(row.parentToolCallId, list);
+    }
     for (const row of rows) {
       const header = turnHeaders.get(row.turnId);
       const workDurationMs = header?.activeMs ?? (header?.startedAt !== undefined && header.endedAt !== undefined
@@ -2063,7 +2520,9 @@ export class ZCodeClient {
       const timing = { ...identity, createdAt: row.createdAt ?? header?.startedAt, endedAt: header?.endedAt, workDurationMs };
       const id = (row.kind === "userInput" ? row.entityId : undefined) ?? `projection:${row.rowId}`;
       this.historyRowIds.set(id, row.rowId);
-      if (row.kind === "userInput") {
+      if (row.kind === "turnHeader" && row.origin === "backgroundResult") {
+        items.push({ id, ...timing, role: "assistant", text: "", tools: [], running, backgroundTurnStart: true });
+      } else if (row.kind === "userInput") {
         // Harness reminders ride the transcript as user rows; only real user
         // input renders as a bubble. Otherwise the injected row becomes the
         // last question, and the real question loses its edit pen.
@@ -2148,10 +2607,12 @@ export class ZCodeClient {
         // question, so it stays its own item and paints between replies.
         items.push({ id, role: "assistant", text: "", ...timing, running: false, tools: [], steps: [modelStep] });
       } else if (row.kind === "toolCall") {
-        const inputText = row.inputText ?? (row.input ? JSON.stringify(row.input) : "");
+        const inputText = row.inputText || (row.input ? JSON.stringify(row.input) : "");
+        const subagents = row.toolCallId ? subagentsByToolCall.get(row.toolCallId) : undefined;
         const tool = { toolCallId: row.toolCallId, toolName: row.toolName ?? "Tool",
           status: mapToolStatus(row.status ?? "running"), inputText, outputText: row.output?.text,
-          fileChange: parseFileChange(row.toolName ?? "", row.input) ?? undefined };
+          fileChange: parseFileChange(row.toolName ?? "", row.input ?? row.inputText, row.output, row.display) ?? undefined,
+          ...(subagents?.length ? { subagents } : {}) };
         items.push({ id, role: "assistant", text: "", ...timing,
           running: active === false ? false : header ? header.state === "running" : tool.status === "running",
           tools: [tool], steps: [{ kind: "tool", ...tool }] });
@@ -2232,16 +2693,42 @@ export class ZCodeClient {
     this.opts.onEvent({ type: "goal_state", data: { sessionId: this.sessionId, goal } });
   }
 
+  conversationActivity(): ConversationReplica["activity"] | undefined {
+    return this.replica?.topic === `conversation/${this.sessionId}` ? this.replica.activity : undefined;
+  }
+
+  private publishActivity(): void {
+    const activity = this.conversationActivity();
+    if (!activity || activity === this.publishedActivity) return;
+    this.publishedActivity = activity;
+    this.opts.onEvent({ type: "conversation_activity", data: { sessionId: this.sessionId, activity } });
+  }
+
+  async stopBackgroundActivity(workId: string): Promise<void> {
+    const work = this.conversationActivity()?.running.find(item => item.workId === workId);
+    if (!work?.cancellable) return;
+    const reply = await this.v4Cas("cancelBackgroundWork", { workId });
+    if (backgroundWorkAlreadyEnded(reply) && this.conversationActivity()?.running.some(item => item.workId === workId)) {
+      void this.resyncConversation();
+    }
+  }
+
   private resetResyncRetry(): void {
     if (this.resyncRetryTimer) clearTimeout(this.resyncRetryTimer);
     this.resyncRetryTimer = null;
     this.resyncFailures = 0;
   }
 
-  private async resyncConversation(): Promise<void> {
+  private async resyncConversation(afterTurn = false): Promise<void> {
     const gen = this.conversationGen;
     const replica = this.replica;
-    if (this.disposed || !replica || this.resyncGeneration === gen || this.snapshotWait || this.resyncRetryTimer) return;
+    if (this.disposed || !replica) return;
+    if (this.resyncGeneration === gen) {
+      if (afterTurn) this.terminalResyncGeneration = gen;
+      return;
+    }
+    if (this.snapshotWait || this.resyncRetryTimer) return;
+    this.terminalResyncGeneration = null;
     this.resyncGeneration = gen;
     this.opts.onEvent({type: "sync_status", data: {sessionId: this.sessionId, active: true}});
     const wait = this.expectSnapshot();
@@ -2267,7 +2754,15 @@ export class ZCodeClient {
       logWarn("conversation resync failed", e);
     } finally {
       if (this.resyncGeneration === gen) this.resyncGeneration = null;
-      if (gen === this.conversationGen && !this.disposed) this.opts.onEvent({type: "sync_status", data: {sessionId: this.sessionId, active: false}});
+      if (gen === this.conversationGen && !this.disposed) {
+        // A turn can finish, or another frame can go missing, after the server
+        // prepared the snapshot for this request.
+        if (!this.resyncRetryTimer && (replica.needsSnapshot || this.terminalResyncGeneration === gen)) {
+          void this.resyncConversation();
+        } else {
+          this.opts.onEvent({type: "sync_status", data: {sessionId: this.sessionId, active: false}});
+        }
+      }
     }
   }
 
@@ -2286,23 +2781,35 @@ export class ZCodeClient {
     this.snapshotWait?.();
   }
 
+  private supersedeSnapshotWait(): void {
+    this.snapshotWaitReject?.(new LocalizedError("会话订阅已被新的订阅取代"));
+  }
+
   private expectSnapshot(): Promise<void> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const finish = () => {
+        clearTimeout(timer);
         this.snapshotWait = null;
+        this.snapshotWaitReject = null;
+      };
+      const timer = setTimeout(() => {
+        finish();
         reject(new LocalizedError("会话快照同步超时，请重新切换会话"));
       }, 15000);
       this.snapshotWait = () => {
-        clearTimeout(timer);
-        this.snapshotWait = null;
+        finish();
         resolve();
+      };
+      this.snapshotWaitReject = (error: Error) => {
+        finish();
+        reject(error);
       };
     });
   }
 
   private async subscribeConversation(): Promise<void> {
     if (!this.sessionId) return;
-    this.snapshotWait?.();
+    this.supersedeSnapshotWait();
     this.resetResyncRetry();
     const gen = ++this.conversationGen;
     const nextTopic = `conversation/${this.sessionId}`;
@@ -2315,6 +2822,7 @@ export class ZCodeClient {
     this.conversationViewKey = "";
     this.queueViewKey = "";
     this.goalViewKey = "";
+    this.publishedActivity = undefined;
     this.projectionStatusKey = "";
     this.lastLogEpoch = "";
     this.conversationRevision = null;
@@ -2365,16 +2873,28 @@ export class ZCodeClient {
       if (typeof openTiming?.snapshotRowCount === "number") this.activeTiming?.note("snapshotRowCount", openTiming.snapshotRowCount);
       if (gen !== this.conversationGen) {
         this.activeTiming?.add("conversationSubscribe", Date.now() - subscribeStarted);
+        const subscriptionId = result.ack?.subscriptionId;
+        if (subscriptionId) {
+          try {
+            await this.sendRequest("v4/conversation/unsubscribe", {
+              topic: nextTopic,
+              subscriptionId,
+              connectionId: "zcode-vscode",
+            }, 5000);
+          } catch (error) {
+            logWarn("conversation unsubscribe failed", error);
+          }
+        }
         return;
       }
       this.conversationTopic = nextTopic;
       this.conversationSubId = result.ack?.subscriptionId ?? "";
       if (!this.conversationSubId) throw new LocalizedError("会话订阅未返回 subscriptionId");
       this.replica = new ConversationReplica(nextTopic, this.conversationSubId);
+      if (result.ack?.logEpoch) this.lastLogEpoch = result.ack.logEpoch;
       const frames = this.pendingConversationFrames ?? [];
       this.pendingConversationFrames = null;
       for (const frame of frames) this.handleConversationFrame(frame);
-      if (result.ack?.logEpoch) this.lastLogEpoch = result.ack.logEpoch;
       await wait;
       this.activeTiming?.add("conversationSubscribe", Date.now() - subscribeStarted);
       if (gen !== this.conversationGen) return;
@@ -2386,7 +2906,8 @@ export class ZCodeClient {
         snapshotRowCount: result.ack?.openTiming?.snapshotRowCount,
       });
     } catch (e) {
-      this.snapshotWait?.();
+      if (e instanceof LocalizedError && e.code === "会话订阅已被新的订阅取代" && gen !== this.conversationGen) return;
+      if (gen === this.conversationGen) this.snapshotWait?.();
       throw e;
     }
   }
@@ -2420,6 +2941,7 @@ export class ZCodeClient {
 
   private async refreshPlanQuota(): Promise<void> {
     if (this.disposed || !this.viewVisible) return;
+    const startPlanAccess = this.opts.startPlanAccess?.();
     const request = ++this.quotaRequest;
     const isCurrent = this.sessionScope();
     const model = this.sessionModel;
@@ -2440,7 +2962,18 @@ export class ZCodeClient {
       }
       if (!this.viewVisible || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) return;
     }
-    const plan = this.opts.readQuotaPlan ? this.opts.readQuotaPlan() : readPlanSelection();
+    let plan = this.opts.readQuotaPlan ? this.opts.readQuotaPlan() : readPlanSelection();
+    if (model && isStartPlanProvider(model.providerId)) {
+      const family = model.providerId.includes("bigmodel") ? "bigmodel" : model.providerId.includes("zai") ? "zai" : null;
+      plan = family ? { family, kind: "start-plan", providerId: model.providerId } : null;
+    } else if (model && isAccountPlanProvider(model.providerId) && model.providerId.includes("individual-coding-plan") ||
+        (!plan && model?.providerId.endsWith("-coding-plan") && this.reusableRuntime(model)?.source === "desktop-personal-oauth")) {
+      const family = model.providerId.includes("bigmodel") ? "bigmodel" : model.providerId.includes("zai") ? "zai" : null;
+      plan = family ? { family, kind: "individual-coding-plan", providerId: model.providerId } : null;
+    } else if (model && isAccountPlanProvider(model.providerId) && model.providerId.includes("team-coding-plan") &&
+        (plan?.kind !== "team-coding-plan" || !model.providerId.includes(plan.family))) {
+      plan = null;
+    }
     if (!plan) {
       if (this.lastQuota.length > 0 || this.lastPlanQuota.length > 0) {
         this.lastPlanQuota = [];
@@ -2452,7 +2985,7 @@ export class ZCodeClient {
     }
     try {
       const readPlan = this.opts.fetchPlanQuota ?? fetchPlanQuota;
-      const quota = await readPlan(plan, this.desktopAppVersion);
+      const quota = await readPlan(plan, this.desktopAppVersion, startPlanAccess);
       if (!this.viewVisible || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) return;
       this.lastPlanQuota = quota;
       this.lastQuota = quota;
@@ -2489,7 +3022,8 @@ export class ZCodeClient {
     }
   }
 
-  private async ensureSessionModel(attachedSnapshot?: SessionSnapshot): Promise<void> {
+  private async ensureSessionModel(attachedSnapshot?: SessionSnapshot, verifiedStartRuntime?: ResolvedRuntime): Promise<void> {
+    const startRuntime = verifiedStartRuntime ?? this.startSessionRuntime;
     if (this.liveModelReady) return;
     const isCurrent = this.sessionScope();
     // The attach path has already subscribed and checked the resume revision.
@@ -2506,23 +3040,38 @@ export class ZCodeClient {
       this.noteRevision(snapshot.runtime?.stateRevision);
     }
     const current = extractModel(snapshot?.settings?.model?.current) || extractModel(snapshot?.session?.model);
-    if (current) {
+    const matchesStart = (model: { providerId: string; modelId: string }) => !startRuntime ||
+      matchesStartPlanModel(startRuntime, model);
+    if (current && matchesStart(current)) {
       await this.alignAndEmitModel(current);
       if (!isCurrent()) return;
       this.liveModelReady = true;
       return;
     }
     const catalog = snapshot ? modelsFromSnapshot(snapshot) : { available: [] };
-    const cliDefault = !catalog.available.length ? (this.opts.readDefaultModel ?? (() => readConfiguredDefaultModel(this.defaultRuntime)))() : undefined;
+    const cliDefault = !catalog.available.length ? (this.opts.readDefaultModel ?? (() => readConfiguredDefaultModel(this.defaultRuntime, this.opts.binaryPath)))() : undefined;
     const tries = [
       ...(cliDefault ? [cliDefault] : []),
       ...catalog.available.filter((m) => !m.disabledReason),
       ...(Array.isArray(snapshot?.settings?.model?.available) ? [] : listStoredProviderModels()),
-    ];
+    ].filter(matchesStart);
+    // A partial workspace catalog may still list yesterday's models. Its
+    // provider ID is usable for asking the backend to confirm today's default.
+    if (!tries.length && startRuntime) {
+      const planRows = catalog.available.filter(row => sameDesktopLogin(startRuntime, row.providerId));
+      const registered = planRows.find(row => !row.disabledReason);
+      if (registered && !planRows.some(row => row.modelId.toLowerCase() === startRuntime.modelId.toLowerCase())) {
+        tries.push({ providerId: registered.providerId, modelId: startRuntime.modelId });
+      }
+    }
     // Cold sessions advertise an empty registry before the first send loads
     // their workspace profile. The backend resolves its configured default
     // after its identity is persisted; an empty shell is not evidence of an invalid model.
     if (!tries.length && Array.isArray(snapshot?.settings?.model?.available) && !snapshot.settings.model.available.length) {
+      if (startRuntime) {
+        if (reusable) return this.ensureSessionModel(undefined, verifiedStartRuntime);
+        throw new LocalizedError("暂时没有可用的模型。");
+      }
       if (reusable) return this.ensureSessionModel();
       return;
     }
@@ -2532,12 +3081,13 @@ export class ZCodeClient {
       try {
         let runtime: ResolvedRuntime | null | false | undefined;
         try {
-          runtime = await this.opts.resolveSessionRuntime?.(m);
+          runtime = verifiedStartRuntime && this.reusableRuntime(m)?.apiKey === verifiedStartRuntime.apiKey
+            ? verifiedStartRuntime : await this.opts.resolveSessionRuntime?.(m);
         } catch (error) {
           logWarn("Could not validate default model against desktop inventory", m.providerId, m.modelId, error);
         }
         if (!isCurrent()) return;
-        if (runtime === false) {
+        if (runtime === false || (startRuntime && this.opts.resolveSessionRuntime && !runtime)) {
           logWarn("Skipping unavailable default model", m.providerId, m.modelId);
           continue;
         }
@@ -2552,7 +3102,7 @@ export class ZCodeClient {
     if (isCurrent()) {
       // An empty workspace registry may populate only during the first model
       // operation. Refresh once before ruling out the attached candidates.
-      if (reusable) return this.ensureSessionModel();
+      if (reusable) return this.ensureSessionModel(undefined, verifiedStartRuntime);
       throw lastError ?? new LocalizedError("暂时没有可用的模型。");
     }
   }
@@ -2572,7 +3122,7 @@ export class ZCodeClient {
     let staleAttempts = 0;
     const retryModelSwitchWithTargetThought = async (error: unknown): Promise<boolean> => {
       const message = error instanceof Error ? error.message : String(error);
-      if (retriedWithTargetThought || !/reasoning level is required|unsupported reasoning effort/i.test(message)) {
+      if (retriedWithTargetThought || !/reasoning level is required|unsupported reasoning effort|reasoning effort .* is not supported/i.test(message)) {
         return false;
       }
       // Some app-server versions can apply the new model before rejecting an
@@ -2583,14 +3133,20 @@ export class ZCodeClient {
       const activeModel = extractModel(snapshot?.settings?.model?.current)
         || extractModel(snapshot?.session?.model)
         || extractModel(snapshot?.settings?.model?.lastUsed);
-      if (!activeModel || activeModel.providerId !== providerId || activeModel.modelId !== modelId) return false;
+      if (!activeModel || activeModel.providerId !== providerId || activeModel.modelId !== modelId) {
+        if (!thought || !/unsupported reasoning effort|reasoning effort .* is not supported/i.test(message)) return false;
+        // The wire field is required. An empty string selects the target default.
+        thought = "";
+        retriedWithTargetThought = true;
+        return true;
+      }
       const levelSettings = snapshot?.settings?.thoughtLevel;
       const supported = (levelSettings?.available ?? [])
         .map(level => String(level.value ?? "").trim())
         .filter(Boolean);
-      if (!supported.length) return false;
+      if (!supported.length && !thought) return false;
       thought = [levelSettings?.current, levelSettings?.defaultLevel, ...supported]
-        .find(level => typeof level === "string" && supported.includes(level))!;
+        .find(level => typeof level === "string" && supported.includes(level)) ?? "";
       retriedWithTargetThought = true;
       this.applySnapshotSettings(snapshot);
       logWarn("Retrying model switch with a reasoning level supported by the target model", {
@@ -2623,7 +3179,7 @@ export class ZCodeClient {
         continue;
       }
       if (result.status && result.status !== "accepted" && result.reasonCode !== "config.unchanged") {
-        const error = new Error(result.message || result.reasonCode || result.status);
+        const error = modelSwitchRejection(result);
         if (await retryModelSwitchWithTargetThought(error)) continue;
         throw error;
       }
@@ -2633,11 +3189,12 @@ export class ZCodeClient {
       if (result.reasonCode === "config.unchanged") {
         /* already on this model */
       } else {
-        throw new Error(result.message || result.reasonCode || result.status);
+        throw modelSwitchRejection(result);
       }
     }
     await this.alignAndEmitModel({ providerId, modelId });
     if (!isCurrent()) return;
+    if (!isStartPlanProvider(providerId)) this.startSessionRuntime = null;
     this.liveModelReady = true;
     // Thought levels depend on the model that was just selected. The subscribe
     // snapshot was taken before that, so the next controls read must hit the server.
@@ -2786,7 +3343,7 @@ export class ZCodeClient {
     return true;
   }
 
-  async sendMessage(content: string, attachments: ImageAttachment[] = []): Promise<void> {
+  async sendMessage(content: string, attachments: ImageAttachment[] = [], commandId?: string): Promise<void> {
     if (!this.sessionId) throw new LocalizedError("没有活动会话，请先启动 ZCode。");
     if (!this.acceptLive) throw new LocalizedError("正在切换会话，请稍后发送。");
     const sessionId = this.sessionId;
@@ -2796,39 +3353,76 @@ export class ZCodeClient {
       if (attachments.length) {
         if (sessionId !== this.sessionId) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
         await this.ensureSessionModel();
-        await this.insertQueuedMessage(content,{immediate:true,attachments});
-      } else await this.sendMessageInner(sessionId, content);
+        await this.insertQueuedMessage(content, { immediate: true, attachments, commandId });
+      } else await this.sendMessageInner(sessionId, content, commandId);
     });
   }
 
   private async requireAvailableSessionModel(): Promise<void> {
+    if (this.startSessionRuntime && !this.liveModelReady) {
+      throw new LocalizedError("该模型已不可用，请刷新模型列表后重新选择。");
+    }
     if (this.sessionId && this.pendingSessionRestores.has(this.sessionId)) {
       throw new LocalizedError("会话权限尚未恢复完成，请重新连接或明确选择权限后重试。");
     }
     const isCurrent = this.sessionScope();
     const model = this.sessionModel ?? this.defaultRuntime;
-    if (!model || !this.opts.isSessionModelAvailable) return;
-    const available = await this.opts.isSessionModelAvailable(model);
-    if (!isCurrent() || !sameSessionModel(model, this.sessionModel ?? this.defaultRuntime)) {
-      throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+    if (!model) return;
+    const assertCurrentModel = () => {
+      if (!isCurrent() || !sameSessionModel(model, this.sessionModel ?? this.defaultRuntime)) {
+        throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+      }
+    };
+    if (this.opts.isSessionModelAvailable) {
+      const available = await this.opts.isSessionModelAvailable(model);
+      assertCurrentModel();
+      if (!available) throw new LocalizedError("该模型已不可用，请刷新模型列表后重新选择。");
     }
-    if (!available) throw new LocalizedError("该模型已不可用，请刷新模型列表后重新选择。");
+    if (isStartPlanProvider(model.providerId) && this.opts.resolveSessionRuntime
+      && (!this.sessionRuntime || !matchesStartPlanModel(this.sessionRuntime, model))) {
+      const runtime = await this.opts.resolveSessionRuntime(model);
+      assertCurrentModel();
+      if (!runtime) throw new LocalizedError("该模型已不可用，请刷新模型列表后重新选择。");
+      this.sessionRuntime = runtime;
+    }
+    if (!this.providersNeedingAuthRefresh.has(model.providerId)) return;
+
+    const reconnect = "模型认证需要刷新，请确认桌面端的凭据有效，点击「重新读取登录」后重试。";
+    // A registry refresh reloads configured providers. Desktop plans can also
+    // require account sync or request-time auth, so use the reconnect path.
+    if (isAccountPlanProvider(model.providerId)) throw new LocalizedError(reconnect);
+    const runtime = await this.opts.resolveSessionRuntime?.(model);
+    assertCurrentModel();
+    if (runtime === false) throw new LocalizedError("该模型已不可用，请刷新模型列表后重新选择。");
+    if (!runtime || this.isRejectedAuth(runtime.apiKey)) throw new LocalizedError(reconnect);
+    try {
+      const result = await this.sendRequest("provider/refreshRegistry", { reason: "extension-auth-retry" }, 5000) as
+        { refreshed?: boolean } | undefined;
+      if (result?.refreshed !== true) throw new Error("Provider registry refresh was not acknowledged");
+    } catch (error) {
+      assertCurrentModel();
+      logWarn("Could not refresh provider registry after authentication failure", error);
+      throw new LocalizedError(reconnect);
+    }
+    assertCurrentModel();
+    this.sessionRuntime = { ...runtime, modelId: model.modelId };
+    this.providersNeedingAuthRefresh.delete(model.providerId);
   }
 
-  private async sendMessageInner(sessionId: string, content: string): Promise<void> {
+  private async sendMessageInner(sessionId: string, content: string, commandId?: string): Promise<void> {
     if (sessionId !== this.sessionId) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
     await this.ensureSessionModel();
     this.releaseStopWait();
     const goal = parseGoalCommand(content);
     if (goal) {
-      await this.dispatchGoalCommand(sessionId, goal);
+      await this.dispatchGoalCommand(sessionId, goal, commandId);
       this.stopping = false;
       return;
     }
     // Use the same desktop command path as follow-ups and attachments. A
     // legacy session/send turn does not drive the v4 queue's auto-drain.
     if (this.replica?.topic === `conversation/${sessionId}` && this.replica.seq !== null) {
-      await this.insertQueuedMessage(content, { immediate: true });
+      await this.insertQueuedMessage(content, { immediate: true, commandId });
       this.stopping = false;
       return;
     }
@@ -2842,11 +3436,12 @@ export class ZCodeClient {
             sessionId,
             content,
           },
-          0
+          15000
         );
         this.stopping = false;
         return;
       } catch (e) {
+        if (e instanceof SendStatusUnknownError) throw e;
         lastError = e as Error;
         const message = lastError.message;
         if (this.stopping && isStopLikeError(message)) {
@@ -2976,10 +3571,21 @@ export class ZCodeClient {
         await this.requestSessionStop(sessionId);
         if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
         await this.waitForTurnIdle(4000);
+        if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+        if (this.turnActive()) throw new LocalizedError("无法停止当前回复，编辑已取消。");
       } catch (e) {
         if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+        if (e instanceof LocalizedError && (
+          e.code === "会话已切换，请在当前会话重新发送。" || e.code === "无法停止当前回复，编辑已取消。"
+        )) throw e;
         const message = e instanceof Error ? e.message : String(e);
-        if (!/guard\.stopTargetChanged/.test(message)) logWarn("stop before edit failed", e);
+        // The stop target already moved. Continue only when that turn is actually idle.
+        if (/guard\.stopTargetChanged/.test(message)) {
+          if (this.turnActive()) throw new LocalizedError("无法停止当前回复，编辑已取消。");
+        } else {
+          logWarn("stop before edit failed", e);
+          throw new LocalizedError("停止当前回复失败，编辑已取消。");
+        }
       }
     }
     if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
@@ -3123,7 +3729,8 @@ export class ZCodeClient {
     if (
       result.status &&
       result.status !== "accepted" &&
-      result.status !== "duplicate"
+      result.status !== "duplicate" &&
+      !(type === "cancelBackgroundWork" && backgroundWorkAlreadyEnded(result))
     ) {
       throw new Error(result.message || result.reasonCode || result.status);
     }
@@ -3276,17 +3883,24 @@ export class ZCodeClient {
     const timing = this.activeTiming;
     const started = performance.now();
     timing?.addCount("runtimeHeadersRequests");
-    const p = (params ?? {}) as { providerId?: string; rejectedProjectTokenFingerprint?: string; expectedAccountScope?: string };
+    const p = (params ?? {}) as {
+      providerId?: string; sessionId?: string; turnId?: string;
+      rejectedProjectTokenFingerprint?: string; expectedAccountScope?: string;
+    };
     const providerId = p.providerId?.trim() || "";
+    if (p.rejectedProjectTokenFingerprint) this.rejectedAuthFingerprints.add(p.rejectedProjectTokenFingerprint);
     try {
       await this.awaitStartupLogin();
       if (this.disposed) return;
       const cached = this.reusableRuntime({ providerId });
-      const held = cached?.apiKeyId ? null : cached;
+      // Start Plan uses the desktop JWT, which can rotate or disappear
+      // independently of the runtime kept for the currently open chat.
+      const isStartPlan = /^(?:account|builtin):(?:bigmodel|zai)-start-plan$/.test(providerId);
+      const held = isStartPlan || cached?.apiKeyId ? null : cached;
       timing?.addCount(held ? "runtimeHeadersCacheHits" : "runtimeHeadersCacheMisses");
-      const stale = this.loginStale ? [this.sessionRuntime, this.defaultRuntime].find(
-        runtime => runtime?.apiKeyId && sameDesktopLogin(runtime, providerId)
-      ) : undefined;
+      const stale = [this.sessionRuntime, this.defaultRuntime].find(
+        runtime => runtime && sameDesktopLogin(runtime, providerId) && this.isRejectedAuth(runtime.apiKey)
+      );
       const rejectedFingerprint = p.rejectedProjectTokenFingerprint ?? (stale
         ? createHash("sha256").update(stale.apiKey).digest("hex") : undefined);
       const auth: PlanAuth | null = held
@@ -3295,12 +3909,13 @@ export class ZCodeClient {
           ? await (this.opts.resolveProviderAuth ?? resolveProviderRequestAuth)(providerId, this.desktopAppVersion, rejectedFingerprint)
           : null;
       if (this.disposed) return;
-      if (!auth?.apiKey || (p.expectedAccountScope && p.expectedAccountScope !== auth.accountScope)) {
+      if (!auth?.apiKey || this.isRejectedAuth(auth.apiKey)
+        || (p.expectedAccountScope && p.expectedAccountScope !== auth.accountScope)) {
         this.write({
           id,
           result: {
             headersApplied: false,
-            errorMessage: p.expectedAccountScope && auth?.apiKey
+            errorMessage: p.expectedAccountScope && auth?.apiKey && p.expectedAccountScope !== auth.accountScope
               ? "The desktop account or plan changed during this request"
               : "No ZCode desktop login is available for this plan",
           },
@@ -3308,6 +3923,7 @@ export class ZCodeClient {
         return;
       }
       // Refresh matching caches only after obtaining a usable replacement key.
+      this.providersNeedingAuthRefresh.delete(providerId);
       for (const field of ["sessionRuntime", "defaultRuntime"] as const) {
         const runtime = this[field];
         if (runtime && sameDesktopLogin(runtime, providerId)) {
@@ -3322,6 +3938,7 @@ export class ZCodeClient {
           requestAuth: { apiKey: auth.apiKey, ...(auth.apiKeyId ? { apiKeyId: auth.apiKeyId, accountScope: auth.accountScope } : {}) },
         },
       });
+      if (p.sessionId && p.turnId) this.rememberTurnAuth(p.sessionId, p.turnId, providerId, auth.apiKey);
     } catch (e) {
       if (this.disposed) return;
       logWarn("provider runtime headers failed", e);
@@ -3355,7 +3972,13 @@ export class ZCodeClient {
       }>;
     };
     const requestId = p.requestId || String(id);
-    const owner = p.sessionId || this.sessionId || undefined;
+    const explicitSession = typeof p.sessionId === "string" && p.sessionId.length > 0;
+    const inferredSession = !explicitSession;
+    if (inferredSession && (!this.acceptLive || !this.sessionId)) {
+      this.respondToServer([id], { decision: "deny", reason: "No current session" });
+      return;
+    }
+    const owner = explicitSession ? p.sessionId : this.sessionId || undefined;
     const existing = this.pendingPermissions.get(requestId);
     if (existing) {
       existing.rpcIds.push(id);
@@ -3386,6 +4009,7 @@ export class ZCodeClient {
       rpcIds: [id],
       requestId,
       sessionId: owner,
+      ...(inferredSession ? { inferredSession: true } : {}),
       toolCallId: p.toolCallId,
       toolName: p.toolName || "tool",
       reason: p.reason,
@@ -3424,7 +4048,13 @@ export class ZCodeClient {
       }>;
     };
     const requestId = p.requestId || String(id);
-    const owner = p.sessionId || this.sessionId || undefined;
+    const explicitSession = typeof p.sessionId === "string" && p.sessionId.length > 0;
+    const inferredSession = !explicitSession;
+    if (inferredSession && (!this.acceptLive || !this.sessionId)) {
+      this.respondToServer([id], { action: "cancel", reason: "No current session" });
+      return;
+    }
+    const owner = explicitSession ? p.sessionId : this.sessionId || undefined;
     const existing = this.pendingUserInputs.get(requestId);
     if (existing) {
       existing.rpcIds.push(id);
@@ -3438,6 +4068,7 @@ export class ZCodeClient {
       rpcIds: [id],
       requestId,
       sessionId: owner,
+      ...(inferredSession ? { inferredSession: true } : {}),
       toolName: p.toolName,
       prompt: p.prompt,
       schema: p.schema,
@@ -3457,6 +4088,19 @@ export class ZCodeClient {
     if (!this.shouldShowInteraction(owner)) return;
     this.beginAssistantSegment();
     this.opts.onEvent({ type: "user_input_request", data: request });
+  }
+
+  private denyInferredInteractions(reason: string): void {
+    for (const [id, pending] of this.pendingPermissions) {
+      if (!pending.inferredSession) continue;
+      this.pendingPermissions.delete(id);
+      this.respondToServer(pending.rpcIds, { decision: "deny", reason });
+    }
+    for (const [id, pending] of this.pendingUserInputs) {
+      if (!pending.inferredSession) continue;
+      this.pendingUserInputs.delete(id);
+      this.respondToServer(pending.rpcIds, { action: "cancel", reason });
+    }
   }
 
   private denyPendingInteractions(reason: string, sessionId?: string): void {
@@ -3503,26 +4147,54 @@ export class ZCodeClient {
     }
     return new Promise((resolve, reject) => {
       const id = this.msgId++;
+      const command = params as { type?: string; sessionId?: string } | undefined;
+      const sendsMessage = method === "session/send" || (method === "v4/command" && command?.type === "sendText");
+      const owner = command?.sessionId;
+      const unknownSendStatus = sendsMessage ? () => new SendStatusUnknownError(
+        !owner || owner === this.sessionId ? this.turnActive() : this.runningSessionIds.has(owner)
+      ) : undefined;
       const timer =
         timeoutMs > 0
           ? setTimeout(() => {
               if (this.pending.has(id)) {
                 this.pending.delete(id);
                 if (method === "session/resume") this.noteLateResume(id);
-                reject(new Error(`Request ${method} timed out after ${timeoutMs}ms`));
+                reject(unknownSendStatus?.() ?? new Error(`Request ${method} timed out after ${timeoutMs}ms`));
               }
             }, timeoutMs)
           : undefined;
-      this.pending.set(id, { resolve, reject, timer, method, timing: this.activeTiming });
-      this.write({ id, method, params });
+      this.pending.set(id, { resolve, reject, timer, method, timing: this.activeTiming, unknownSendStatus });
+      const rejectWrite = (error: unknown) => {
+        if (!this.pending.delete(id)) return;
+        if (timer) clearTimeout(timer);
+        reject(error);
+      };
+      try {
+        this.write({ id, method, params }, rejectWrite);
+      } catch (error) {
+        rejectWrite(error);
+      }
     });
   }
 
-  private write(msg: ZCodeMessage): void {
+  private write(msg: ZCodeMessage, onError?: (error: Error) => void): void {
     if (!this.proc?.stdin) {
       throw new LocalizedError("ZCode 标准输入不可用");
     }
-    this.proc.stdin.write(JSON.stringify(msg) + "\n");
+    const payload = JSON.stringify(msg) + "\n";
+    const fail = (error: unknown) => {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "EPIPE") logWarn("ZCode stdin closed", code);
+      else logWarn("ZCode stdin write failed", code ?? "write-failed");
+      onError?.(new LocalizedError("ZCode 标准输入不可用"));
+    };
+    try {
+      this.proc.stdin.write(payload, (error) => {
+        if (error) fail(error);
+      });
+    } catch (error) {
+      fail(error);
+    }
   }
 
   private handleLine(line: string): void {
@@ -3534,7 +4206,7 @@ export class ZCodeClient {
     try {
       msg = JSON.parse(line);
     } catch {
-      logError("Failed to parse line", line.slice(0, 200));
+      logError("Failed to parse line", redactSecrets(line.slice(0, 200)));
       return;
     }
     const parseMs = performance.now() - parseStarted;
@@ -3545,6 +4217,7 @@ export class ZCodeClient {
       const timing = this.activeTiming;
       const started = performance.now();
       try { this.handleNotification(msg as ZCodeNotification); }
+      catch (error) { logError("Failed to handle notification", error); }
       finally { timing?.add("notificationHandlingMs", performance.now() - started); }
     } else if ("id" in msg && "result" in msg) {
       this.settleLateResume(msg.id);
@@ -3573,9 +4246,9 @@ export class ZCodeClient {
         const message = `${err.error.code}: ${err.error.message}`;
         if (/\b401\b|unauthorized/i.test(message)) {
           this.loginStale = true;
-          for (const runtime of [this.sessionRuntime, this.defaultRuntime]) {
-            if (runtime?.apiKey) invalidatePlanAuth(runtime.apiKey);
-          }
+          const runtime = this.sessionRuntime ?? this.defaultRuntime;
+          if (runtime?.apiKey) this.rejectAuth(runtime.apiKey);
+          if (this.defaultRuntime && this.defaultRuntime !== runtime) invalidatePlanAuth(this.defaultRuntime.apiKey);
         }
         pending.reject(
           new Error(`ZCode error ${message}`)
@@ -3649,31 +4322,85 @@ export class ZCodeClient {
       timestamp?: number;
       seq?: number;
       sessionId?: string;
+      turnId?: string;
       type?: string;
       payload?: {
         kind?: string;
         partId?: string;
         assistantMessageId?: string;
+        messageId?: string;
+        field?: string;
         delta?: string;
         title?: string;
         toolName?: string;
+        toolCallId?: string;
+        parentToolCallId?: string;
+        childToolCallId?: string;
+        childSessionId?: string;
+        agentId?: string;
+        source?: string;
+        input?: unknown;
         status?: string;
         message?: string;
+        error?: {
+          message?: string;
+          detail?: string;
+          type?: string;
+          attribution?: { source?: string; providerId?: string; statusCode?: number };
+        };
       };
     };
 
     if (!p?.type) return;
-    if (p.type === "model.streaming") return;
+    if (!replay && (p.type === "turn.completed" || p.type === "turn.failed")) {
+      const id = p.sessionId && p.turnId ? JSON.stringify([p.sessionId, p.turnId]) : undefined;
+      const failure = p.payload?.error?.attribution;
+      if (p.type === "turn.failed" && failure?.source === "provider" && failure.statusCode === 401 && failure.providerId) {
+        // Without a headers exchange we cannot tell which key the backend loaded from its own config.
+        const apiKey = id ? this.turnAuth.get(id)?.get(failure.providerId) : undefined;
+        if (apiKey) this.rejectAuth(apiKey);
+        else this.providersNeedingAuthRefresh.add(failure.providerId);
+      }
+      if (id) this.turnAuth.delete(id);
+    }
+    // Parent sessions use the conversation projection for text, but an
+    // expanded child has no parent projection to drive its live transcript.
+    // Let its streamed text and reasoning reach the child-specific handler.
+    if (p.type === "model.streaming" && p.payload?.kind !== "tool_call"
+        && !(p.sessionId && this.subagentDetails.has(p.sessionId))) return;
     if (p.sessionId === this.sessionId && this.projectionPhase() && (p.type === "turn.started" || p.type === "turn.completed" || p.type === "turn.failed")) {
-      if (p.type !== "turn.started") void this.resyncConversation();
+      if (p.type !== "turn.started") void this.resyncConversation(true);
       return;
     }
-    if (!replay) this.noteSessionTurn(p.sessionId, p.type);
+    const childSession = p.sessionId ? this.subagentDetails.get(p.sessionId) : undefined;
+    const childOwner = p.sessionId ? this.subagentSessionOwners.get(p.sessionId) : undefined;
+    if (!replay && !childSession && !childOwner) {
+      this.noteSessionTurn(p.sessionId || (this.acceptLive ? this.sessionId ?? undefined : undefined), p.type);
+    }
     if (!this.acceptLive) {
       if (p.sessionId) this.heldSessionEvents.push(params);
       return;
     }
-    if (p.sessionId && this.sessionId && p.sessionId !== this.sessionId) return;
+    if (p.sessionId && this.sessionId && p.sessionId !== this.sessionId) {
+      const child = childSession;
+      if (child?.parentSessionId === this.sessionId && child.generation === this.sessionGeneration) {
+        this.handleSubagentSessionEvent(p, child);
+      }
+      if (childOwner && (p.type === "turn.completed" || p.type === "turn.failed")) {
+        this.subagentSessionOwners.delete(p.sessionId);
+      }
+      return;
+    }
+
+    if (p.type === "model.streaming") {
+      // Scheduled events may omit input already delivered by this stream.
+      if (p.payload?.toolCallId && p.payload.input !== undefined) {
+        if (!this.routeSubagentToolEvent(p.payload, "scheduled")) {
+          this.emitToolCall(normalizeToolUpdated({ ...p.payload, kind: "scheduled" }));
+        }
+      }
+      return;
+    }
 
     if (p.type === "session.updated" && p.payload) {
       this.emitContextUsage(p.payload);
@@ -3695,20 +4422,16 @@ export class ZCodeClient {
       });
       void this.refreshPlanQuota();
       // Reconcile the final text even when a final fragmented frame had no successor to expose a gap.
-      void this.resyncConversation();
+      void this.resyncConversation(true);
     } else if (p.type === "turn.failed") {
-      const payload = p.payload as
-        | {
-            message?: string;
-            error?: { message?: string; detail?: string; type?: string };
-          }
-        | undefined;
+      const payload = p.payload;
       const message =
         payload?.error?.message ||
         payload?.error?.detail ||
         payload?.message ||
         "The model failed to complete this turn";
       logWarn("turn.failed", message, payload?.error);
+      recordDiagnosticEvent("model_turn_failed", modelFailureDetails({ ...payload?.error, message }));
       this.opts.onEvent({
         type: "session_error",
         data: { message },
@@ -3720,8 +4443,145 @@ export class ZCodeClient {
         data: { title: p.payload.title, sessionId: this.sessionId },
       });
     } else if (p.type === "tool.updated") {
-      this.emitToolCall(normalizeToolUpdated(p.payload));
+      if (!this.routeSubagentToolEvent(p.payload)) this.emitToolCall(normalizeToolUpdated(p.payload));
     }
+  }
+
+  private handleSubagentSessionEvent(
+    event: { type?: string; sessionId?: string; payload?: {
+      kind?: string;
+      toolCallId?: string;
+      parentToolCallId?: string;
+      childToolCallId?: string;
+      childSessionId?: string;
+      agentId?: string;
+      source?: string;
+      toolName?: string;
+      assistantMessageId?: string;
+      partId?: string;
+      messageId?: string;
+      field?: string;
+      delta?: string;
+    } },
+    state: SubagentDetailsState
+  ): void {
+    if (event.payload?.parentToolCallId && event.payload.parentToolCallId !== state.parentToolCallId) return;
+    if (event.payload?.childSessionId && event.payload.childSessionId !== state.childSessionId) return;
+    if (event.payload?.agentId && state.agentId && event.payload.agentId !== state.agentId) return;
+    if (event.type === "turn.started") {
+      state.status = "running";
+      state.startedAt ??= Date.now();
+      state.endedAt = undefined;
+      this.publishSubagentDetails(state);
+      return;
+    }
+    if (event.type === "turn.completed" || event.type === "turn.failed") {
+      state.status = event.type === "turn.completed" ? "completed" : "failed";
+      state.endedAt = Date.now();
+      this.publishSubagentDetails(state);
+      return;
+    }
+    const streamKind = event.type === "model.streaming" ? event.payload?.kind : undefined;
+    const partField = event.type === "part.delta" ? event.payload?.field : undefined;
+    const partDelta = event.type === "part.delta" && (partField === "reasoning" || partField === "text");
+    if (streamKind === "reasoning_start" || streamKind === "reasoning_delta"
+        || streamKind === "text_start" || streamKind === "text_delta" || partDelta) {
+      const kind: "reasoning" | "text" = partDelta
+        ? partField as "reasoning" | "text"
+        : streamKind!.startsWith("reasoning") ? "reasoning" : "text";
+      const partKey = event.payload?.partId ?? event.payload?.assistantMessageId ?? event.payload?.messageId ?? "stream";
+      const id = `${kind}:${partKey}`;
+      const source = partDelta ? "part" : "model";
+      const previousSource = state.streamSources.get(id);
+      if (previousSource && previousSource !== source) return;
+      state.streamSources.set(id, source);
+      const index = state.timeline.findIndex(entry => entry.id === id);
+      const previous = index >= 0 ? state.timeline[index] : undefined;
+      const delta = partDelta || streamKind!.endsWith("_delta") ? event.payload?.delta ?? "" : "";
+      const next: SubagentTimelineEntry = {
+        id,
+        kind,
+        text: previous?.kind === kind ? previous.text + delta : delta,
+      };
+      if (index < 0) state.timeline.push(next);
+      else state.timeline[index] = next;
+      state.detailsState = "loaded";
+      this.scheduleSubagentDetailsPublish(state);
+      return;
+    }
+    if (event.type !== "tool.updated" && !(event.type === "model.streaming" && streamKind === "tool_call")) return;
+    const tool = normalizeToolUpdated({
+      ...event.payload,
+      toolCallId: event.payload?.childToolCallId ?? event.payload?.toolCallId,
+    });
+    if (!tool.toolCallId) return;
+    const index = state.tools.findIndex(item => item.toolCallId === tool.toolCallId);
+    const next: SubagentTool = {
+      toolCallId: tool.toolCallId,
+      toolName: tool.toolName || state.tools[index]?.toolName || "tool",
+      status: tool.status,
+      inputText: tool.inputText || state.tools[index]?.inputText,
+      outputText: tool.outputText || state.tools[index]?.outputText,
+      ...((tool.fileChange ?? state.tools[index]?.fileChange) ? { fileChange: tool.fileChange ?? state.tools[index]?.fileChange } : {}),
+    };
+    if (index < 0) state.tools.push(next);
+    else state.tools[index] = next;
+    const timelineEntry: SubagentTimelineEntry = { id: `tool:${tool.toolCallId}`, kind: "tool", ...next };
+    const timelineIndex = state.timeline.findIndex(entry => entry.kind === "tool" && entry.toolCallId === tool.toolCallId);
+    if (timelineIndex < 0) state.timeline.push(timelineEntry);
+    else state.timeline[timelineIndex] = timelineEntry;
+    state.liveToolIds.add(tool.toolCallId);
+    state.detailsState = "loaded";
+    this.publishSubagentDetails(state);
+  }
+
+  /** Subagent tool events can be echoed on the parent session stream. Keep them
+   * out of the main transcript and attach them to the matching child when its
+   * details are open. If the child is not open yet, its transcript read will
+   * supply the missed event when the user expands it. */
+  private routeSubagentToolEvent(raw: unknown, fallbackKind?: string): boolean {
+    if (!raw || typeof raw !== "object") return false;
+    const event = raw as {
+      kind?: string;
+      source?: string;
+      toolCallId?: string;
+      childToolCallId?: string;
+      toolName?: string;
+      parentToolCallId?: string;
+      childSessionId?: string;
+      agentId?: string;
+    };
+    const toolCallId = event.childToolCallId ?? event.toolCallId;
+    const rememberedOwner = toolCallId ? this.subagentToolOwners.get(toolCallId) : undefined;
+    const isSubagent = event.source === "subagent" || !!event.childToolCallId || !!event.childSessionId
+      || !!event.parentToolCallId
+      || rememberedOwner?.generation === this.sessionGeneration;
+    if (!isSubagent) return false;
+
+    const candidates = [...this.knownSubagents.entries()].filter(([childSessionId, known]) =>
+      known.parentSessionId === this.sessionId && known.generation === this.sessionGeneration
+      && (!rememberedOwner || childSessionId === rememberedOwner.childSessionId)
+      && (!event.childSessionId || childSessionId === event.childSessionId)
+      && (!event.parentToolCallId || known.activity.parentToolCallId === event.parentToolCallId)
+      && (!event.agentId || known.activity.agentId === event.agentId));
+    if (candidates.length === 1) {
+      const [childSessionId, known] = candidates[0];
+      if (toolCallId) this.subagentToolOwners.set(toolCallId, { childSessionId, generation: this.sessionGeneration });
+      const state = this.subagentDetails.get(childSessionId);
+      if (state && state.parentSessionId === this.sessionId && state.generation === this.sessionGeneration
+          && state.parentToolCallId === known.activity.parentToolCallId) {
+        this.handleSubagentSessionEvent({
+          type: "tool.updated",
+          sessionId: childSessionId,
+          payload: {
+            ...event,
+            kind: event.kind ?? fallbackKind,
+            toolCallId: event.childToolCallId ?? event.toolCallId,
+          },
+        }, state);
+      }
+    }
+    return true;
   }
 
   private beginAssistantSegment(): void {
@@ -3772,6 +4632,7 @@ export class ZCodeClient {
           });
           break;
         case "toolCall": {
+          if (this.routeSubagentToolEvent(row)) break;
           this.emitToolCall(normalizeToolRow(row));
           break;
         }
@@ -3841,12 +4702,14 @@ export class ZCodeClient {
     this.snapshotWait?.();
     this.sessionGeneration++;
     this.denyPendingInteractions("Client disposed");
-    for (const [, p] of this.pending) {
-      if (p.timer) clearTimeout(p.timer);
-      p.reject(new LocalizedError("ZCode 客户端已关闭"));
-    }
-    this.pending.clear();
-    this.clearLateResumes();
+    this.failPending(new LocalizedError("ZCode 客户端已关闭"));
+    this.turnAuth.clear();
+    for (const state of this.subagentDetails.values()) if (state.publishTimer) clearTimeout(state.publishTimer);
+    this.subagentDetails.clear();
+    this.knownSubagents.clear();
+    this.subagentToolOwners.clear();
+    this.subagentSessionOwners.clear();
+    this.providersNeedingAuthRefresh.clear();
     this.rl?.close();
     this.rl = null;
     this.errRl?.close();
@@ -3855,36 +4718,41 @@ export class ZCodeClient {
       clearInterval(this.quotaTimer);
       this.quotaTimer = null;
     }
-    if (this.killTimer) {
-      clearTimeout(this.killTimer);
-      this.killTimer = null;
+    const proc = this.proc;
+    this.proc = null;
+    if (!proc) return;
+    try {
+      proc.stdin?.end();
+    } catch {
+      // ignore
     }
-    if (this.proc) {
-      const proc = this.proc;
-      this.proc = null;
+    // Node 22 keeps a failed spawn's handle until the error tick. kill()
+    // then uses pid 0 and signals the current process group.
+    if (!childIsRunning(proc)) {
+      if (this.killTimer) {
+        clearTimeout(this.killTimer);
+        this.killTimer = null;
+      }
+      return;
+    }
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    // A second dispose must not cancel a SIGKILL that has not fired yet.
+    if (this.killTimer) return;
+    const timer = setTimeout(() => {
+      if (this.killTimer === timer) this.killTimer = null;
+      if (!childIsRunning(proc)) return;
       try {
-        proc.stdin?.end();
+        proc.kill("SIGKILL");
       } catch {
         // ignore
       }
-      // Node 22 keeps a failed spawn's handle until the error tick. kill()
-      // then uses pid 0 and signals the current process group.
-      if (childIsRunning(proc)) {
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
-        this.killTimer = setTimeout(() => {
-          if (!childIsRunning(proc)) return;
-          try {
-            proc.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-        }, 2000);
-      }
-    }
+    }, 2000);
+    timer.unref?.();
+    this.killTimer = timer;
   }
 }
 
@@ -4146,9 +5014,21 @@ function isStopLikeError(message: string): boolean {
 }
 
 
+function modelSwitchRejection(result: { status?: string; reasonCode?: string; message?: string }): Error {
+  return Object.assign(new Error(result.message || result.reasonCode || result.status), { reasonCode: result.reasonCode });
+}
+
+/** The session registry rejected the provider or model, as opposed to a transport or auth failure. */
+export function isModelRegistryRejection(error: unknown): boolean {
+  const value = error as { reasonCode?: unknown; message?: unknown } | null;
+  return value?.reasonCode === "provider.notInRegistry"
+    || typeof value?.message === "string" && /provider\.notInRegistry|not in the workspace model registry|Provider Registry 中不存在 Model/.test(value.message);
+}
+
 function modelsFromSnapshot(snapshot: SessionSnapshot): {
   current?: { providerId: string; modelId: string };
   available: AvailableModel[];
+  known: boolean;
 } {
   const current =
     extractModel(snapshot.settings?.model?.current) ||
@@ -4166,7 +5046,8 @@ function modelsFromSnapshot(snapshot: SessionSnapshot): {
       disabledReason: row.disabledReason,
     });
   }
-  return { current, available };
+  // A cold session's empty registry is a shell, not evidence that no model exists.
+  return { current, available, known: available.length > 0 };
 }
 
 function extractModel(
@@ -4211,6 +5092,11 @@ function stringifyMaybe(v: unknown): string {
   }
 }
 
+function backgroundWorkAlreadyEnded(result: { status?: string; reasonCode?: string }): boolean {
+  return result.status === "noop" ||
+    result.reasonCode === "fault.command.backgroundWorkCancelRejected.not_running";
+}
+
 function mapToolStatus(status?: string): string {
   switch (status) {
     case "success":
@@ -4224,6 +5110,52 @@ function mapToolStatus(status?: string): string {
     default:
       return "running";
   }
+}
+
+function isTerminalToolStatus(status: string): boolean {
+  return status === "completed" || status === "error" || status === "cancelled";
+}
+
+function mapSubagentStatus(status?: string): string {
+  const normalized = status?.trim().toLowerCase().replace(/[_-]/g, "");
+  if (!normalized) return "running";
+  if (/^(failed|error|errored)$/.test(normalized) || /^completed(failed|error)/.test(normalized)) return "failed";
+  if (/^(cancelled|canceled|stopped|interrupted)$/.test(normalized) || /^completed(cancelled|canceled|interrupted)/.test(normalized)) return "cancelled";
+  if (/^(success|complete|completed|done|finished)$/.test(normalized) || /^completedsuccess/.test(normalized)) return "completed";
+  return "running";
+}
+
+function mergeSubagentStreamedText(snapshotText: string, streamedText: string): string {
+  if (!streamedText || snapshotText.endsWith(streamedText)) return snapshotText;
+  if (snapshotText.startsWith(streamedText)) return snapshotText;
+  if (streamedText.startsWith(snapshotText)) return streamedText;
+  const prefix = new Uint32Array(streamedText.length);
+  for (let i = 1, matched = 0; i < streamedText.length; i++) {
+    while (matched > 0 && streamedText[i] !== streamedText[matched]) matched = prefix[matched - 1];
+    if (streamedText[i] === streamedText[matched]) matched++;
+    prefix[i] = matched;
+  }
+  let overlap = 0;
+  const start = Math.max(0, snapshotText.length - streamedText.length);
+  for (let i = start; i < snapshotText.length; i++) {
+    while (overlap > 0 && snapshotText[i] !== streamedText[overlap]) overlap = prefix[overlap - 1];
+    if (snapshotText[i] === streamedText[overlap]) overlap++;
+    if (overlap === streamedText.length && i < snapshotText.length - 1) overlap = prefix[overlap - 1];
+  }
+  return snapshotText + streamedText.slice(overlap);
+}
+
+function subagentActivityFromRow(row: ConvRow): SubagentActivity {
+  return {
+    childSessionId: row.childSessionId ?? "",
+    parentToolCallId: row.parentToolCallId ?? "",
+    ...(row.agentId ? { agentId: row.agentId } : {}),
+    ...(row.subagentType ? { agentType: row.subagentType } : {}),
+    ...(row.summaryText ? { summary: row.summaryText } : {}),
+    status: mapSubagentStatus(row.status),
+    ...(row.startedAt !== undefined ? { startedAt: row.startedAt } : {}),
+    ...(row.endedAt !== undefined ? { endedAt: row.endedAt } : {}),
+  };
 }
 
 function normalizeToolRow(row: ZCodeRow): {
@@ -4243,6 +5175,7 @@ function normalizeToolRow(row: ZCodeRow): {
     input?: unknown;
     outputText?: string;
     output?: unknown;
+    display?: unknown;
     error?: { message?: string } | string;
   };
   const errorText =
@@ -4261,7 +5194,7 @@ function normalizeToolRow(row: ZCodeRow): {
       toolRow.outputText ||
       errorText,
     fileChange:
-      parseFileChange(toolName, toolRow.input, toolRow.output) ?? undefined,
+      parseFileChange(toolName, toolRow.input ?? toolRow.inputText, toolRow.output, toolRow.display) ?? undefined,
   };
 }
 
@@ -4280,6 +5213,7 @@ function normalizeToolUpdated(raw: unknown): {
     toolName?: string;
     input?: unknown;
     result?: unknown;
+    display?: unknown;
     error?: { message?: string; detail?: string } | string;
     stdoutTail?: string;
     stderrTail?: string;
@@ -4307,7 +5241,7 @@ function normalizeToolUpdated(raw: unknown): {
     inputText: stringifyMaybe(p.input),
     outputText,
     fileChange:
-      parseFileChange(p.toolName || "", p.input, p.result) ?? undefined,
+      parseFileChange(p.toolName || "", p.input, p.result, p.display) ?? undefined,
   };
 }
 

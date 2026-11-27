@@ -1,5 +1,6 @@
 let provider: unknown;
 let testFiles: string[] = [];
+export const version = "1.106.0";
 export class RelativePattern { constructor(public base: string, public pattern: string) {} }
 export const setTestFiles = (files: string[]) => { testFiles = files; };
 let languageSetting = "auto";
@@ -8,10 +9,16 @@ let informationChoice: number | undefined;
 export const setInformationChoice = (index: number | undefined) => { informationChoice = index; };
 export const configUpdates: Array<{ key: string; value: unknown; target?: unknown }> = [];
 const configValues = new Map<string, unknown>();
-export const resetConfigValues = () => configValues.clear();
+const configLayers = new Map<string, { globalValue?: unknown; workspaceValue?: unknown; workspaceFolderValue?: unknown; defaultValue?: unknown }>();
+export const resetConfigValues = () => { configValues.clear(); configLayers.clear(); };
+export function setConfigInspection(key: string, value: { globalValue?: unknown; workspaceValue?: unknown; workspaceFolderValue?: unknown; defaultValue?: unknown } | undefined): void {
+  if (value === undefined) configLayers.delete(key);
+  else configLayers.set(key, value);
+}
 const disposable = () => ({ dispose() {} });
 export const recoveryNotices: Array<{message:string;items:string[]}> = [];
 export const window = {
+  async showInputBox(_options?: unknown): Promise<string | undefined> { return undefined; },
   async showQuickPick(_items: unknown, _options?: unknown): Promise<any> { return undefined; },
   async showErrorMessage(message:string,...items:string[]){recoveryNotices.push({message,items});return undefined as string|undefined;},
   async showWarningMessage(_message: string, _options: unknown, ...items: string[]) { return confirmWarning ? items[0] : undefined; },
@@ -26,17 +33,33 @@ export const window = {
 };
 export const recoveryCalls: Array<{command?:string;args?:unknown[];url?:string}> = [];
 export const commands = { registerCommand: disposable, async executeCommand(command:string,...args:unknown[]){recoveryCalls.push({command,args});} };
+const closedDocumentListeners = new Set<(document: { uri: { toString(): string } }) => void>();
+export const closeTestDocument = (uri: { toString(): string }) => {
+  for (const listener of closedDocumentListeners) listener({ uri });
+};
 export const workspace = {
+  onDidCloseTextDocument(listener: (document: { uri: { toString(): string } }) => void) {
+    closedDocumentListeners.add(listener);
+    return { dispose() { closedDocumentListeners.delete(listener); } };
+  },
   async findFiles() { return testFiles.map(fsPath => ({fsPath})); },
   getConfiguration() { return { get(key: string, fallback?: unknown) {
       if (key === "language") return languageSetting;
       return configValues.has(key) ? configValues.get(key) : fallback;
+    },
+    inspect(key: string) {
+      const layer = configLayers.get(key);
+      if (layer) return { key: `zcode.${key}`, ...layer };
+      if (configValues.has(key)) return { key: `zcode.${key}`, globalValue: configValues.get(key) };
+      return { key: `zcode.${key}` };
     },
     async update(key: string, value: unknown, target?: unknown) {
       configUpdates.push({ key, value, target });
       configValues.set(key, value);
       if (key === "language") languageSetting = String(value);
     }, }; },
+  workspaceFolders: undefined as Array<{ uri: { fsPath: string } }> | undefined,
+  isTrusted: true,
   onDidChangeConfiguration: disposable,
   onDidChangeWorkspaceFolders: disposable,
   registerTextDocumentContentProvider: disposable,

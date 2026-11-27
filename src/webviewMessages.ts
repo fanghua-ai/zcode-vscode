@@ -20,15 +20,15 @@ type Kind = "string" | "longString" | "path" | "dataUrl" | "number" | "boolean" 
   | "fileUris" | "attachments" | "patches" | "fileChange" | "chips" | "chip" | "sessionRefs" | "stringList";
 
 export const KNOWN_WEBVIEW_MESSAGE_TYPES: ReadonlySet<string> = new Set([
-  "archiveSession", "attachFileUris", "copy", "copyDiagnostics", "deleteSession", "editLast",
+  "archiveSession", "attachFileUris", "copy", "copyDiagnostics", "copyLog", "deleteSession", "editLast",
   "fileReferenceDetails", "historyRenderTiming", "insert", "installMathFonts", "listSessions", "loadFileChanges",
-  "loadOlder", "loadPreviewFiles", "loadThrough", "newSession", "openCommunity", "openDiff",
-  "openFile", "openGitDiff", "openMarkdownFile", "openRecoverySettings", "permissionAnswer",
+  "loadOlder", "loadPreviewFiles", "loadSubagentDetails", "loadThrough", "newSession", "openCommunity", "openDiff",
+  "openFile", "openGitDiff", "openMarkdownFile", "openRecoverySettings", "openWorkspacePathSettings", "permissionAnswer",
   "promptDesktopPluginSkill",
   "pickAttachments", "previewImage", "queueDelete", "queueEdit", "queueReorder", "queueSendNow",
   "ready", "refreshReferenceCatalog", "renameSession", "responsePainted", "retry", "retryLast", "rewindFiles",
   "searchWorkspaceFiles", "selectModel", "send", "setChrome", "setDesktopPlugins", "setLanguage", "setMode",
-  "setNewSessionDefaults", "setThoughtLevel", "showLog", "stop", "switchSession",
+  "setNewSessionDefaults", "setThoughtLevel", "showLog", "stop", "stopBackgroundActivity", "switchSession",
   "thumbnailImage", "unarchiveSession", "uploadImage", "userInputAnswer",
 ]);
 
@@ -41,7 +41,7 @@ const FIELD_KINDS = {
   attachments: "attachments", imageId: "string", maxImages: "number", attachmentIndex: "number",
   dataUrl: "dataUrl", uris: "fileUris", fileName: "string", language: "string", chrome: "settingsObject",
   defaults: "settingsObject", chromeKey: "string", enabled: "boolean", text: "longString",
-  sessionId: "string", providerId: "string", modelId: "string", restart: "boolean",
+  workId: "string", sessionId: "string", parentToolCallId: "string", childSessionId: "string", providerId: "string", modelId: "string", restart: "boolean",
   includeArchived: "boolean", listVisible: "boolean", loadMore: "boolean", requestId: "string", actionRequestId: "string", optionId: "string",
   mode: "string", planMode: "boolean", recoveryText: "longString", thoughtLevel: "string",
   viewGen: "number", title: "string", commit: "boolean", action: "string", content: "formAnswer",
@@ -55,7 +55,9 @@ const FIELD_KINDS = {
 } as const satisfies { [K in keyof WebviewIn]-?: Kind };
 
 const MAX_STRING = 64 * 1024;
-const MAX_LONG_STRING = 16 * 1024 * 1024;
+export const MAX_MESSAGE_TEXT = 16 * 1024 * 1024;
+export const MAX_MESSAGE_REFERENCES = 100;
+const MAX_LONG_STRING = MAX_MESSAGE_TEXT;
 const MAX_PATH = 4096;
 const MAX_DATA_URL = Math.ceil(IMAGE_MAX_BYTES / 3) * 4 + 128;
 
@@ -145,10 +147,10 @@ function fieldOk(kind: Kind, value: unknown): boolean {
       return isRecord(value) && isPath(value.path) && ["edit", "write", "read"].includes(value.kind as string) &&
         optional(value.before, v => isBoundedString(v, MAX_LONG_STRING)) && optional(value.after, v => isBoundedString(v, MAX_LONG_STRING)) &&
         optional(value.added, isFiniteNumber) && optional(value.removed, isFiniteNumber);
-    case "chips": return Array.isArray(value) && value.length <= MAX_LIST && value.every(isChip);
+    case "chips": return Array.isArray(value) && value.length <= MAX_MESSAGE_REFERENCES && value.every(isChip);
     case "chip": return isChip(value);
     case "sessionRefs":
-      return Array.isArray(value) && value.length <= MAX_LIST &&
+      return Array.isArray(value) && value.length <= MAX_MESSAGE_REFERENCES &&
         value.every(ref => isRecord(ref) && isBoundedString(ref.sessionId, 256) && isBoundedString(ref.title));
     case "stringList": return Array.isArray(value) && value.length <= MAX_LIST && value.every(item => isBoundedString(item));
     case "string": return typeof value === "string" && value.length <= MAX_STRING;
@@ -171,6 +173,8 @@ const REQUIRED_FIELDS: Readonly<Record<string, readonly (keyof WebviewIn)[]>> = 
   openDiff: ["fileChange"],
   attachFileUris: ["uris", "sessionId"],
   uploadImage: ["dataUrl", "sessionId", "imageId"],
+  loadSubagentDetails: ["sessionId", "parentToolCallId", "childSessionId"],
+  stopBackgroundActivity: ["sessionId", "workId"],
 };
 
 export type WebviewMessageRejection = { reason: "not-object" | "unknown-type" | "bad-field" | "missing-field"; field?: string };

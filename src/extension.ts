@@ -1,20 +1,20 @@
 import { allowedDesktopPlugins, DESKTOP_PLUGIN_CHOICES } from "./desktopPluginChoices";
 import { rankWorkspaceFiles, workspaceSearchPatterns } from "./fileSearch";
 import { existingWorkspaceFile, previewFileKind, previewFilesForReply } from "./filePreview";
-import { resolveFileTarget } from "./workspaceFiles";
+import { isPlainFilePath, resolveFileTarget } from "./workspaceFiles";
 import { prepareFileContext } from "./fileContext";
 import { decodeImage, imageMime } from "./imageAttachments";
 import { readImageAttachments, IMAGE_MAX_BYTES, type ImageAttachment } from "./attachmentTypes";
 import { createHash, randomUUID } from "crypto";
-import { desktopVersion, redactHome, issueCategory, type IssueCategory } from "./diagnostics";
-import { errorGuidance, COMMUNITY_URL, type RecoveryAction } from "./errorGuidance";
+import { resolveDesktopVersion, redactHome, redactDiagnosticText, issueCategory, recentDiagnosticEvents, recordDiagnosticEvent, type IssueCategory } from "./diagnostics";
+import { errorGuidance, COMMUNITY_URL, type RecoveryAction, type RecoveryStage } from "./errorGuidance";
 import { hostT as t, userFacingError } from "./hostI18n";
 import { resolveUiLanguage, LANGUAGE_SETTINGS, type LanguageSetting } from "./i18n";
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { ZCodeClient, ZCodeEvent, SessionSummary, type AvailableModel } from "./zcodeClient";
+import { ZCodeClient, ZCodeEvent, SessionSummary, SendStatusUnknownError, isModelRegistryRejection, type AvailableModel } from "./zcodeClient";
 import { FileChange } from "./toolFiles";
 import {
   ContextChip,
@@ -25,10 +25,13 @@ import { getNonce, getWebviewHtml, type ComposerChrome } from "./webviewHtml";
 import {
   PickerModel,
   ResolvedRuntime,
+  createStartupPlanChecks,
   desktopFamilyFingerprint,
   resolveBinaryPath,
   localLoginCanOverlapSpawn,
   readPickerResolution,
+  registeredStartPlanProvider,
+  isAccountPlanProvider,
   isSessionModelAvailable,
   resolveRuntime,
   resolveRuntimeForSession,
@@ -36,9 +39,8 @@ import {
   syncCliConfig,
   type ResolveResult,
 } from "./desktop";
-import { disposeLog, getLog, logDebug, logError, logInfo, logWarn } from "./log";
-import { redactSecrets } from "./redact";
-import { parseWebviewMessage } from "./webviewMessages";
+import { disposeLog, getLog, logDebug, logError, logInfo, logWarn, readRedactedLog } from "./log";
+import { MAX_MESSAGE_TEXT, parseWebviewMessage } from "./webviewMessages";
 import { desktopPluginForSkill, withDesktopPluginSkillPrompts } from "./desktopPluginSkillPrompts";
 import {
   MATH_FONT_VERSION, MATH_FONTS_SHA256, formulaFontMode, installMathFontPack,
@@ -51,9 +53,9 @@ import { locateAppServer } from "./serverPath";
 import { materializeGitDiff, type StructuredPatch } from "./conversation";
 import { DiffDocuments } from "./diffDocuments";
 import { sameWorkspacePath, preferredWorkspacePath } from "./workspacePath";
-import { normalizeNewSessionDefaults, type NewSessionDefaults } from "./newSessionDefaults";
-import { readConfiguredProviderApiKey, readV2Config, readV2Settings, v2Dir } from "./credentials";
-import { buildQuotaAdapterRegistry, fetchQuotaAdapter, quotaSecretStorageKey, type QuotaAdapterConfig } from "./quotaAdapters";
+import { normalizeNewSessionDefaults, type NewSessionDefaults, type SessionModelChoice } from "./newSessionDefaults";
+import { desktopLoginCredentialIssue, readConfiguredProviderApiKey, readStartPlanAuth, readV2Config, readV2Settings, setDesktopCredentialBinary, v2Dir } from "./credentials";
+import { BUILTIN_QUOTA_ADAPTERS, buildQuotaAdapterRegistry, fetchQuotaAdapter, quotaSecretStorageKey, type QuotaAdapterConfig } from "./quotaAdapters";
 import {
   loadTaskFlags,
   loadSessionArchiveTimes,
@@ -64,6 +66,8 @@ import {
   setTaskArchived,
   setTaskDeleted,
   upsertDesktopTask,
+  indexListedDesktopTasks,
+  type DesktopTask,
   listSessionQuestions,
   nativeSqliteAvailable,
   disposeSqliteSnapshots,
@@ -76,21 +80,70 @@ const LAST_BINARY_KEY = "zcode.lastBinaryPath";
 const SESSION_MODELS_KEY = "zcode.sessionModels";
 const NEW_SESSION_DEFAULTS_KEY = "newSessionDefaults";
 const DEFENDER_NOTICE_KEY = "zcode.defenderNoticeDismissed";
+const START_PLAN_PROVIDER = /^(?:account|builtin):(?:bigmodel|zai)-start-plan$/;
 
-function configuredQuotaAdapters(): QuotaAdapterConfig[] {
-  const raw = vscode.workspace.getConfiguration("zcode").get<unknown>("quotaAdapters", []);
+function startPlanId(providerId: string): string | undefined {
+  return START_PLAN_PROVIDER.test(providerId) ? providerId.slice(providerId.indexOf(":") + 1) : undefined;
+}
+
+function samePickerModel(left: SessionModelChoice, right: SessionModelChoice): boolean {
+  const plan = startPlanId(left.providerId);
+  return plan
+    ? plan === startPlanId(right.providerId) && left.modelId.toLowerCase() === right.modelId.toLowerCase()
+    : left.providerId === right.providerId && left.modelId === right.modelId;
+}
+
+/** Keep adapters scoped to the current VS Code profile's user settings. */
+export function configuredQuotaAdapters(config = vscode.workspace.getConfiguration("zcode")): QuotaAdapterConfig[] {
+  const inspected = config.inspect<unknown>("quotaAdapters");
+  const raw = inspected?.globalValue !== undefined ? inspected.globalValue : inspected?.defaultValue ?? [];
   return buildQuotaAdapterRegistry(raw);
 }
 
-async function fetchConfiguredProviderQuota(context: vscode.ExtensionContext, providerId: string) {
+type WorkspacePathResolution = { path: string; blocked?: never } | { path?: never; blocked: true };
+type WorkspacePathSettings = { globalValue?: unknown; workspaceValue?: unknown; workspaceFolderValue?: unknown };
+
+/** Project settings select a directory inside the folders the user opened. */
+export function resolveStartupWorkspacePath(
+  config: { inspect(section: string): WorkspacePathSettings | undefined },
+  folders: readonly { uri: { fsPath: string } }[] | undefined,
+  trusted: boolean,
+): WorkspacePathResolution {
+  const roots = folders?.map(folder => folder.uri.fsPath).filter(Boolean) ?? [];
+  const settings = config.inspect("workspacePath");
+  const settingPath = (value: unknown) => typeof value === "string" ? value.trim() : undefined;
+  const userPath = settingPath(settings?.globalValue) ?? "";
+  const projectPath = settingPath(settings?.workspaceFolderValue) ?? settingPath(settings?.workspaceValue);
+  if (projectPath === undefined) return { path: userPath || roots[0] || "" };
+  if (!projectPath) return { path: roots[0] || "" };
+
+  if (!trusted || !isPlainFilePath(projectPath) || (!roots.length && !path.isAbsolute(projectPath))) return { blocked: true };
+  const candidate = path.resolve(roots[0] ?? "", projectPath);
+  // Matching User Settings are explicit consent, including to an external directory.
+  if (path.isAbsolute(userPath) && sameWorkspacePath(candidate, path.resolve(userPath))) return { path: userPath };
+  try {
+    const target = resolveFileTarget(roots, candidate);
+    if (target?.insideWorkspace && fs.statSync(target.absolute).isDirectory()) {
+      // An explicitly opened root can itself be a link. Keep its spelling for existing session keys.
+      const openedRoot = roots.find(root => sameWorkspacePath(candidate, path.resolve(root)));
+      return { path: openedRoot ?? target.absolute };
+    }
+  } catch { /* Unreadable or missing paths require a user choice. */ }
+  return { blocked: true };
+}
+
+export async function fetchConfiguredProviderQuota(context: vscode.ExtensionContext, providerId: string) {
   const adapter = configuredQuotaAdapters().find(item => item.providerId === providerId);
   if (!adapter) return null;
   const picker = await readPickerResolution();
   if (!quotaProviderIsSelectable(providerId, picker)) return null;
   if (adapter.apiKeySource === "zcode") {
     const credential = await readConfiguredProviderApiKey(adapter.providerId, adapter.providerTemplateId);
-    if (!credential) return null;
-    return fetchQuotaAdapter(adapter, credential.apiKey, credential.baseURL ?? adapter.providerBaseURL);
+    const builtin = BUILTIN_QUOTA_ADAPTERS.find(item => item.id === adapter.id && item.providerId === adapter.providerId);
+    // Only packaged presets can supply a fixed host for legacy credentials without a base URL.
+    const baseURL = credential?.baseURL ?? builtin?.providerBaseURL;
+    if (!credential || !baseURL) return null;
+    return fetchQuotaAdapter(adapter, credential.apiKey, baseURL);
   }
   const secret = adapter.auth === "none" ? undefined : await context.secrets.get(quotaSecretStorageKey(adapter.id));
   return fetchQuotaAdapter(adapter, secret);
@@ -113,12 +166,22 @@ export function mergeAvailablePickerModels(
   managedProviderIds: ReadonlySet<string> = new Set(),
   providerInventoryAuthoritative = false
 ): PickerModel[] {
+  // Start Plan login can expose a builtin alias while the live registry
+  // requires the account provider ID for switching.
+  const liveStartPlanAliases = new Set(available.flatMap(({ providerId, modelId }) =>
+    /^account:(?:bigmodel|zai)-start-plan$/.test(providerId) && modelId?.trim()
+      ? [`builtin:${providerId.slice("account:".length)}\0${modelId.toLowerCase()}`]
+      : []
+  ));
+  const isStartPlanAlias = (model: { providerId: string; modelId: string }) =>
+    liveStartPlanAliases.has(`${model.providerId}\0${model.modelId.toLowerCase()}`);
   const merged = configured
-    .filter(model => !disabledModelKeys.has(`${model.providerId}\0${model.modelId}`))
+    .filter(model => !isStartPlanAlias(model) && !disabledModelKeys.has(`${model.providerId}\0${model.modelId}`))
     .map(model => ({ ...model }));
   const indexes = new Map(merged.map((model, index) => [`${model.providerId}\0${model.modelId}`, index]));
   for (const model of available) {
     if (!model.providerId?.trim() || !model.modelId?.trim()) continue;
+    if (isStartPlanAlias(model)) continue;
     const isAccountOrBuiltin = model.providerId.startsWith("account:") || model.providerId.startsWith("builtin:");
     if (providerInventoryAuthoritative && !isAccountOrBuiltin && !managedProviderIds.has(model.providerId)) continue;
     const key = `${model.providerId}\0${model.modelId}`;
@@ -152,6 +215,17 @@ export function mergeAvailablePickerModels(
   return merged;
 }
 
+function localAttachmentUris(values: readonly string[]): vscode.Uri[] {
+  const uris: vscode.Uri[] = [];
+  for (const value of values.slice(0, 20)) {
+    try {
+      const uri = vscode.Uri.parse(value, true);
+      if (uri.scheme === "file" && !uri.authority && !uri.query && !uri.fragment) uris.push(uri);
+    } catch { /* Ignore malformed drag data. */ }
+  }
+  return uris;
+}
+
 export function activate(context: vscode.ExtensionContext) {
   getLog();
   context.subscriptions.push({ dispose: disposeLog });
@@ -177,8 +251,18 @@ export function activate(context: vscode.ExtensionContext) {
   register("zcode.switchSession", () => provider.quickSwitchSession());
   register("zcode.selectModel", () => provider.quickSelectModel());
   register("zcode.showLog", () => getLog().show(true));
-  register("zcode.sendSelection", () => provider.insertEditorContext("selection"));
-  register("zcode.sendCurrentFile", () => provider.insertEditorContext("file"));
+  const registerContextCommand = <Args extends unknown[]>(id: string, run: (...args: Args) => unknown) => {
+    // VS Code reads menu titles from the manifest. Each language entry invokes the same handler.
+    for (const command of [id, `${id}.zh-CN`, `${id}.zh-TW`, `${id}.en`]) {
+      context.subscriptions.push(vscode.commands.registerCommand(command, run));
+    }
+  };
+  registerContextCommand("zcode.sendSelection", () => provider.insertEditorContext("selection"));
+  registerContextCommand("zcode.sendCurrentFile", () => provider.insertEditorContext("file"));
+  registerContextCommand("zcode.addExplorerFiles",
+    (uri?: vscode.Uri, selection?: vscode.Uri[]) => provider.insertExplorerFiles(selection?.length ? selection : uri ? [uri] : []));
+  registerContextCommand("zcode.addTerminalSelection", () => provider.insertTerminalSelection());
+  registerContextCommand("zcode.addProblems", () => provider.insertProblems());
   register("zcode.showChromeSettings", () => provider.showChromeSettings());
   register("zcode.setQuotaApiKey", () => provider.setQuotaApiKey());
 
@@ -187,11 +271,12 @@ export function activate(context: vscode.ExtensionContext) {
       if (e.affectsConfiguration("zcode.language")) provider.pushLanguage();
       if (e.affectsConfiguration("zcode.formulaFonts")) provider.syncMathFonts();
       if (e.affectsConfiguration("zcode.quotaAdapters")) provider.refreshQuota();
-      if (["binaryPath", "nodePath", "workspacePath", "model", "allowedDesktopPlugins"].some(key => e.affectsConfiguration(`zcode.${key}`))) {
+      if (["binaryPath", "nodePath", "model", "allowedDesktopPlugins"].some(key => e.affectsConfiguration(`zcode.${key}`))) {
         logInfo("ZCode settings changed; restarting session");
         void provider.restart("Settings changed");
-      } else if (e.affectsConfiguration("zcode.showSuppressedPluginSkills")) {
-        provider.refreshListedSkills();
+      } else {
+        if (e.affectsConfiguration("zcode.workspacePath")) void provider.applyWorkspacePathSetting();
+        if (e.affectsConfiguration("zcode.showSuppressedPluginSkills")) provider.refreshListedSkills();
       }
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
@@ -217,11 +302,76 @@ export function deactivate() {
   // provider dispose is registered on activate
 }
 
+const DIRECTORY_WATCH_RETRY_MS = 2000;
+
+/** Retry directory watches that are missing or have failed, and dispose both the timer and the watcher. */
+export function createRetryingDirectoryWatch(deps: {
+  exists: () => boolean;
+  watch: (onError: (error: unknown) => void) => { close(): void };
+  schedule: (run: () => void, delayMs: number) => { cancel(): void };
+  log: (error: unknown) => void;
+  retryMs?: number;
+}): { dispose(): void } {
+  let current: { close(): void } | undefined;
+  let pending: { cancel(): void } | undefined;
+  let disposed = false;
+  const retryMs = deps.retryMs ?? DIRECTORY_WATCH_RETRY_MS;
+  const arm = () => {
+    if (disposed) return;
+    pending = undefined;
+    if (current) return;
+    if (!deps.exists()) {
+      pending = deps.schedule(arm, retryMs);
+      return;
+    }
+    try {
+      current = deps.watch((error) => {
+        deps.log(error);
+        const failed = current;
+        current = undefined;
+        try { failed?.close(); } catch { /* already closed */ }
+        if (!disposed) pending = deps.schedule(arm, retryMs);
+      });
+    } catch (error) {
+      deps.log(error);
+      pending = deps.schedule(arm, retryMs);
+    }
+  };
+  arm();
+  return {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      pending?.cancel();
+      pending = undefined;
+      const open = current;
+      current = undefined;
+      if (!open) return;
+      try { open.close(); } catch { /* already closed */ }
+    },
+  };
+}
+
+function watchDirectory(dir: string, onName: (name: string) => void, logLabel: string): vscode.Disposable {
+  return createRetryingDirectoryWatch({
+    exists: () => fs.existsSync(dir),
+    watch: (onError) => {
+      const watcher = fs.watch(dir, (_event, filename) => onName(filename?.toString() ?? ""));
+      watcher.on("error", onError);
+      return watcher;
+    },
+    schedule: (run, delayMs) => {
+      const timer = setTimeout(run, delayMs);
+      return { cancel: () => clearTimeout(timer) };
+    },
+    log: (error) => logWarn(logLabel, error),
+  });
+}
+
 function watchDesktopFamily(onChange: () => void): vscode.Disposable {
   const dir = v2Dir();
   let last = desktopFamilyFingerprint();
   let timer: NodeJS.Timeout | undefined;
-  let watcher: fs.FSWatcher | undefined;
   const fire = () => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
@@ -231,20 +381,13 @@ function watchDesktopFamily(onChange: () => void): vscode.Disposable {
       onChange();
     }, 400);
   };
-  try {
-    if (fs.existsSync(dir)) {
-      watcher = fs.watch(dir, (_event, filename) => {
-        const name = filename?.toString() ?? "";
-        if (!name || name === "setting.json" || name === "config.json") fire();
-      });
-    }
-  } catch (e) {
-    logWarn("Could not watch ZCode desktop settings", e);
-  }
+  const watching = watchDirectory(dir, (name) => {
+    if (!name || name === "setting.json" || name === "config.json") fire();
+  }, "Could not watch ZCode desktop settings");
   return {
     dispose: () => {
       if (timer) clearTimeout(timer);
-      watcher?.close();
+      watching.dispose();
     },
   };
 }
@@ -253,24 +396,16 @@ function watchDesktopFamily(onChange: () => void): vscode.Disposable {
 function watchDesktopProviderModels(onChange: () => void): vscode.Disposable {
   const dir = v2Dir();
   let timer: NodeJS.Timeout | undefined;
-  let watcher: fs.FSWatcher | undefined;
-  try {
-    if (fs.existsSync(dir)) {
-      watcher = fs.watch(dir, (_event, filename) => {
-        const name = filename?.toString() ?? "";
-        if (!name || name === "provider_config.json") {
-          if (timer) clearTimeout(timer);
-          timer = setTimeout(onChange, 350);
-        }
-      });
+  const watching = watchDirectory(dir, (name) => {
+    if (!name || name === "provider_config.json") {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(onChange, 350);
     }
-  } catch (e) {
-    logWarn("Could not watch ZCode provider shortcuts", e);
-  }
+  }, "Could not watch ZCode provider shortcuts");
   return {
     dispose: () => {
       if (timer) clearTimeout(timer);
-      watcher?.close();
+      watching.dispose();
     },
   };
 }
@@ -283,6 +418,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   private viewMessageListener?: vscode.Disposable;
   private viewDisposeListener?: vscode.Disposable;
   private starting: Promise<void> | null = null;
+  private disposed = false;
   private mathFontTask?: Promise<void>;
   private mathFontPhase: "idle" | "downloading" | "failed" = "idle";
   private mathFontCssCache?: { key: string; css: string };
@@ -296,6 +432,18 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   private questionIndexCache: { key: string; questions: SessionQuestion[] } | null = null;
   private readSessionQuestions: (sessionId: string) => SessionQuestion[] = listSessionQuestions;
   private runtime: ResolvedRuntime | null = null;
+  private startPlanModelProvider?: string;
+  private recoveringAccountPlan = false;
+  private recoveryModel?: SessionModelChoice;
+
+  private setResolvedRuntime(runtime: ResolvedRuntime): void {
+    this.runtime = runtime;
+    if (isAccountPlanProvider(runtime.providerId)) {
+      this.recoveringAccountPlan = false;
+      this.recoveryModel = undefined;
+    }
+    this.startPlanModelProvider = registeredStartPlanProvider(this.appServerPath, runtime.providerId);
+  }
   private sessions: SessionSummary[] = [];
   private picker: PickerModel[] = [];
   private disabledModelKeys = new Set<string>();
@@ -305,7 +453,9 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   private resolveSessionModelRuntime = (model: Parameters<typeof resolveRuntimeForSession>[0]) =>
     resolveRuntimeForSession(model, this.desktopAppVersion);
   private pickerRefreshRevision = 0;
-  private livePicker: { client: ZCodeClient; sessionId: string; models: AvailableModel[] } | null = null;
+  /** `stale` keeps the last valid catalog on screen until the next successful read replaces it. */
+  private livePicker: { client: ZCodeClient; sessionId: string; models: AvailableModel[]; stale?: boolean } | null = null;
+  private liveCatalogReads = 0;
   private currentModel?: { providerId: string; modelId: string };
   /** Chosen while a reply is running. That reply keeps its model; the next question applies this one. */
   private pendingModel: { sessionId: string; providerId: string; modelId: string } | null = null;
@@ -332,7 +482,10 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     archived: { sessions: [], state: "unknown", loaded: false },
   };
   private recentIssues: Array<{at: string; category: IssueCategory}> = [];
-  private pendingChip?: ContextChip;
+  private pendingContextChips: ContextChip[] = [];
+  private pendingContextText: string[] = [];
+  private readingTerminalSelection = false;
+  private contextViewReady = false;
 
   private resetSessionListCache(): void {
     this.sessions = [];
@@ -358,6 +511,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   private switchTicket = 0;
+  private failedViewChange?: { type: "session_error"; viewGen: number; message: string; failedSwitchTo?: string; failedCreate?: boolean };
+  private currentViewReset?: { type: "view_reset"; viewGen: number; clear?: true; targetSessionId?: string };
 
   private viewScope(): () => boolean {
     const client = this.client;
@@ -500,7 +655,11 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   private newSessionDefaults(): NewSessionDefaults {
-    return normalizeNewSessionDefaults(this.context.globalState?.get<unknown>(NEW_SESSION_DEFAULTS_KEY));
+    const defaults = normalizeNewSessionDefaults(this.context.globalState?.get<unknown>(NEW_SESSION_DEFAULTS_KEY));
+    if (defaults.model && this.recoveringAccountPlan && isAccountPlanProvider(defaults.model.providerId)) {
+      delete defaults.model;
+    }
+    return defaults;
   }
 
   private pushNewSessionDefaults(): void {
@@ -531,6 +690,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       items: page.items,
       truncated: page.truncated,
       queue: page.queue ?? this.client?.queuedMessages(),
+      activity: this.client?.conversationActivity?.(),
       renderSource,
       ...(typeof viewGen === "number" ? { viewGen } : {}),
       ...(sessionId ? { sessionId } : {}),
@@ -688,6 +848,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   resolveWebviewView(webviewView: vscode.WebviewView) {
     this.releaseViewListeners();
     this.view = webviewView;
+    this.contextViewReady = false;
     // The view is destroyed when the user closes or moves it; drop it so nothing posts into a disposed webview.
     this.viewDisposeListener = webviewView.onDidDispose?.(() => {
       if (this.view !== webviewView) return;
@@ -741,18 +902,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         const client = this.client;
         let planModeApplied = false;
         const operation = client && !!sessionId && sessionId === client.currentSessionId
-          ? (async () => {
-              if (this.pendingModelFor(client.currentSessionId)) {
-                const applied = await this.applyPendingModel(client);
-                if (!applied) {
-                  throw new Error(client === this.client && sessionId === client.currentSessionId
-                    ? t("该模型已不可用，请刷新模型列表后重新选择。")
-                    : t("会话已切换，请在当前会话重新发送。"));
-                }
-                if (client !== this.client || sessionId !== client.currentSessionId) {
-                  throw new Error(t("会话已切换，请在当前会话重新发送。"));
-                }
-              }
+          ? this.withSendModel(client, async () => {
               if (msg.planMode) {
                 await client.setMode("plan");
                 if (client !== this.client || sessionId !== client.currentSessionId) {
@@ -762,11 +912,16 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
               }
               const payload = buildPrompt(msg.text || "", prepareFileContext(msg.chips ?? [], this.workspacePath, vscode.workspace.textDocuments ?? []), this.sessionReferences(msg.sessionRefs));
               return client.insertQueuedMessage(payload, { immediate: !!msg.immediate, commandId: msg.queueItemId, attachments: readImageAttachments(msg.attachments) });
-            })()
+            })
           : Promise.reject(new Error(t("会话已切换，请在当前会话重新发送。")));
         void operation.then(commandId => {
           this.post({ type: "queue_admitted", commandId, sessionId });
         }).catch(e => {
+          if (e instanceof SendStatusUnknownError) {
+            this.post({ type: "send_unconfirmed", commandId: msg.queueItemId, sessionId,
+              message: userFacingError(e), running: e.running, insertion: true });
+            return;
+          }
           logError("insert message failed", e);
           if (msg.planMode && !planModeApplied && client && client === this.client && sessionId === client.currentSessionId) {
             this.post({ type: "session_controls", ...client.confirmedControls() });
@@ -790,15 +945,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         const operation = msg.type === "queueEdit" ? client.editQueuedMessage(msg.queueItemId, msg.text || "")
           : msg.type === "queueDelete" ? client.deleteQueuedMessage(msg.queueItemId)
           : msg.type === "queueReorder" ? client.reorderQueuedMessage(msg.queueItemId, msg.beforeQueueItemId ?? null)
-          : this.pendingModelFor(client.currentSessionId)
-            ? this.applyPendingModel(client).then(applied => {
-                if (!applied) throw new Error(t(stillOwned()
-                  ? "该模型已不可用，请刷新模型列表后重新选择。"
-                  : "会话已切换，请在当前会话重新发送。"));
-                if (!stillOwned()) throw new Error(t("会话已切换，请在当前会话重新发送。"));
-                return client.sendQueuedNow(msg.queueItemId!);
-              })
-            : client.sendQueuedNow(msg.queueItemId);
+          : this.withSendModel(client, () => client.sendQueuedNow(msg.queueItemId!));
         const editResult = (ok: boolean, error?: unknown) => {
           if (msg.type === "queueEdit") this.post({ type: "queue_edit_result", sessionId,
             queueItemId: msg.queueItemId, requestId: msg.requestId, viewGen: msg.viewGen, ok,
@@ -849,7 +996,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       format: "zcode-diagnostics-v1", generatedAt: new Date().toISOString(),
       platform: process.platform, architecture: process.arch,
       vscodeVersion: vscode.version, extensionVersion: this.context.extension?.packageJSON?.version ?? "unknown",
-      desktopVersion: desktopVersion(runtime?.binaryPath || "") ?? "unknown",
+      desktopVersion: this.desktopAppVersion ?? "unknown",
       nodeVersion: process.version, status: this.diagnosticStatus,
       workspace: {
         vscodePath: redactHome(rawWorkspace, home),
@@ -864,10 +1011,11 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         pendingPermissions: runtime.pendingPermissions, pendingQuestions: runtime.pendingQuestions,
       } : null,
       recentIssues: this.recentIssues,
+      recentDiagnosticEvents: recentDiagnosticEvents(),
       // Deliberately omit raw errors, messages, session IDs, settings and credentials.
     };
-    await vscode.env.clipboard.writeText(redactSecrets(JSON.stringify(report, null, 2)));
-    this.post({type: "toast", text: t("诊断信息已复制（不含聊天内容或登录凭据）。")});
+    await vscode.env.clipboard.writeText(redactDiagnosticText(JSON.stringify(report, null, 2), home));
+    this.post({type: "toast", text: t("诊断信息已脱敏并复制，请自行再检查一遍。")});
   }
 
   private async runWebviewSessionAction(sessionId: string, actionRequestId: string | undefined, operation: () => Promise<void>): Promise<void> {
@@ -880,6 +1028,22 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
 
   private async onWebviewMessage(msg: WebviewIn): Promise<void> {
     switch (msg.type) {
+      case "stopBackgroundActivity": {
+        const { sessionId, workId } = msg;
+        const client = this.client;
+        if (!sessionId || sessionId !== client?.currentSessionId || !workId) break;
+        const ticket = this.switchTicket;
+        let message: string | undefined;
+        try {
+          await client.stopBackgroundActivity(workId);
+        } catch (error) {
+          message = userFacingError(error);
+        }
+        if (client === this.client && sessionId === client.currentSessionId && ticket === this.switchTicket) {
+          this.post({ type: "background_activity_stop_result", sessionId, workId, message });
+        }
+        break;
+      }
       case "historyRenderTiming": {
         const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.round(value)) : undefined;
         const source = msg.historyRenderSource === "transcript-sync" || msg.historyRenderSource === "older" ? msg.historyRenderSource : "snapshot";
@@ -902,6 +1066,12 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       case "copyDiagnostics":
         await this.copyDiagnostics();
         break;
+      case "copyLog": {
+        const text = readRedactedLog(os.homedir());
+        if (text) await vscode.env.clipboard.writeText(text);
+        this.post({ type: "toast", text: t(text ? "日志已脱敏并复制，分享前请再检查一遍。" : "当前没有可复制的日志。") });
+        break;
+      }
       case "setLanguage": {
         if (!LANGUAGE_SETTINGS.includes(msg.language as LanguageSetting)) throw new Error("Unsupported interface language");
         await vscode.workspace.getConfiguration("zcode").update("language", msg.language, vscode.ConfigurationTarget.Global);
@@ -945,30 +1115,54 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           this.client.refreshSubagentCatalog();
         }
         break;
-      case "ready":
+      case "loadSubagentDetails": {
+        const client = this.client;
+        if (!client || typeof msg.sessionId !== "string" || msg.sessionId !== client.currentSessionId
+            || typeof msg.parentToolCallId !== "string" || !msg.parentToolCallId || msg.parentToolCallId.length > 256
+            || typeof msg.childSessionId !== "string" || !msg.childSessionId || msg.childSessionId.length > 256) break;
+        await client.loadSubagentDetails(msg.parentToolCallId, msg.childSessionId);
+        break;
+      }
+      case "ready": {
         // The page posts "ready" once per load. A reload without a new
         // resolveWebviewView (Reload Webviews, renderer recovery) is still a
         // blank page that needs the full state again.
-        this.webviewEpoch++;
+        const epoch = ++this.webviewEpoch;
+        this.contextViewReady = false;
         this.pushLanguage();
         this.pushChrome();
         this.pushDesktopPlugins();
         this.pushNewSessionDefaults();
         void this.syncMathFonts();
         this.flushOpenSettings();
-        if (this.starting) await this.starting;
-        if (!this.client) await this.startZCode();
-        else if (this.pushedEpoch !== this.webviewEpoch) {
-          await this.pushSessionState({ forceHistory: true });
-          this.client?.refreshSkillCatalog();
-          this.client?.refreshSubagentCatalog();
+        const pendingStartup = this.starting;
+        if (pendingStartup || !this.client) {
+          // Local context can reach the composer while login or resume is pending.
+          this.postStartupPhase();
+          this.contextViewReady = true;
+          this.flushContextChips();
+          await (pendingStartup ?? this.startZCode());
         }
+        if (epoch !== this.webviewEpoch) break;
+        if (this.client && this.pushedEpoch !== epoch) {
+          const reset = this.currentViewReset;
+          const failure = this.failedViewChange?.viewGen === this.switchTicket ? this.failedViewChange : undefined;
+          if (reset?.viewGen === this.switchTicket && (this.client?.viewChanging || failure)) {
+            // Restore the handoff, including any failure already delivered to the old page.
+            this.post(reset);
+            if (failure) this.post(failure);
+          } else {
+            await this.pushSessionState({ forceHistory: true });
+            this.client?.refreshSkillCatalog();
+            this.client?.refreshSubagentCatalog();
+          }
+        }
+        if (epoch !== this.webviewEpoch) break;
         this.pushEditorContext();
-        if (this.pendingChip) {
-          this.post({ type: "addChip", chip: this.pendingChip });
-          this.pendingChip = undefined;
-        }
+        this.contextViewReady = true;
+        this.flushContextChips();
         break;
+      }
       case "fileReferenceDetails": {
         const document=(vscode.workspace.textDocuments ?? []).find(doc=>msg.path && sameWorkspacePath(doc.uri.fsPath,msg.path));
         this.post({type:"file_reference_details",path:msg.path,sessionId:msg.sessionId,requestId:msg.requestId,dirty:document?.isDirty});
@@ -1010,12 +1204,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       case "attachFileUris": {
         const client = this.client; const owner = msg.sessionId;
         if (!client || !owner || owner !== client.currentSessionId || !Array.isArray(msg.uris)) break;
-        const uris: vscode.Uri[] = [];
-        for (const value of msg.uris.slice(0, 20)) {
-          if (typeof value !== "string") continue;
-          try { const uri = vscode.Uri.parse(value, true); if (uri.scheme === "file" && !uri.authority && !uri.query && !uri.fragment) uris.push(uri); } catch { /* Ignore malformed drag data. */ }
-        }
-        await this.attachFiles(uris, client, owner, msg.maxImages, msg.edit === true, msg.editRequestId); break;
+        await this.attachFiles(localAttachmentUris(msg.uris), client, owner, msg.maxImages, msg.edit === true, msg.editRequestId);
+        break;
       }
       case "uploadImage": {
         const client = this.client;
@@ -1054,31 +1244,32 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           if (!client || (!msg.text && !readImageAttachments(msg.attachments).length)) throw new Error(t("当前没有可发送的内容。"));
           if (msg.planMode && (!msg.sessionId || msg.sessionId !== client.currentSessionId)) throw new Error(t("会话已切换，请在当前会话重新发送。"));
           if (msg.sessionId && msg.sessionId !== client.currentSessionId) throw new Error(t("会话已切换，请在当前会话重新发送。"));
-          if (this.pendingModelFor(client.currentSessionId)) {
-            const applied = await this.applyPendingModel(client);
-            if (!applied) throw new Error(t(client === this.client && sessionId === client.currentSessionId
-              ? "该模型已不可用，请刷新模型列表后重新选择。"
-              : "会话已切换，请在当前会话重新发送。"));
-            if (client !== this.client || (msg.sessionId && msg.sessionId !== client.currentSessionId)) throw new Error(t("会话已切换，请在当前会话重新发送。"));
-          }
-          if (msg.planMode) {
-            await client.setMode("plan");
-            if (client !== this.client || !sessionId || client.currentSessionId !== sessionId) {
-              throw new Error(t("会话已切换，请在当前会话重新发送。"));
+          await this.withSendModel(client, async () => {
+            if (msg.planMode) {
+              await client.setMode("plan");
+              if (client !== this.client || !sessionId || client.currentSessionId !== sessionId) {
+                throw new Error(t("会话已切换，请在当前会话重新发送。"));
+              }
+              planModeApplied = true;
             }
-            planModeApplied = true;
-          }
-          const prompt = buildPrompt(msg.text || "", prepareFileContext(msg.chips ?? [], this.workspacePath, vscode.workspace.textDocuments ?? []), this.sessionReferences(msg.sessionRefs));
-          this.sendTiming.mark(timingId, "promptPreparedMs");
-          const sentSessionId = sessionId ?? client.currentSessionId ?? "";
-          const hadPriorUserMessage = this.sessionsWithUserMessages.has(sentSessionId);
-          await client.sendMessage(prompt, readImageAttachments(msg.attachments));
-          this.sendTiming.admitted(timingId);
-          this.flushSwitchBanner(sentSessionId, hadPriorUserMessage);
-          if (sentSessionId) this.sessionsWithUserMessages.add(sentSessionId);
-          this.post({ type: "send_admitted", commandId: msg.commandId, sessionId: sessionId ?? undefined });
-          if (isCurrent()) this.indexCurrentSession();
+            const prompt = buildPrompt(msg.text || "", prepareFileContext(msg.chips ?? [], this.workspacePath, vscode.workspace.textDocuments ?? []), this.sessionReferences(msg.sessionRefs));
+            this.sendTiming.mark(timingId, "promptPreparedMs");
+            const sentSessionId = sessionId ?? client.currentSessionId ?? "";
+            const hadPriorUserMessage = this.sessionsWithUserMessages.has(sentSessionId);
+            await client.sendMessage(prompt, readImageAttachments(msg.attachments), msg.commandId);
+            this.sendTiming.admitted(timingId);
+            this.flushSwitchBanner(sentSessionId, hadPriorUserMessage);
+            if (sentSessionId) this.sessionsWithUserMessages.add(sentSessionId);
+            this.post({ type: "send_admitted", commandId: msg.commandId, sessionId: sessionId ?? undefined });
+            if (isCurrent()) this.indexCurrentSession();
+          });
         } catch (error) {
+          if (error instanceof SendStatusUnknownError) {
+            this.sendTiming.end("timeout", timingId);
+            this.post({ type: "send_unconfirmed", commandId: msg.commandId, sessionId,
+              message: userFacingError(error), running: error.running });
+            break;
+          }
           this.sendTiming.end("rejected", timingId);
           logError("send message failed", error);
           const client = this.client;
@@ -1145,11 +1336,14 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           });
         }
         break;
-      case "selectModel":
-        if (msg.providerId && msg.modelId) {
-          await this.selectModel(msg.providerId, msg.modelId, !!msg.restart);
-        }
+      case "selectModel": {
+        if (!msg.providerId || !msg.modelId) break;
+        const client = this.client;
+        if (!msg.restart && (!client || !msg.sessionId
+          || msg.sessionId !== client.currentSessionId || msg.viewGen !== this.switchTicket)) break;
+        await this.selectModel(msg.providerId, msg.modelId, !!msg.restart);
         break;
+      }
       case "retry":
         await this.startZCode({ force: true });
         break;
@@ -1173,22 +1367,24 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
             return candidate;
           };
           const retryClient = assertRetryOwner(client);
-          if (this.pendingModelFor(sessionId) && !await this.applyPendingModel(retryClient)) {
-            throw new Error(t(retryClient === this.client && retryClient.currentSessionId === sessionId
-              ? "该模型已不可用，请刷新模型列表后重新选择。"
-              : "会话已切换，请在当前会话重新发送。"));
-          }
-          const activeClient = assertRetryOwner(client);
-          if (msg.planMode) {
-            await activeClient.setMode("plan");
-            assertRetryOwner(activeClient);
-            planModeApplied = true;
-          }
-          const prompt = buildPrompt(msg.text || "", prepareFileContext(msg.chips ?? [], this.workspacePath, vscode.workspace.textDocuments ?? []));
-          await activeClient.sendMessage(prompt, attachments);
-          if (msg.commandId) this.post({ type: "send_admitted", commandId: msg.commandId, sessionId });
-          if (activeClient === this.client && activeClient.currentSessionId === sessionId && ticket === this.switchTicket) this.indexCurrentSession();
+          await this.withSendModel(retryClient, async () => {
+            const activeClient = assertRetryOwner(client);
+            if (msg.planMode) {
+              await activeClient.setMode("plan");
+              assertRetryOwner(activeClient);
+              planModeApplied = true;
+            }
+            const prompt = buildPrompt(msg.text || "", prepareFileContext(msg.chips ?? [], this.workspacePath, vscode.workspace.textDocuments ?? []));
+            await activeClient.sendMessage(prompt, attachments, msg.commandId);
+            if (msg.commandId) this.post({ type: "send_admitted", commandId: msg.commandId, sessionId });
+            if (activeClient === this.client && activeClient.currentSessionId === sessionId && ticket === this.switchTicket) this.indexCurrentSession();
+          });
         } catch (error) {
+          if (error instanceof SendStatusUnknownError) {
+            this.post({ type: "send_unconfirmed", commandId: msg.commandId, sessionId,
+              message: userFacingError(error), running: error.running });
+            break;
+          }
           logError("retry last message failed", error);
           if (msg.planMode && !planModeApplied && client && client === this.client && client.currentSessionId === sessionId && ticket === this.switchTicket) {
             this.post({ type: "session_controls", ...client.confirmedControls() });
@@ -1207,6 +1403,9 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       }
       case "openRecoverySettings":
         if (msg.setting === "binaryPath" || msg.setting === "nodePath") await this.runRecoveryAction(msg.setting);
+        break;
+      case "openWorkspacePathSettings":
+        await this.openWorkspacePathSettings();
         break;
       case "promptDesktopPluginSkill": {
         const name = msg.text?.trim() || "";
@@ -1250,21 +1449,13 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           const sessionId = msg.sessionId;
           const isCurrent = this.viewScope();
           try {
-            if (this.pendingModelFor(sessionId)) {
-              const applied = await this.applyPendingModel(client);
-              if (!applied) throw new Error(t(client === this.client && client.currentSessionId === sessionId
-                ? "该模型已不可用，请刷新模型列表后重新选择。"
-                : "会话已切换，请在当前会话重新发送。"));
-              if (client !== this.client || client.currentSessionId !== sessionId) break;
-            }
             const editedPrompt = buildPrompt(msg.text || "", [], this.sessionReferences(msg.sessionRefs));
-            if (client !== this.client || client.currentSessionId !== sessionId) break;
-            await client.editUserQuery(
-              { rowId: msg.rowId, entityId: msg.entityId },
+            await this.withSendModel(client, () => client.editUserQuery(
+              { rowId: msg.rowId!, entityId: msg.entityId! },
               editedPrompt,
               msg.workspaceMode === "rewind" ? "rewind" : "preserve",
               readImageAttachments(msg.attachments)
-            );
+            ));
             if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
             this.post({ type: "query_rewound", text: editedPrompt, sessionId, viewGen: msg.viewGen, editRequestId: msg.editRequestId, commandId: msg.commandId, entityId: msg.entityId, attachments: readImageAttachments(msg.attachments) });
             this.indexCurrentSession();
@@ -1284,12 +1475,13 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
               entityId: msg.entityId,
             });
             if (!isCurrent()) break;
-            this.post({ type: "file_changes", turnId: msg.turnId, files });
+            this.post({ type: "file_changes", turnId: msg.turnId, requestId: msg.requestId, files });
           } catch (e) {
             if (!isCurrent()) break;
             logWarn("fileChanges failed", e);
             this.post({
               type: "file_changes",
+              requestId: msg.requestId,
               turnId: msg.turnId,
               files: [],
               error: userFacingError(e),
@@ -1417,23 +1609,32 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   async newSession(): Promise<void> {
-    if (!this.client) {
-      await this.startZCode({ createNew: true });
+    const waitingForStartup = !!this.starting;
+    // A user action must still run after the shared startup promise settles.
+    while (this.starting) await this.starting.catch(() => undefined);
+    if (this.disposed) return;
+    if (!this.client || (waitingForStartup && !this.client.sessionAttached)) {
+      await this.startZCode({ createNew: true, resetClient: !!this.client });
       return;
     }
     const client = this.client;
     const ticket = ++this.switchTicket;
     await client.prepareViewChange();
+    let recoveryLogin: ResolveResult | undefined;
+    let creating = false;
     try {
       const defaults = this.newSessionDefaults();
       const modelOverride = defaults.model
         ? ""
         : vscode.workspace.getConfiguration("zcode").get<string>("model") || "";
+      const recoveryModel = !defaults.model && !modelOverride && this.recoveringAccountPlan ? this.recoveryModel : undefined;
+      if (recoveryModel) defaults.model = recoveryModel;
       const resolved = await resolveRuntime({
         appVersion: this.desktopAppVersion,
         modelOverride,
         preferredProviderId: defaults.model?.providerId,
         preferredModelId: defaults.model?.modelId,
+        strictPreferredProvider: !!recoveryModel,
       });
       if (ticket !== this.switchTicket || client !== this.client) return;
       this.picker = resolved.picker;
@@ -1441,27 +1642,64 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       this.managedProviderIds = new Set(resolved.managedProviderIds ?? []);
       this.providerInventoryAuthoritative = resolved.providerInventoryAuthoritative ?? false;
       if (resolved.ok && resolved.runtime) {
-        this.runtime = resolved.runtime;
+        this.setResolvedRuntime(resolved.runtime);
         client.setDefaultRuntime(resolved.runtime);
         syncCliConfig(resolved.runtime, readV2Config(), false);
+      } else if (resolved.planUnavailable || this.recoveringAccountPlan) {
+        // Never create a chat with a previously denied plan. Keep the current
+        // conversation in place until the user chooses a recovery action.
+        this.showLoginSetup(resolved, ticket);
+        return;
+      } else if (resolved.failedStartPlanFamily) {
+        // An inconclusive balance response can reuse only this account's
+        // already verified Start runtime, never a stale personal or paid key.
+        const previous = this.runtime;
+        const family = resolved.failedStartPlanFamily;
+        const auth = previous && startPlanId(previous.providerId) === family + "-start-plan"
+          ? await readStartPlanAuth(family) : null;
+        if (ticket !== this.switchTicket || client !== this.client) return;
+        if (!auth || !previous || auth.apiKey !== previous.apiKey || previous !== this.runtime) {
+          this.showLoginSetup(resolved, ticket);
+          return;
+        }
+        client.setDefaultRuntime(previous);
       } else if (!this.runtime) {
         vscode.window.showErrorMessage(
           resolved.reason || t("无法复用当前 ZCode 桌面端登录。")
         );
-        this.post({ type: "setup", reason: resolved.reason, hint: resolved.hint, picker: resolved.picker });
+        this.showLoginSetup(resolved);
         return;
       }
-      this.post({ type: "view_reset", clear: true, viewGen: ticket });
-      await client.newSession(defaults);
+      this.currentViewReset = { type: "view_reset", clear: true, viewGen: ticket };
+      this.post(this.currentViewReset);
+      creating = true;
+      if (recoveryModel) recoveryLogin = resolved;
+      await client.newSession(defaults, recoveryModel, ticket);
+      recoveryLogin = undefined;
       if (ticket !== this.switchTicket || client !== this.client) return;
       if (client.currentSessionId) this.rememberSession(client.currentSessionId);
-      await this.pushSessionState();
+      await this.pushSessionState({ kind: "created" });
     } catch (e) {
       if (ticket === this.switchTicket && client === this.client) {
-        if (client.currentSessionId) this.post({type:"session_ready",sessionId:client.currentSessionId,kind:"created",title:client.currentTitle || t("新会话"),viewGen:ticket});
-        this.post({ type: "stream_release" });
+        if (recoveryLogin) {
+          logError("New session with selected API key failed", e);
+          this.disposeClient();
+          this.showLoginSetup({ ...recoveryLogin, reason: userFacingError(e), hint: undefined }, ticket, "create");
+          return;
+        }
+        const sessionId = client.currentSessionId;
+        if (creating && sessionId) {
+          this.post({ type: "session_ready", sessionId, kind: "created", title: client.currentTitle || t("新会话"), viewGen: ticket });
+          this.post({ type: "stream_release" });
+        }
         client.endViewChange();
-        this.post({ type: "session_error", message: userFacingError(e) });
+        const failure = { type: "session_error" as const, viewGen: ticket, message: userFacingError(e), failedCreate: creating && !sessionId };
+        if (failure.failedCreate) this.failedViewChange = failure;
+        this.post(creating ? failure : { type: "session_error", message: failure.message });
+        if (client.currentSessionId && !client.sessionAttached && this.runtime && START_PLAN_PROVIDER.test(this.runtime.providerId)) {
+          this.currentModel = undefined;
+          this.post({ type: "models", needsSelection: true, available: this.modelChoices() });
+        }
         logError("New session initialization failed", e);
       }
       throw e;
@@ -1489,15 +1727,15 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     const limit = Number.isSafeInteger(maxImages) ? Math.max(0, Math.min(8, maxImages)) : 8;
     let warned = false;
         for (const uri of files.slice(0, 20)) {
-          if (uri.scheme !== "file") continue;
+          const stat = await this.localFileStat(uri);
+          if (!stat) continue;
           if (/\.(png|jpe?g|webp|gif)$/i.test(uri.fsPath)) {
             if (addedImages >= limit) { if (!warned) this.post({type:"toast", text:t("最多添加 8 张图片。")}); warned = true; continue; }
             addedImages++;
             const id = randomUUID();
             const routed = edit ? { edit: true, editRequestId } : {};
             try {
-              const stat = await fs.promises.stat(uri.fsPath);
-              if (!stat.isFile() || stat.size > IMAGE_MAX_BYTES) throw new Error(t("每张图片不能超过 20 MB。"));
+              if (stat.size > IMAGE_MAX_BYTES) throw new Error(t("每张图片不能超过 20 MB。"));
               const bytes = await fs.promises.readFile(uri.fsPath);
               const mime = imageMime(bytes);
               if (!mime) throw new Error(t("请选择 PNG、JPEG、WebP 或 GIF 图片。"));
@@ -1506,12 +1744,134 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
               this.post({ type: "image_ready", sessionId: owner, imageId: id, attachment, dataUrl: "data:" + mime + ";base64," + bytes.toString("base64"), ...routed });
             } catch (error) { this.post({ type: "image_failed", sessionId: owner, imageId: id, message: userFacingError(error), ...routed }); }
           } else if (!edit) {
-            const document = vscode.workspace.textDocuments.find(doc => doc.uri.fsPath === uri.fsPath);
-            const snapshot = document?.isDirty ? document.getText() : undefined;
-            if (snapshot && snapshot.length > 1024 * 1024) { this.post({type:"toast", message:t("未保存的文件过大，请选中需要引用的内容。")}); continue; }
-            this.post({ type: "file_added", sessionId: owner, chip: { path: uri.fsPath, relPath: path.relative(this.workspacePath || os.homedir(), uri.fsPath), ...(snapshot !== undefined ? {snapshot, languageId:document?.languageId} : {}) } });
+            const chip = this.readFileChip(uri);
+            if (!chip) { this.post({type:"toast", message:t("未保存的文件过大，请选中需要引用的内容。")}); continue; }
+            this.post({ type: "file_added", sessionId: owner, chip });
           }
         }
+  }
+
+  private async localFileStat(uri: vscode.Uri): Promise<fs.Stats | undefined> {
+    if (uri?.scheme !== "file" || uri.authority) return;
+    const stat = await fs.promises.stat(uri.fsPath).catch(() => undefined);
+    if (stat?.isFile()) return stat;
+  }
+
+  private readFileChip(uri: vscode.Uri): ContextChip | null {
+    const document = (vscode.workspace.textDocuments ?? []).find(doc =>
+      doc.uri.scheme === "file" && sameWorkspacePath(doc.uri.fsPath, uri.fsPath));
+    const snapshot = document?.isDirty ? document.getText() : undefined;
+    if (snapshot !== undefined && snapshot.length > 1024 * 1024) return null;
+    return { path: uri.fsPath, relPath: path.relative(this.workspacePath || os.homedir(), uri.fsPath),
+      ...(snapshot !== undefined ? { snapshot, languageId: document?.languageId } : {}) };
+  }
+
+  async insertExplorerFiles(files: readonly vscode.Uri[]): Promise<void> {
+    const candidates = files.slice(0, 20);
+    const valid = await Promise.all(candidates.map(uri => this.localFileStat(uri)));
+    const chips: ContextChip[] = [];
+    let oversized = false;
+    for (const [index, uri] of candidates.entries()) {
+      if (!valid[index]) continue;
+      const chip = this.readFileChip(uri);
+      if (chip) chips.push(chip);
+      else oversized = true;
+    }
+    if (oversized) vscode.window.showInformationMessage(t("未保存的文件过大，请选中需要引用的内容。"));
+    if (chips.length) await this.insertContextChips(chips);
+  }
+
+  private flushContextChips(): void {
+    if (!this.view || !this.contextViewReady) return;
+    for (const chip of this.pendingContextChips.splice(0)) this.post({ type: "addChip", chip });
+    for (const text of this.pendingContextText.splice(0)) this.post({ type: "addContextText", text });
+  }
+
+  private async insertContextChips(chips: ContextChip[]): Promise<void> {
+    this.pendingContextChips.push(...chips);
+    await vscode.commands.executeCommand("workbench.view.extension.zcode-sidebar");
+    this.flushContextChips();
+  }
+
+  private async insertContextText(label: string, text: string): Promise<void> {
+    if (text.length > 64 * 1024) {
+      vscode.window.showInformationMessage(t("引用内容过长，请减少选择的内容。"));
+      return;
+    }
+    // A longer fence keeps copied output containing Markdown markers intact.
+    const fenceLength = (text.match(/`+/g) ?? []).reduce((length, run) => Math.max(length, run.length + 1), 3);
+    const fence = "`".repeat(fenceLength);
+    this.pendingContextText.push([label, fence + "text", text, fence].join("\n"));
+    await vscode.commands.executeCommand("workbench.view.extension.zcode-sidebar");
+    this.flushContextChips();
+  }
+
+  async insertTerminalSelection(): Promise<void> {
+    if (this.readingTerminalSelection) return;
+    this.readingTerminalSelection = true;
+    let selection: string | undefined;
+    try {
+      if (vscode.window.activeTerminal) {
+        // The stable terminal API exposes Copy Selection. A native no-op must
+        // leave every clipboard format intact, including screenshots.
+        const previous = await vscode.env.clipboard.readText();
+        await vscode.commands.executeCommand("workbench.action.terminal.copySelection");
+        const copied = await vscode.env.clipboard.readText();
+        if (copied.trim() && copied !== previous) {
+          selection = copied;
+          if (previous && await vscode.env.clipboard.readText() === copied) {
+            await vscode.env.clipboard.writeText(previous);
+          }
+        } else if (copied.trim()) {
+          // Copy-on-selection can make these equal. A command invoked directly
+          // without a selection looks identical, so let the user verify the text.
+          const accept = t("加入对话");
+          const choice = await vscode.window.showInformationMessage(
+            t("将这段剪贴板文字加入对话？"), { modal: true, detail: copied.slice(0, 200) }, accept);
+          if (choice !== accept) return;
+          selection = copied;
+        }
+      }
+    } catch {
+      vscode.window.showWarningMessage(t("无法读取终端选区，请重新选择后重试。"));
+      return;
+    } finally {
+      this.readingTerminalSelection = false;
+    }
+    if (!selection) {
+      vscode.window.showInformationMessage(t("请先在终端中选中要加入对话的文本。"));
+      return;
+    }
+    await this.insertContextText(t("终端选区"), selection);
+  }
+
+  async insertProblems(): Promise<void> {
+    const severityLabels = [t("错误"), t("警告"), t("信息"), t("诊断提示")];
+    const items = vscode.languages.getDiagnostics().flatMap(([uri, diagnostics]) => {
+      const file = uri.scheme === "file" ? vscode.workspace.asRelativePath(uri, true) : uri.toString();
+      return diagnostics.map(diagnostic => {
+        const { line, character } = diagnostic.range.start;
+        const location = `${file}:${line + 1}:${character + 1}`;
+        const code = typeof diagnostic.code === "object" ? diagnostic.code.value : diagnostic.code;
+        const source = [diagnostic.source, code].filter(value => value !== undefined && value !== "").join(" ");
+        const severity = severityLabels[diagnostic.severity];
+        return {
+          label: diagnostic.message.split(/\r?\n/, 1)[0],
+          description: location,
+          detail: [severity, source].filter(Boolean).join(" · "),
+          text: `${location} [${[severity, source].filter(Boolean).join(" ")}] ${diagnostic.message}`,
+        };
+      });
+    });
+    if (!items.length) {
+      vscode.window.showInformationMessage(t("当前没有可加入对话的问题。"));
+      return;
+    }
+    const selected = await vscode.window.showQuickPick(items, {
+      canPickMany: true, matchOnDescription: true, matchOnDetail: true,
+      placeHolder: t("选择要加入 ZCode 对话的问题"),
+    });
+    if (selected?.length) await this.insertContextText(t("VS Code 问题"), selected.map(item => item.text).join("\n\n"));
   }
 
   private readEditorChip(implicit: boolean): ContextChip | null {
@@ -1565,10 +1925,11 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         if (snapshot.length > 1024 * 1024) { vscode.window.showInformationMessage(t("未保存的文件过大，请选中需要引用的内容。")); return; }
         chip.snapshot = snapshot;
       }
+    } else if ((chip.selectedText?.length ?? 0) > MAX_MESSAGE_TEXT) {
+      vscode.window.showInformationMessage(t("文件引用过长或无效，请缩小选区或移除该引用。"));
+      return;
     }
-    await vscode.commands.executeCommand("workbench.view.extension.zcode-sidebar");
-    if (this.view) this.post({ type: "addChip", chip });
-    else this.pendingChip = chip;
+    await this.insertContextChips([chip]);
   }
 
   private workspaceRoots(): string[] {
@@ -1639,13 +2000,19 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     const diff = materializeGitDiff(disk, patches);
     const beforeUri = this.diffDocs.uri("before", filePath, diff.before);
     const afterUri = this.diffDocs.uri("after", filePath, diff.after);
-    await vscode.commands.executeCommand(
-      "vscode.diff",
-      beforeUri,
-      afterUri,
-      t("{0}（ZCode 改动）", { 0: name }),
-      { preview: true }
-    );
+    try {
+      await vscode.commands.executeCommand(
+        "vscode.diff",
+        beforeUri,
+        afterUri,
+        t("{0}（ZCode 改动）", { 0: name }),
+        { preview: true }
+      );
+    } catch (error) {
+      this.diffDocs.release(beforeUri);
+      this.diffDocs.release(afterUri);
+      throw error;
+    }
   }
 
   private async openFileDiff(change: FileChange): Promise<void> {
@@ -1663,13 +2030,19 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       abs && fs.existsSync(abs)
         ? vscode.Uri.file(abs)
         : this.diffDocs.uri("after", change.path, change.after ?? "");
-    await vscode.commands.executeCommand(
-      "vscode.diff",
-      beforeUri,
-      afterUri,
-      t("{0}（ZCode 改动）", { 0: name }),
-      { preview: true }
-    );
+    try {
+      await vscode.commands.executeCommand(
+        "vscode.diff",
+        beforeUri,
+        afterUri,
+        t("{0}（ZCode 改动）", { 0: name }),
+        { preview: true }
+      );
+    } catch (error) {
+      this.diffDocs.release(beforeUri);
+      if (afterUri.scheme === DiffDocuments.scheme) this.diffDocs.release(afterUri);
+      throw error;
+    }
   }
 
   async quickSwitchSession(): Promise<void> {
@@ -1700,6 +2073,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   async quickSelectModel(): Promise<void> {
+    if (this.client?.viewChanging) return;
     const items = this.modelChoices();
     if (items.length === 0) {
       this.showStartupError(t("暂时没有可用的模型。"), "retry");
@@ -1736,11 +2110,38 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   private modelChoices(): PickerModel[] {
     const client = this.client;
     const sessionId = client?.currentSessionId;
-    const live = this.livePicker?.client === client && this.livePicker.sessionId === sessionId
-      ? this.livePicker.models
-      : [];
+    const liveLoaded = !!client && !!this.livePicker && this.livePicker.client === client && this.livePicker.sessionId === sessionId;
+    let live = liveLoaded ? this.livePicker!.models : [];
+    let configured = this.picker;
+    const runtime = this.runtime;
+    const family = /^(?:account|builtin):(bigmodel|zai)-start-plan$/.exec(runtime?.providerId ?? "")?.[1];
+    if (this.recoveringAccountPlan || (!runtime && this.starting)) {
+      // Both desktop templates and the backend catalog can retain a plan
+      // after the account can no longer use it.
+      configured = configured.filter(model => !isAccountPlanProvider(model.providerId));
+      live = live.filter(model => !isAccountPlanProvider(model.providerId));
+    } else if (runtime && family) {
+      const accountId = `account:${family}-start-plan`;
+      const isStart = (id: string) => id === `builtin:${family}-start-plan` || id === accountId;
+      const isPersonal = (id: string) => id === `builtin:${family}-coding-plan` || id === `account:${family}-individual-coding-plan`;
+      const modelIds = Object.keys(runtime.models);
+      const verifiedIds = new Set(modelIds.map(id => id.toLowerCase()));
+      const registeredProvider = this.startPlanModelProvider ?? (live.some(model => model.providerId === accountId) ? accountId : undefined);
+      const providerId = registeredProvider ?? runtime.providerId;
+      configured = configured.filter(model => !isStart(model.providerId) && !isPersonal(model.providerId));
+      live = live.filter(model => !isPersonal(model.providerId)
+        && (!isStart(model.providerId) || (verifiedIds.has(model.modelId.toLowerCase())
+          && (!registeredProvider || model.providerId === providerId))));
+      for (const modelId of modelIds) {
+        const liveId = live.find(model => model.providerId === providerId && model.modelId.toLowerCase() === modelId.toLowerCase())?.modelId;
+        // Session snapshots can omit entitled models. Use them for spelling
+        // and explicit disablement, and let the backend validate a switch.
+        configured.push({ providerId, modelId: liveId ?? modelId, providerName: runtime.providerName,
+          kind: runtime.kind, label: modelId, hasKey: true });
+      }
+    }
     return mergeAvailablePickerModels(
-      this.picker,
+      configured,
       live,
       this.disabledModelKeys,
       this.managedProviderIds,
@@ -1757,6 +2158,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       this.disabledModelKeys = new Set(resolution.disabledModelKeys);
       this.managedProviderIds = new Set(resolution.managedProviderIds);
       this.providerInventoryAuthoritative = resolution.providerInventoryAuthoritative;
+      this.markLiveCatalogStale();
       await this.pushModels();
     } catch (error) {
       logWarn("Could not refresh desktop model shortcuts", error);
@@ -1773,27 +2175,50 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   async restart(reason: string): Promise<void> {
     logInfo("Restarting ZCode", reason);
     this.pushDesktopPlugins();
-    this.disposeClient();
-    await this.startZCode({ force: true });
+    await this.startZCode({ force: true, resetClient: true });
   }
 
-  private sessionIsArchived(sessionId: string): boolean {
+  private async openWorkspacePathSettings(): Promise<void> {
+    await vscode.commands.executeCommand("workbench.action.openGlobalSettings", { query: "@id:zcode.workspacePath" });
+  }
+
+  async applyWorkspacePathSetting(): Promise<void> {
+    const resolved = resolveStartupWorkspacePath(vscode.workspace.getConfiguration("zcode"), vscode.workspace.workspaceFolders, vscode.workspace.isTrusted);
+    if (this.client && resolved.blocked) {
+      const action = t("打开设置");
+      const picked = await vscode.window.showWarningMessage(t("请打开目标文件夹，或在用户设置中确认 ZCode 的工作区路径。"), action);
+      if (picked === action) await this.openWorkspacePathSettings();
+      return;
+    }
+    if (this.client && sameWorkspacePath(resolved.path ?? "", this.workspacePath)) return;
+    await this.restart("Workspace path changed");
+  }
+
+  private sessionIsArchived(sessionId: string, flags = loadTaskFlags(this.workspacePath)): boolean {
     const archiveTimes = loadSessionArchiveTimes([sessionId]);
     const archived = archiveTimes.has(sessionId) ? archiveTimes.get(sessionId)
       : this.sessions.find(session => session.sessionId === sessionId)?.archivedAt;
-    return !!archived || (!!this.workspacePath && loadTaskFlags(this.workspacePath).archived.includes(sessionId));
+    return !!archived || flags.archived.includes(sessionId);
   }
 
   private async switchSession(sessionId: string): Promise<void> {
-    if (this.sessionIsArchived(sessionId)) {
+    const waitingForStartup = !!this.starting;
+    while (this.starting) await this.starting.catch(() => undefined);
+    if (this.disposed) return;
+    const flags = loadTaskFlags(this.workspacePath);
+    if (flags.deleted.includes(sessionId)) {
+      this.post({ type: "toast", text: t("会话已删除") });
+      return;
+    }
+    if (this.sessionIsArchived(sessionId, flags)) {
       this.post({ type: "toast", text: t("请先取消归档再打开") });
       return;
     }
-    if (!this.client) {
-      await this.startZCode({ resumeSessionId: sessionId });
+    if (!this.client || (waitingForStartup && !this.client.sessionAttached)) {
+      await this.startZCode({ resumeSessionId: sessionId, resetClient: !!this.client });
       return;
     }
-    if (this.client.currentSessionId === sessionId && this.client.sessionAttached) return;
+    if (this.client.currentSessionId === sessionId && this.client.sessionAttached && !this.client.viewChanging) return;
     const client = this.client;
     const timing = new StartupTiming("switch", true);
     this.timing = timing;
@@ -1802,10 +2227,11 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     try {
       await client.prepareViewChange();
       if (ticket !== this.switchTicket || client !== this.client) return;
-      this.post({ type: "view_reset", viewGen: ticket });
+      this.currentViewReset = { type: "view_reset", targetSessionId: sessionId, viewGen: ticket };
+      this.post(this.currentViewReset);
       this.currentModel = undefined;
       try {
-        const history = await client.switchSession(sessionId);
+        const history = await client.switchSession(sessionId, ticket);
         if (ticket !== this.switchTicket || client !== this.client) return;
         this.rememberSession(sessionId);
         this.post({
@@ -1824,7 +2250,15 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         await this.pushModels();
         if (ticket === this.switchTicket && client === this.client) await client.emitSessionControls();
       } catch (e) {
-        if (ticket === this.switchTicket) this.post({ type: "stream_release" });
+        if (ticket !== this.switchTicket || client !== this.client) return;
+        logError("Session switch failed", e);
+        // The switch increments the view generation, so the original webview
+        // request handler can no longer report this failure in its own scope.
+        if (client.sessionAttached) this.post({ type: "stream_release" });
+        const failure = { type: "session_error" as const, message: userFacingError(e), viewGen: ticket,
+          ...(!client.sessionAttached ? { failedSwitchTo: sessionId } : {}) };
+        if (failure.failedSwitchTo) this.failedViewChange = failure;
+        this.post(failure);
         throw e;
       } finally {
         if (ticket === this.switchTicket && client === this.client) client.endViewChange();
@@ -1834,32 +2268,89 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async selectModel(
+  private modelSelectionQueue?: { tail: Promise<void>; isCurrent: () => boolean };
+  private modelSelection?: { result: Promise<boolean>; isCurrent: () => boolean };
+
+  private inModelOrder<T>(run: () => Promise<T>): Promise<T> {
+    const previous = this.modelSelectionQueue;
+    const isCurrent = this.viewScope();
+    const operation = previous?.isCurrent() ? previous.tail.then(run) : run();
+    const clear = () => {
+      if (this.modelSelectionQueue === queue) this.modelSelectionQueue = undefined;
+    };
+    const queue = { tail: operation.then(clear, clear), isCurrent };
+    this.modelSelectionQueue = queue;
+    return operation;
+  }
+
+  private async selectModel(providerId: string, modelId: string, restart = false): Promise<void> {
+    if (!restart && this.client?.viewChanging) return;
+    const isCurrent = this.viewScope();
+    const result = this.inModelOrder(async () => isCurrent() && this.selectModelNow(providerId, modelId, restart));
+    const selection = { isCurrent, result };
+    this.modelSelection = selection;
+    try {
+      await result;
+    } finally {
+      if (this.modelSelection === selection) this.modelSelection = undefined;
+    }
+  }
+
+  /** Keep the model stable from applying a queued selection through admitting its message. */
+  private withSendModel<T>(client: ZCodeClient, send: () => Promise<T>): Promise<T> {
+    const isCurrent = this.viewScope();
+    // Only sends already waiting on this selection inherit its result.
+    const selection = this.modelSelection?.isCurrent() ? this.modelSelection.result : undefined;
+    return this.inModelOrder(async () => {
+      const selected = selection ? await selection : true;
+      if (!isCurrent()) throw new Error(t("会话已切换，请在当前会话重新发送。"));
+      if (!selected) throw new Error(t("切换模型失败，消息未发送。请确认模型后重试。"));
+      if (this.pendingModelFor(client.currentSessionId)) {
+        const applied = await this.applyPendingModel(client);
+        if (!isCurrent()) throw new Error(t("会话已切换，请在当前会话重新发送。"));
+        if (!applied) throw new Error(t("该模型已不可用，请刷新模型列表后重新选择。"));
+      }
+      return send();
+    });
+  }
+
+  private async selectModelNow(
     providerId: string,
     modelId: string,
     restart = false
-  ): Promise<void> {
+  ): Promise<boolean> {
     const selectionIsCurrent = this.viewScope();
-    if (this.disabledModelKeys.has(`${providerId}\0${modelId}`)) {
+    await this.refreshStartPlanCatalog(providerId);
+    if (!selectionIsCurrent()) return false;
+    const model = this.startPlanSelection({ providerId, modelId });
+    providerId = model.providerId;
+    modelId = model.modelId;
+    const recoverWithKey = restart || (!this.client && this.recoveringAccountPlan
+      && this.picker.some(choice => choice.access === "api-key" && samePickerModel(choice, model)));
+    if (!recoverWithKey && this.disabledModelKeys.has(`${providerId}\0${modelId}`)) {
       await this.pushModels();
-      if (!selectionIsCurrent()) return;
+      if (!selectionIsCurrent()) return false;
       vscode.window.showWarningMessage(t("该模型已在 ZCode 桌面端禁用，请先启用后再选择。"));
-      return;
+      return false;
     }
-    if (this.providerInventoryAuthoritative && !this.modelChoices().some(model => model.providerId === providerId && model.modelId === modelId)) {
+    if (!recoverWithKey && this.modelUnavailable({ providerId, modelId })) {
       await this.pushModels();
-      if (!selectionIsCurrent()) return;
+      if (!selectionIsCurrent()) return false;
       vscode.window.showWarningMessage(t("该模型已不可用，请刷新模型列表后重新选择。"));
       void this.refreshDesktopModels();
-      return;
+      return false;
     }
-    if (restart || !this.client) {
+    if (recoverWithKey || !this.client) {
       await this.startZCode({
         force: true,
+        // The recovery picker opens a chat with the chosen model without
+        // resuming a conversation still bound to the unavailable plan.
+        createNew: recoverWithKey,
+        strictPreferredProvider: recoverWithKey,
         preferredProviderId: providerId,
         preferredModelId: modelId,
       });
-      return;
+      return true;
     }
 
     const client = this.client;
@@ -1868,31 +2359,27 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     const isCurrent = () => client === this.client && sessionId === client.currentSessionId && ticket === this.switchTicket;
     if (sessionId && client.isGenerating()) {
       this.pendingModel = { sessionId, providerId, modelId };
-      this.currentModel = { providerId, modelId };
-      client.stageSessionModel(this.currentModel);
-      this.post({
-        type: "models",
-        current: this.currentModel,
-        available: this.modelChoices(),
-      });
-      return;
+      this.postModelChoices(model);
+      return true;
     }
     if (this.pendingModel?.sessionId === sessionId) this.pendingModel = null;
     const previous = this.currentModel;
     try {
       const runtime = await this.resolveSessionModelRuntime({ providerId, modelId });
-      if (!isCurrent()) return;
-      if (runtime === false) {
+      if (!isCurrent()) return false;
+      const isStartPlan = START_PLAN_PROVIDER.test(providerId);
+      if (isStartPlan) ({ providerId, modelId } = this.startPlanSelection({ providerId, modelId }));
+      if (runtime === false || (isStartPlan && this.modelUnavailable({ providerId, modelId }))) {
         vscode.window.showWarningMessage(t("该模型已不可用，请刷新模型列表后重新选择。"));
         await this.pushModels();
-        return;
+        return false;
       }
       if (runtime) {
         client.setSessionRuntime(runtime);
         syncCliConfig(runtime, readV2Config(), false);
       }
       await client.setModel(providerId, modelId);
-      if (!isCurrent()) return;
+      if (!isCurrent()) return false;
       this.currentModel = { providerId, modelId };
       this.rememberSessionModel(client.currentSessionId, this.currentModel);
       this.indexCurrentSession();
@@ -1900,13 +2387,18 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       if (isCurrent() && (previous?.providerId !== providerId || previous?.modelId !== modelId)) {
         this.noteSwitchBanner(previous, this.currentModel);
       }
+      return true;
     } catch (e) {
-      if (!isCurrent()) return;
+      if (!isCurrent()) return false;
       logError("setModel failed", e);
       this.currentModel = client.confirmedModel();
+      const rejected = isModelRegistryRejection(e);
+      if (rejected) this.markLiveCatalogStale();
       await this.pushModels(true);
-      if (!isCurrent()) return;
-      vscode.window.showErrorMessage(t("切换模型失败：{0}", { 0: userFacingError(e) }));
+      if (!isCurrent()) return false;
+      if (rejected) vscode.window.showWarningMessage(t("该模型已不可用，请刷新模型列表后重新选择。"));
+      else vscode.window.showErrorMessage(t("切换模型失败：{0}", { 0: userFacingError(e) }));
+      return false;
     }
   }
 
@@ -1917,19 +2409,52 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     return { providerId: this.pendingModel.providerId, modelId: this.pendingModel.modelId };
   }
 
+  private startPlanSelection(model: SessionModelChoice): SessionModelChoice {
+    const plan = startPlanId(model.providerId);
+    if (!plan) return model;
+    // A partial snapshot can omit an account provider that we already selected.
+    const match = this.modelChoices().find(choice => choice.providerId === `account:${plan}` && samePickerModel(model, choice));
+    return match ? { providerId: match.providerId, modelId: match.modelId } : model;
+  }
+
+  private postModelChoices(current?: SessionModelChoice): void {
+    const available = this.modelChoices();
+    const match = current && startPlanId(current.providerId) && available.find(choice => samePickerModel(current, choice));
+    this.post({ type: "models", current: match ? { providerId: match.providerId, modelId: match.modelId } : current, available });
+  }
+
+  /**
+   * For Start Plan, the picker keeps entitled models even if the session only
+   * lists a subset. An outdated session catalog cannot establish disablement.
+   */
+  private modelUnavailable(model: { providerId: string; modelId: string }): boolean {
+    if (this.disabledModelKeys.has(`${model.providerId}\0${model.modelId}`)) return true;
+    if (this.recoveringAccountPlan && isAccountPlanProvider(model.providerId)) return true;
+    const isStartPlan = START_PLAN_PROVIDER.test(model.providerId);
+    if (isStartPlan ? this.liveCatalogState() !== "fresh" : !this.providerInventoryAuthoritative) return false;
+    return !this.modelChoices().some(choice => samePickerModel(model, choice));
+  }
+
   private async applyPendingModel(client: ZCodeClient): Promise<boolean> {
-    const pending = this.pendingModelFor(client.currentSessionId);
-    if (!pending) return true;
-    if (!client.currentSessionId) return false;
     const sessionId = client.currentSessionId;
+    const pending = this.pendingModel;
+    if (!pending || pending.sessionId !== sessionId) return true;
+    const isCurrent = this.viewScope();
     const previous = this.currentModel ? { ...this.currentModel } : undefined;
-    const runtime = await this.resolveSessionModelRuntime(pending);
-    if (client !== this.client || client.currentSessionId !== sessionId) return false;
-    if (runtime === false || (this.providerInventoryAuthoritative && !this.modelChoices().some(model => model.providerId === pending.providerId && model.modelId === pending.modelId))) {
-      this.pendingModel = null;
-      if (this.currentModel?.providerId === pending.providerId && this.currentModel.modelId === pending.modelId) {
-        this.currentModel = undefined;
-      }
+    const isStartPlan = START_PLAN_PROVIDER.test(pending.providerId);
+    if (isStartPlan) {
+      await this.refreshStartPlanCatalog(pending.providerId);
+      if (!isCurrent()) return false;
+    }
+    let model = this.startPlanSelection({ providerId: pending.providerId, modelId: pending.modelId });
+    const runtime = await this.resolveSessionModelRuntime(model);
+    if (!isCurrent()) return false;
+    // The aliases share credentials. Reconcile the wire ID with the catalog
+    // again after the credential lookup, which may have overlapped a refresh.
+    if (isStartPlan) model = this.startPlanSelection(model);
+    if (runtime === false || this.modelUnavailable(model)) {
+      if (this.pendingModel === pending) this.pendingModel = null;
+      this.currentModel = client.confirmedModel() ?? this.currentModel;
       vscode.window.showWarningMessage(t("该模型已不可用，请刷新模型列表后重新选择。"));
       await this.pushModels();
       return false;
@@ -1938,12 +2463,23 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       client.setSessionRuntime(runtime);
       syncCliConfig(runtime, readV2Config(), false);
     }
-    await client.setModel(pending.providerId, pending.modelId);
-    if (client !== this.client || client.currentSessionId !== sessionId) return false;
-    this.pendingModel = null;
-    this.currentModel = pending;
-    this.rememberSessionModel(sessionId, pending);
-    this.noteSwitchBanner(previous, pending);
+    try {
+      await client.setModel(model.providerId, model.modelId);
+    } catch (error) {
+      if (!isModelRegistryRejection(error) || !isCurrent()) throw error;
+      logError("Queued model switch rejected by the session registry", error);
+      if (this.pendingModel === pending) this.pendingModel = null;
+      this.currentModel = client.confirmedModel() ?? this.currentModel;
+      this.markLiveCatalogStale();
+      vscode.window.showWarningMessage(t("该模型已不可用，请刷新模型列表后重新选择。"));
+      await this.pushModels(true);
+      return false;
+    }
+    if (!isCurrent()) return false;
+    if (this.pendingModel === pending) this.pendingModel = null;
+    this.currentModel = model;
+    this.rememberSessionModel(sessionId, model);
+    this.noteSwitchBanner(previous, model);
     return true;
   }
 
@@ -2033,20 +2569,30 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
 
   private async startZCode(opts?: {
     force?: boolean;
+    resetClient?: boolean;
     createNew?: boolean;
     resumeSessionId?: string;
     preferredProviderId?: string;
     preferredModelId?: string;
+    strictPreferredProvider?: boolean;
   }): Promise<void> {
-    if (this.starting) {
-      await this.starting;
-      if (!opts?.force) return;
+    while (this.starting) {
+      if (!opts?.force) return this.starting;
+      // More than one restart may be waiting on the same launch. Check the
+      // current launch again before taking ownership of the slot.
+      await this.starting.catch(() => undefined);
     }
-    this.starting = this.startZCodeInner(opts);
+    if (this.disposed) return;
+    const startup = Promise.resolve().then(() => {
+      if (this.disposed) return;
+      if (opts?.resetClient) this.disposeClient();
+      return this.startZCodeInner(opts);
+    });
+    this.starting = startup;
     try {
-      await this.starting;
+      await startup;
     } finally {
-      this.starting = null;
+      if (this.starting === startup) this.starting = null;
     }
   }
 
@@ -2056,20 +2602,35 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     resumeSessionId?: string;
     preferredProviderId?: string;
     preferredModelId?: string;
+    strictPreferredProvider?: boolean;
   }): Promise<void> {
     const timing = new StartupTiming("open", true);
+    let startupChecks: ReturnType<typeof createStartupPlanChecks> | undefined;
     this.timing = timing;
     try {
     const config = vscode.workspace.getConfiguration("zcode");
+    const resolvedWorkspace = resolveStartupWorkspacePath(config, vscode.workspace.workspaceFolders, vscode.workspace.isTrusted);
+    let workspacePath = resolvedWorkspace.path;
+    if (!workspacePath) {
+      this.adoptWorkspace("");
+      this.clearStartupPhase();
+      this.post({ type: "workspace_required", ...(resolvedWorkspace.blocked ? { pathBlocked: true } : {}) });
+      return;
+    }
+    this.adoptWorkspace(workspacePath);
+    this.beginStartupPhase("starting");
     let binaryPath: string;
     const locateStarted = Date.now();
     try {
       binaryPath = await locateAppServer(config.get<string>("binaryPath") || "", {
         preferred: this.context.globalState.get<string>(LAST_BINARY_KEY) || "",
       });
+      if (this.disposed) return;
       this.appServerPath = binaryPath;
+      setDesktopCredentialBinary(binaryPath);
       timing.add("locateBinary", Date.now() - locateStarted);
     } catch (e) {
+      if (this.disposed) return;
       timing.add("locateBinary", Date.now() - locateStarted);
       const message = userFacingError(e);
       logError("Could not locate ZCode app-server", e);
@@ -2080,24 +2641,29 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     }
     const nodePath = config.get<string>("nodePath") || "";
     const defaults = this.newSessionDefaults();
-    const modelOverride = opts?.createNew && defaults.model ? "" : config.get<string>("model") || "";
-    let workspacePath = config.get<string>("workspacePath") || "";
-    if (!workspacePath) {
-      workspacePath =
-        vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || os.homedir();
+    if (opts?.createNew && opts.preferredProviderId && opts.preferredModelId) {
+      defaults.model = { providerId: opts.preferredProviderId, modelId: opts.preferredModelId };
     }
+    const requiredModel = opts?.strictPreferredProvider ? defaults.model : undefined;
+    const modelOverride = opts?.createNew && defaults.model ? "" : config.get<string>("model") || "";
     workspacePath = preferredWorkspacePath(workspacePath, readV2Settings()?.recentProjects);
     this.adoptWorkspace(workspacePath);
 
-    this.beginStartupPhase("starting");
-
     const loginStarted = Date.now();
-    this.desktopAppVersion = desktopVersion(binaryPath);
+    const desktopVersion = await resolveDesktopVersion(binaryPath);
+    if (this.disposed) return;
+    this.desktopAppVersion = desktopVersion.appVersion;
+    logInfo("Resolved ZCode desktop version", desktopVersion);
+    recordDiagnosticEvent("desktop_version", desktopVersion);
+    startupChecks = createStartupPlanChecks();
+    const planChecks = () => startupChecks;
     const loginRequest = {
+      ...startupChecks,
       appVersion: this.desktopAppVersion,
       modelOverride,
       preferredProviderId: opts?.preferredProviderId ?? (opts?.createNew ? defaults.model?.providerId : undefined),
       preferredModelId: opts?.preferredModelId ?? (opts?.createNew ? defaults.model?.modelId : undefined),
+      strictPreferredProvider: opts?.strictPreferredProvider,
     };
     const overlapLogin = localLoginCanOverlapSpawn(loginRequest);
     if (overlapLogin) timing.note("loginOverlap", true);
@@ -2110,10 +2676,13 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         remembered: opts?.resumeSessionId || (opts?.createNew ? undefined : this.context.workspaceState.get<string>(LAST_SESSION_KEY)),
         createNew: opts?.createNew,
         newSessionDefaults: defaults,
+        requiredModel,
+        planChecks,
       });
       return;
     }
     let resolved = await loginPromise;
+    if (this.disposed) return;
     let loginNetwork = resolved.exchangedLogin === true;
     this.picker = resolved.picker;
     this.disabledModelKeys = new Set(resolved.disabledModelKeys ?? []);
@@ -2124,20 +2693,13 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     timing.note("loginNetwork", loginNetwork);
     if (!resolved.ok || !resolved.runtime) {
       this.clearStartupPhase();
-      this.post({
-        type: "setup",
-        reason: resolved.reason,
-        hint: resolved.hint,
-        picker: resolved.picker,
-      });
-      this.post({ type: "models", available: resolved.picker, needsSelection: true });
-      this.pushNewSessionDefaults();
+      this.showLoginSetup(resolved);
       return;
     }
 
     const runtime = resolved.runtime;
     if (!runtime) return;
-    this.runtime = runtime;
+    this.setResolvedRuntime(runtime);
     if (resolved.warning) {
       vscode.window.showWarningMessage(`ZCode: ${resolved.warning}`);
     }
@@ -2158,15 +2720,17 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
 
     const client = new ZCodeClient({
       binaryPath,
+      desktopAppVersion: this.desktopAppVersion,
       nodePath: nodePath || undefined,
       workspacePath,
       env: runtimeEnv(runtime),
       ...this.desktopPluginOverlay(),
       compileCachePath: path.join(this.context.globalStorageUri.fsPath, "runtime-compile-cache"),
       runtime,
-      resolveSessionRuntime: (model) => this.resolveSessionModelRuntime(model),
+      resolveSessionRuntime: (model) => resolveRuntimeForSession(model, this.desktopAppVersion, planChecks()),
       isSessionModelAvailable,
       rememberedModel: (sessionId) => this.sessionModelFor(sessionId),
+      startPlanAccess: () => planChecks()?.startPlanAccess,
       fetchProviderQuota: (providerId) => fetchConfiguredProviderQuota(this.context, providerId),
       onEvent: (event) => {
         if (this.client === client) this.handleZCodeEvent(event);
@@ -2183,6 +2747,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         resumeSessionId: remembered,
         applyModel: !!opts?.createNew,
         newSessionDefaults: defaults,
+        requiredModel,
         chooseResume: (listed, rejected) => this.chooseStartupSession(listed, remembered, rejected),
       });
       if (this.client !== client) return;
@@ -2190,35 +2755,47 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       if (this.client.currentSessionId) {
         this.rememberSession(this.client.currentSessionId);
       }
+      if (requiredModel && this.recoveringAccountPlan && !isAccountPlanProvider(requiredModel.providerId)) this.recoveryModel = requiredModel;
       await this.pushSessionState({ startupList: client.takeStartupSessions() });
     } catch (e) {
       if (this.client !== client) return;
       const message = userFacingError(e);
       logError("ZCode startup failed", e);
+      const stage = remembered ? "restore" : opts?.createNew ? "create" : "startup";
       this.clearStartupPhase();
-      this.showStartupError(message);
-      this.post({ type: "session_error", message });
+      if (requiredModel) {
+        this.disposeClient();
+        this.showLoginSetup({ ...resolved, reason: message, hint: undefined }, undefined, stage);
+        return;
+      }
+      this.showStartupError(message, undefined, stage);
+      this.post({ type: "session_error", message, recoveryStage: stage });
     }
     } finally {
+      startupChecks = undefined;
       this.finishTiming(timing);
     }
   }
 
-  private async settleStartupLogin(request: {
-    appVersion?: string | null;
-    modelOverride?: string;
-    preferredProviderId?: string;
-    preferredModelId?: string;
-  }): Promise<ResolveResult> {
+  private async settleStartupLogin(request: NonNullable<Parameters<typeof resolveRuntime>[0]>): Promise<ResolveResult> {
     let resolved = await resolveRuntime(request);
     if (resolved.ok && resolved.runtime) return resolved;
     logWarn("Could not reuse desktop defaults", resolved.reason);
-    const fallbackPick = resolved.picker.find(
-      (p) =>
-        p.hasKey &&
-        !p.providerId.includes("coding-plan") &&
-        !p.providerId.includes("start-plan")
-    );
+    if (resolved.planUnavailable || request.strictPreferredProvider) return resolved;
+    if (resolved.accountPlanUnavailable) {
+      const settings = readV2Settings();
+      const provider = request.preferredProviderId || request.modelOverride?.split("/")[0];
+      const explicitFamily = /^(?:account|builtin):(bigmodel|zai)-(?:.*coding-plan|start-plan)$/.exec(provider ?? "")?.[1];
+      const family = resolved.failedStartPlanFamily ?? (provider ? explicitFamily : settings?.providerFamilyDomain);
+      if (family === "bigmodel" || family === "zai") {
+        const startPlan = !!resolved.failedStartPlanFamily || (provider ? START_PLAN_PROVIDER.test(provider)
+          : settings?.providerFamilyConnectionSelections?.[family]?.kind === "start-plan");
+        const issue = await desktopLoginCredentialIssue(family, startPlan);
+        if (issue) return { ...resolved, reason: issue, hint: undefined };
+      }
+      return resolved;
+    }
+    const fallbackPick = resolved.picker.find(p => p.hasKey && p.access === "api-key");
     if (!fallbackPick) return resolved;
     const fallback = await resolveRuntime({
       appVersion: request.appVersion,
@@ -2234,6 +2811,25 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     return { ...fallback, exchangedLogin: resolved.exchangedLogin || fallback.exchangedLogin };
   }
 
+  private showLoginSetup(resolved: ResolveResult, retainedViewGen?: number, recoveryStage?: RecoveryStage): void {
+    this.recoveryModel = undefined;
+    if (resolved.accountPlanUnavailable) this.recoveringAccountPlan = true;
+    const picker = resolved.picker.filter(model =>
+      model.access === "api-key" && model.hasKey && !model.disabledReason && model.modelId !== "(default)"
+    );
+    this.post({
+      type: "setup",
+      reason: resolved.reason,
+      hint: resolved.hint,
+      planUnavailable: resolved.planUnavailable,
+      ...(recoveryStage ? { recoveryStage } : {}),
+      ...(retainedViewGen !== undefined ? { viewGen: retainedViewGen } : {}),
+      picker,
+    });
+    this.post({ type: "models", available: picker });
+    this.pushNewSessionDefaults();
+  }
+
   /** Spawn the app-server while the desktop plan key is still being exchanged. */
   private async startWhileLoginRuns(
     timing: StartupTiming,
@@ -2246,20 +2842,24 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       remembered?: string;
       createNew?: boolean;
       newSessionDefaults?: NewSessionDefaults;
+      requiredModel?: SessionModelChoice;
+      planChecks?: () => ReturnType<typeof createStartupPlanChecks> | undefined;
     }
   ): Promise<void> {
     this.beginStartupPhase(launch.remembered ? "restoring" : "starting");
     this.disposeClient();
     const client = new ZCodeClient({
       binaryPath: launch.binaryPath,
+      desktopAppVersion: this.desktopAppVersion,
       nodePath: launch.nodePath || undefined,
       workspacePath: launch.workspacePath,
       ...this.desktopPluginOverlay(),
       pendingLogin: loginPromise,
       compileCachePath: path.join(this.context.globalStorageUri.fsPath, "runtime-compile-cache"),
-      resolveSessionRuntime: (model) => this.resolveSessionModelRuntime(model),
+      resolveSessionRuntime: (model) => resolveRuntimeForSession(model, this.desktopAppVersion, launch.planChecks?.()),
       isSessionModelAvailable,
       rememberedModel: (sessionId) => this.sessionModelFor(sessionId),
+      startPlanAccess: () => launch.planChecks?.()?.startPlanAccess,
       fetchProviderQuota: (providerId) => fetchConfiguredProviderQuota(this.context, providerId),
       onEvent: (event) => {
         if (this.client === client) this.handleZCodeEvent(event);
@@ -2275,6 +2875,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       resumeSessionId: launch.remembered,
       applyModel: !!launch.createNew,
       newSessionDefaults: launch.newSessionDefaults,
+      requiredModel: launch.requiredModel,
       chooseResume: (listed, rejected) => this.chooseStartupSession(listed, launch.remembered, rejected),
     }).then(
       () => ({ status: "fulfilled" as const }),
@@ -2289,7 +2890,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       this.managedProviderIds = new Set(resolved.managedProviderIds ?? []);
       this.providerInventoryAuthoritative = resolved.providerInventoryAuthoritative ?? false;
       if (!resolved.ok || !resolved.runtime) return false;
-      this.runtime = resolved.runtime;
+      this.setResolvedRuntime(resolved.runtime);
       if (resolved.warning) vscode.window.showWarningMessage(`ZCode: ${resolved.warning}`);
       this.syncStartupConfig(resolved.runtime, timing);
       client.setDefaultRuntime(resolved.runtime);
@@ -2312,14 +2913,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       if (this.client !== client) return;
       this.clearStartupPhase();
       this.disposeClient();
-      this.post({
-        type: "setup",
-        reason: resolved?.reason,
-        hint: resolved?.hint,
-        picker: resolved?.picker ?? this.picker,
-      });
-      this.post({ type: "models", available: resolved?.picker ?? this.picker, needsSelection: true });
-      this.pushNewSessionDefaults();
+      this.showLoginSetup(resolved ?? { ok: false, picker: this.picker });
       return;
     }
     const started = await startup;
@@ -2327,9 +2921,10 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     if (started.status === "rejected") {
       const message = userFacingError(started.reason);
       logError("ZCode startup failed", started.reason);
+      const stage = launch.remembered ? "restore" : launch.createNew ? "create" : "startup";
       this.clearStartupPhase();
-      this.showStartupError(message);
-      this.post({ type: "session_error", message });
+      this.showStartupError(message, undefined, stage);
+      this.post({ type: "session_error", message, recoveryStage: stage });
       return;
     }
     void this.context.globalState.update(LAST_BINARY_KEY, launch.binaryPath);
@@ -2361,8 +2956,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     this.post({ type: "session_error", message });
   }
 
-  private showStartupError(message: string, recoveryOverride?: RecoveryAction): void {
-    const guidance = errorGuidance(message);
+  private showStartupError(message: string, recoveryOverride?: RecoveryAction, stage?: RecoveryStage): void {
+    const guidance = errorGuidance(message, stage);
     const action = recoveryOverride ?? guidance.action;
     const primary = t(recoveryOverride === "retry" ? "重新读取登录" : guidance.label);
     const logLabel = t("打开日志"), communityLabel = t("社区提问");
@@ -2374,14 +2969,16 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       }).then(undefined, error => logWarn("Recovery action failed", error));
   }
 
-  private async pushSessionState(opts?: { forceHistory?: boolean; startupList?: SessionSummary[] }): Promise<void> {
+  private async pushSessionState(opts?: { forceHistory?: boolean; startupList?: SessionSummary[]; kind?: "created" }): Promise<void> {
     const client = this.client;
     const sessionId = client?.currentSessionId;
     const ticket = this.switchTicket;
     if (!client || !sessionId) return;
+    const epoch = this.webviewEpoch;
     const isCurrent = () => client === this.client && sessionId === client.currentSessionId && ticket === this.switchTicket;
     this.clearStartupPhase();
-    this.post({ type: "session_ready", sessionId, title: client.currentTitle || "新会话", viewGen: ticket });
+    this.post({ type: "session_ready", sessionId, title: client.currentTitle || "新会话", viewGen: ticket,
+      slashCommands: client.currentSlashCommands, ...(opts?.kind ? { kind: opts.kind } : {}) });
     this.paintTitle(client.currentTitle);
     if (opts?.forceHistory || !client.historyDelivered(sessionId)) {
       const history = await client.loadHistory();
@@ -2399,7 +2996,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     await this.pushModels();
     if (isCurrent()) await client.emitSessionControls();
     if (isCurrent()) {
-      this.pushedEpoch = this.webviewEpoch;
+      this.pushedEpoch = epoch;
       this.timing?.mark("metadataReadyMs");
     }
   }
@@ -2460,19 +3057,19 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         notice: "ready",
         hasMore: this.sessionListHasMore,
       });
-      let indexed = 0;
+      const tasks: DesktopTask[] = [];
       for (const s of listed) {
         const ws = this.workspacePath || s.workspacePath || "";
         if (!ws || deleted.has(s.sessionId)) continue;
-        upsertDesktopTask({
+        tasks.push({
           workspacePath: ws,
           sessionId: s.sessionId,
           title: s.title,
           model: s.model
             ? `${s.model.providerId}/${s.model.modelId}`
-            : this.runtime
-              ? `${this.runtime.providerId}/${this.runtime.modelId}`
-              : undefined,
+            : undefined,
+          status: s.status === "waiting" || s.status === "paused" ? "running"
+            : s.status === "running" || s.status === "completed" || s.status === "error" ? s.status : undefined,
           createdAt: s.createdAt,
           updatedAt: s.updatedAt,
           archived: archived.has(s.sessionId) || !!s.archivedAt,
@@ -2481,8 +3078,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
               ? client.currentMode()
               : undefined,
         });
-        indexed++;
       }
+      const indexed = await indexListedDesktopTasks(tasks, currentRequest);
       // A server list may be paginated. Never delete desktop tasks absent from it.
       this.timing?.add("sessionListIndex", Date.now() - indexStarted);
       this.timing?.addCount("sessionListIndexCount", indexed);
@@ -2541,6 +3138,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async renameSession(sessionId: string, suggested?: string, actionRequestId?: string): Promise<void> {
+    const workspacePath = this.workspacePath;
     const current =
       suggested ||
       this.sessions.find((s) => s.sessionId === sessionId)?.title ||
@@ -2554,18 +3152,20 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       placeHolder: t("输入新的会话名称"),
     });
     if (value == null) return;
+    if (!sameWorkspacePath(workspacePath, this.workspacePath)) {
+      this.post({ type: "toast", text: t("工作区已切换，请在原工作区重试。") });
+      return;
+    }
     if (value.trim() && actionRequestId) this.post({ type: "session_action_started", sessionId, actionRequestId, action: "rename" });
     await this.applyRename(sessionId, value);
   }
 
   private async deleteSession(sessionId: string): Promise<void> {
     await this.runSessionOperation(() => t("删除会话"), async saved => {
-      if (!this.workspacePath) return;
-      const flags = loadTaskFlags(this.workspacePath);
+      const workspacePath = this.workspacePath;
+      if (!workspacePath) return;
       const session = this.sessions.find((s) => s.sessionId === sessionId);
-      const archived =
-        !!session?.archivedAt || flags.archived.includes(sessionId);
-      if (!archived) {
+      if (!this.sessionIsArchived(sessionId)) {
         this.post({ type: "toast", text: t("请先归档再删除") });
         return;
       }
@@ -2577,7 +3177,11 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         deleteLabel
       );
       if (choice !== deleteLabel) return;
-      setTaskDeleted(this.workspacePath, sessionId);
+      if (!sameWorkspacePath(workspacePath, this.workspacePath)) {
+        this.post({ type: "toast", text: t("工作区已切换，请在原工作区重试。") });
+        return;
+      }
+      setTaskDeleted(workspacePath, sessionId);
       saved();
       const client = this.client;
       const ticket = this.switchTicket;
@@ -2599,7 +3203,17 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   private async archiveSession(sessionId: string, archived: boolean): Promise<void> {
     await this.runSessionOperation(() => t(archived ? "归档会话" : "恢复会话"), async saved => {
       if (!this.workspacePath) return;
-      setTaskArchived(this.workspacePath, sessionId, archived);
+      const current = this.client;
+      const live = archived && current?.attachedNewSessionId === sessionId && !this.sessionsWithUserMessages.has(sessionId);
+      const controls = live ? current.confirmedControls() : undefined;
+      const model = live ? current.confirmedModel() : undefined;
+      setTaskArchived(this.workspacePath, sessionId, archived, controls && {
+        title: current?.currentTitle || t("新会话"),
+        model: model && `${model.providerId}/${model.modelId}`,
+        mode: controls.mode,
+        baseMode: controls.baseMode || "build",
+        planEnabled: !!controls.planEnabled,
+      });
       saved();
       const client = this.client;
       const ticket = this.switchTicket;
@@ -2619,41 +3233,61 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private markLiveCatalogStale(client = this.client, sessionId = client?.currentSessionId): void {
+    if (client && this.livePicker?.client === client && this.livePicker.sessionId === sessionId) this.livePicker.stale = true;
+  }
+
+  private liveCatalogState(): "fresh" | "stale" | "missing" {
+    const client = this.client;
+    if (!client?.currentSessionId || this.livePicker?.client !== client || this.livePicker.sessionId !== client.currentSessionId) {
+      return "missing";
+    }
+    return this.livePicker.stale ? "stale" : "fresh";
+  }
+
+  /** Refresh model spelling and disabled states before a Start Plan switch. */
+  private async refreshStartPlanCatalog(providerId: string): Promise<void> {
+    if (START_PLAN_PROVIDER.test(providerId) && this.client?.currentSessionId && this.liveCatalogState() !== "fresh") {
+      await this.pushModels();
+    }
+  }
+
   private async pushModels(forceRead = false): Promise<void> {
     const client = this.client;
     const sessionId = client?.currentSessionId;
     const ticket = this.switchTicket;
     const pendingModel = this.pendingModelFor(sessionId);
     const hasFreshCurrent = !forceRead && !!client && client.hasFreshSessionModel() && !!(pendingModel || this.currentModel);
-    const hasLiveCatalog = !!client && this.livePicker?.client === client && this.livePicker.sessionId === sessionId;
+    const sameSession = !!client && this.livePicker?.client === client && this.livePicker.sessionId === sessionId;
+    const staleCatalog = sameSession && !!this.livePicker!.stale;
+    const hasLiveCatalog = sameSession && !staleCatalog;
     if (client && sessionId && (!hasLiveCatalog || !hasFreshCurrent)) {
+      const read = ++this.liveCatalogReads;
+      let known = false;
       try {
-        const live = await client.readAvailableModels(!forceRead);
+        const live = await client.readAvailableModels(!forceRead && !staleCatalog);
         if (client !== this.client || sessionId !== client.currentSessionId || ticket !== this.switchTicket) return;
-        this.livePicker = {
-          client,
-          sessionId,
-          models: live.available,
-        };
-        if (live.current && !pendingModel && !hasFreshCurrent) this.currentModel = live.current;
+        if (read === this.liveCatalogReads) {
+          known = live.known;
+          if (live.known) {
+            this.livePicker = {
+              client,
+              sessionId,
+              models: live.available,
+            };
+          }
+          if (live.current && !pendingModel && !hasFreshCurrent) this.currentModel = live.current;
+        }
       } catch (e) {
         logWarn("Could not read live session model", e);
       }
+      // A later read owns the catalog. An unknown one keeps the last valid list and is read again.
+      if (read === this.liveCatalogReads && !known) this.markLiveCatalogStale(client, sessionId);
     }
     const pending = this.pendingModelFor(this.client?.currentSessionId);
-    this.post({
-      type: "models",
-      current:
-        pending ??
-        this.currentModel ??
-        (this.runtime
-          ? {
-              providerId: this.runtime.providerId,
-              modelId: this.runtime.modelId,
-            }
-          : undefined),
-      available: this.modelChoices(),
-    });
+    this.postModelChoices(pending ?? this.currentModel ?? (this.runtime
+      ? { providerId: this.runtime.providerId, modelId: this.runtime.modelId }
+      : undefined));
     this.pushNewSessionDefaults();
   }
 
@@ -2728,7 +3362,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     if (event.type === "model_info") {
       const model = event.data as { providerId: string; modelId: string };
       this.rememberSessionModel(this.client?.currentSessionId, model);
-      if (!this.pendingModelFor(this.client?.currentSessionId)) this.currentModel = model;
+      this.currentModel = model;
     }
     if (!this.view) return;
     switch (event.type) {
@@ -2737,13 +3371,16 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           sessionId: string;
           title?: string;
           kind?: string;
+          viewGen?: number;
           slashCommands?: Array<{ name: string; description: string; inputHint: string }>;
         };
+        if (data.viewGen !== undefined && data.viewGen !== this.switchTicket) break;
         this.post({
           type: "session_ready",
           sessionId: data.sessionId,
           title: data.title || "新会话",
           kind: data.kind,
+          viewGen: data.viewGen,
           slashCommands: data.slashCommands ?? [],
         });
         this.paintTitle(data.title);
@@ -2768,6 +3405,11 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       case "subagent_catalog": {
         const data = event.data as { sessionId: string; agents: Array<{ name: string; description: string; source: string }> };
         if (data.sessionId === this.client?.currentSessionId) this.post({ type: "subagent_catalog", ...data });
+        break;
+      }
+      case "subagent_details": {
+        const data = event.data as { sessionId: string; parentToolCallId: string; activity: unknown };
+        if (data.sessionId === this.client?.currentSessionId) this.post({ type: "subagent_details", ...data });
         break;
       }
       case "assistant_text":
@@ -2828,13 +3470,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       }
       case "model_info": {
         const pending = this.pendingModelFor(this.client?.currentSessionId);
-        const model = pending ?? (event.data as { providerId: string; modelId: string });
-        if (!pending) this.currentModel = model;
-        this.post({
-          type: "models",
-          current: model,
-          available: this.modelChoices(),
-        });
+        this.postModelChoices(pending ?? this.currentModel);
         break;
       }
       case "permission_request":
@@ -2848,6 +3484,9 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         break;
       case "queue_sync":
         this.post({ type: "queue_sync", ...(event.data as object) });
+        break;
+      case "conversation_activity":
+        this.post({ type: "conversation_activity", ...(event.data as object) });
         break;
       case "goal_state":
         this.post({ type: "goal_state", ...(event.data as object) });
@@ -2960,8 +3599,9 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       }
       if (["connecting", "resolving_credentials", "running", "stopping", "completedSuccess", "completedInterrupted", "exited", "error"].includes(status)) this.diagnosticStatus = status;
     } else if (msg.type === "session_ready") this.diagnosticStatus = "connected";
-    if (msg.type === "session_error" || msg.type === "status" && ["error", "exited"].includes(String(msg.status))) {
-      this.recentIssues.push({at: new Date().toISOString(), category: issueCategory(String(msg.message || msg.status || ""))});
+    else if (msg.type === "setup") this.diagnosticStatus = "setup_required";
+    if (msg.type === "setup" || msg.type === "session_error" || msg.type === "status" && ["error", "exited"].includes(String(msg.status))) {
+      this.recentIssues.push({at: new Date().toISOString(), category: issueCategory(String(msg.reason || msg.message || msg.status || ""))});
       this.recentIssues = this.recentIssues.slice(-10);
     }
     const fields = msg.type === "toast" ? ["text"]
@@ -2976,6 +3616,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   private disposeClient(): void {
+    this.currentViewReset = undefined;
+    this.failedViewChange = undefined;
     this.sendTiming.clear();
     if (this.runningPoll) {
       clearInterval(this.runningPoll);
@@ -2987,6 +3629,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.fileSearchCancellation?.cancel();this.fileSearchCancellation?.dispose();
     this.releaseViewListeners();
     this.clearStartupPhase();
@@ -2995,6 +3638,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
 }
 
 export type WebviewIn = {
+  workId?: string;
   timingId?: string;
   frameWaitMs?: number;
   historySyncMs?: number;
@@ -3024,6 +3668,8 @@ export type WebviewIn = {
   enabled?: boolean;
   text?: string;
   sessionId?: string;
+  parentToolCallId?: string;
+  childSessionId?: string;
   providerId?: string;
   modelId?: string;
   restart?: boolean;

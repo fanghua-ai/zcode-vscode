@@ -3,7 +3,7 @@ import { ChildProcess } from "child_process";
 import test, { type TestContext } from "node:test";
 import * as fs from "fs";
 import * as path from "path";
-import { ZCodeClient, type ZCodeEvent, type HistoryItem, type PermissionRequest, type UserInputRequest, type SessionControls } from "./zcodeClient";
+import { ZCodeClient, SendStatusUnknownError, isModelRegistryRejection, type ZCodeEvent, type ZCodeRequest, type HistoryItem, type PermissionRequest, type UserInputRequest, type SessionControls } from "./zcodeClient";
 import type { ResolvedRuntime } from "./desktop";
 import { ConversationReplica } from "./conversation";
 import { handoffScenario } from "./testSupport/handoffScenario";
@@ -33,8 +33,11 @@ interface Internals {
   historyCache: { sessionId: string; items: HistoryItem[] } | null;
   pendingPermissions: Map<string, PermissionRequest>;
   pendingUserInputs: Map<string, UserInputRequest>;
+  pending: Map<number | string, unknown>;
   sendRequest: (method: string, params?: unknown, timeoutMs?: number) => Promise<unknown>;
+  failPending: (error: Error) => void;
   write: (message: unknown) => void;
+  handleLine: (line: string) => void;
   afterSessionAttached: () => Promise<void>;
   adoptResumedModel: () => Promise<void>;
   ensureSessionModel: (snapshot?: unknown) => Promise<void>;
@@ -42,10 +45,12 @@ interface Internals {
   handleConversationFrame: (event: unknown) => void;
   handleStateUpdated: (event: unknown) => void;
   subscribeConversation: () => Promise<void>;
-  createSession: (applyModel: boolean) => Promise<void>;
+  createSession: (applyModel: boolean, defaults?: import("./newSessionDefaults").NewSessionDefaults,
+    requiredModel?: import("./newSessionDefaults").SessionModelChoice) => Promise<void>;
   applyNewSessionDefaults: (defaults: NewSessionDefaults) => Promise<void>;
   setModel: (providerId: string, modelId: string) => Promise<void>;
   openStartupSession: (opts?: {
+    resumeSessionId?: string;
     chooseResume?: (listed: import("./zcodeClient").SessionSummary[], rejected: ReadonlySet<string>) => string | undefined;
   }) => Promise<void>;
 }
@@ -203,6 +208,31 @@ test("quota refresh runs only while the chat view is visible", () => {
   assert.equal(refreshes, 2);
   client.dispose();
   assert.equal(state.quotaTimer, null);
+});
+
+test("Start session quota follows the resolved session plan rather than stale personal desktop selection", async () => {
+  const calls: unknown[] = [];
+  const client = new ZCodeClient({ binaryPath: "/unused", workspacePath: "/test",
+    readQuotaPlan: () => ({ family: "bigmodel", kind: "individual-coding-plan", providerId: "builtin:bigmodel-coding-plan" }),
+    fetchPlanQuota: async plan => { calls.push(plan); return []; }, onEvent: () => {},
+  });
+  const state = client as unknown as Internals;
+  state.sessionId = "start-session";
+  state.sessionModel = { providerId: "account:bigmodel-start-plan", modelId: "GLM-5.3-Flash" };
+  await state.refreshPlanQuota(); client.dispose();
+  assert.deepEqual(calls, [{ family: "bigmodel", kind: "start-plan", providerId: "account:bigmodel-start-plan" }]);
+});
+
+test("personal account session quota remains available when desktop selection is missing", async () => {
+  const calls: unknown[] = [];
+  const client = new ZCodeClient({ binaryPath: "/unused", workspacePath: "/test", readQuotaPlan: () => null,
+    fetchPlanQuota: async plan => { calls.push(plan); return []; }, onEvent: () => {},
+  });
+  const state = client as unknown as Internals;
+  state.sessionId = "personal-session";
+  state.sessionModel = { providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.3" };
+  await state.refreshPlanQuota(); client.dispose();
+  assert.deepEqual(calls, [{ family: "bigmodel", kind: "individual-coding-plan", providerId: "account:bigmodel-individual-coding-plan" }]);
 });
 
 test("built-in provider adapters use the generic quota path and fall back to ZCode quota", async () => {
@@ -507,6 +537,27 @@ test("startup follows the filtered choice and does not resume a stale first row"
   assert.equal(state.sessionId, "NEW");
 });
 
+test("startup list failure resumes an eligible remembered chat without listing again", async t => {
+  const { client, state } = fixture();
+  t.after(() => client.dispose());
+  const calls: string[] = [];
+  client.listSessions = async () => {
+    calls.push("list");
+    throw new Error("list unavailable");
+  };
+  state.sendRequest = async (method) => {
+    calls.push(method);
+    throw new Error("simulated resume failure");
+  };
+  state.createSession = async () => { calls.push("create"); };
+  await state.openStartupSession({ resumeSessionId: "REMEMBERED", chooseResume: () => "REMEMBERED" });
+  assert.deepEqual(calls, ["list", "session/resume", "create"]);
+
+  calls.length = 0;
+  await state.openStartupSession({ resumeSessionId: "ARCHIVED", chooseResume: () => undefined });
+  assert.deepEqual(calls, ["list", "create"]);
+});
+
 test("rapid switches are serialized and the last requested session wins", async () => {
   const { client, state } = fixture();
   const firstResume = deferred<unknown>();
@@ -640,6 +691,50 @@ test("gap recovery requests a forced snapshot and ignores subsequent legacy text
   } finally { client.dispose(); }
 });
 
+for (const signal of ["terminal event", "sequence gap"]) {
+  test(`a ${signal} arriving during resync can still recover the final reply`, async () => {
+    const { client, state } = fixture();
+    const firstAck = deferred<object>();
+    const snapshot = (seq: number, text: string, completed = false) => ({
+      topic: "conversation/A", subscriptionId: "sub", fromSeq: 0, toSeq: seq,
+      payload: { kind: "snapshot", snapshot: { logEpoch: "epoch", seq,
+        control: { phase: completed ? "completedSuccess" : "running" },
+        rows: { window: [{ rowId: 2, kind: "assistantText", text, state: completed ? "done" : "streaming" }], totalCount: 1 },
+      } },
+    });
+    const gap = (fromSeq: number) => state.handleConversationFrame({
+      topic: "conversation/A", subscriptionId: "sub", fromSeq, toSeq: fromSeq + 1,
+      payload: { kind: "deltas", deltas: [] },
+    });
+    let resyncs = 0;
+    state.sendRequest = async method => {
+      if (method === "v4/conversation/subscribe") {
+        state.handleConversationFrame(snapshot(5, "The beginning."));
+        return { ack: { subscriptionId: "sub" } };
+      }
+      assert.equal(method, "v4/conversation/resync");
+      if (++resyncs === 1) return firstAck.promise;
+      state.handleConversationFrame(snapshot(12, "The beginning. The final sentence.", true));
+      return {};
+    };
+    try {
+      await state.subscribeConversation();
+      client.endViewChange();
+      gap(7);
+      // The server sends ACK before the snapshot. The reader can dispatch
+      // several lines before the awaiting request resumes.
+      firstAck.resolve({});
+      state.handleConversationFrame(snapshot(9, "The beginning. Still incomplete."));
+      if (signal === "terminal event") state.handleSessionEvent({ sessionId: "A", type: "turn.completed" });
+      else gap(11);
+      assert.equal(resyncs, 1, "only one resync should be in flight");
+      await tick();
+      assert.equal(resyncs, 2, "the in-flight resync did not cover the later signal");
+      assert.equal((await client.loadHistory()).items[0]?.text, "The beginning. The final sentence.");
+    } finally { client.dispose(); }
+  });
+}
+
 test("projection pagination retains user message identity and loads through older questions", async () => {
   const { client, state } = fixture();
   const beforeIds: number[] = [];
@@ -668,6 +763,42 @@ test("projection pagination retains user message identity and loads through olde
     assert.deepEqual(beforeIds, [400, 200]);
     assert.deepEqual(page.items.map(item => item.id), ["old-user-message", "projection:200"]);
     assert.equal(page.more, false);
+  } finally { client.dispose(); }
+});
+
+test("history page from an earlier log epoch cannot populate the replaced transcript", async () => {
+  const { client, state } = fixture();
+  const oldPage = deferred<object>();
+  let requests = 0;
+  const snapshot = (epoch: string, seq: number, text: string) => ({
+    topic: "conversation/A", subscriptionId: "sub", fromSeq: 0, toSeq: seq,
+    payload: { kind: "snapshot", snapshot: { logEpoch: epoch, seq,
+      rows: { totalCount: 10, window: [{ rowId: 10, kind: "userInput", entityId: epoch + "-anchor", text }] },
+    } },
+  });
+  state.sendRequest = async method => {
+    if (method === "v4/conversation/subscribe") {
+      state.handleConversationFrame(snapshot("old", 5, "Old anchor"));
+      return { ack: { subscriptionId: "sub" } };
+    }
+    assert.equal(method, "v4/conversation/rowsRange");
+    return ++requests === 1 ? oldPage.promise : {
+      atLogEpoch: "new", hasMore: false,
+      rows: [{ rowId: 1, kind: "assistantText", text: "Current earlier text" }],
+    };
+  };
+  try {
+    await state.subscribeConversation();
+    client.endViewChange();
+    await client.loadHistory();
+    const page = client.olderMessages("old-anchor");
+    state.handleConversationFrame(snapshot("new", 1, "New anchor"));
+    oldPage.resolve({ atLogEpoch: "old", hasMore: true, rows: [{ rowId: 1, kind: "assistantText", text: "Obsolete text" }] });
+    await assert.rejects(page, /会话历史已更新/);
+    await assert.rejects(client.olderMessages("old-anchor"), /会话历史已更新/);
+    assert.equal(requests, 1, "do not reuse an anchor from the replaced log");
+    const retry = await client.olderMessages("new-anchor");
+    assert.deepEqual(retry.items.map(item => [item.text, item.logEpoch]), [["Current earlier text", "new"]]);
   } finally { client.dispose(); }
 });
 
@@ -1202,8 +1333,9 @@ test("session_ready carries the snapshot's builtin and custom slash commands", a
     return { sessions: [], messages: [] };
   };
   try {
-    await state.createSession(true);
+    await client.newSession(undefined, undefined, 10);
     const ready = events.find(event => event.type === "session_ready");
+    assert.equal((ready?.data as { viewGen?: number }).viewGen, 10);
     assert.deepEqual(client.confirmedModel(), { providerId: "test-provider", modelId: "test-model" });
     assert.deepEqual((ready?.data as { slashCommands?: unknown }).slashCommands, [
       { name: "goal", description: "Show or set the current session goal.", inputHint: "/goal [objective]" },
@@ -1619,6 +1751,28 @@ test("session attach waits for the in-flight desktop login before exchanging aga
   client.dispose();
 });
 
+test("overlapped startup lists chats before login but does not resume after denial", async () => {
+  const login = deferred<{ ok: false; picker: [] }>();
+  const client = new ZCodeClient({ binaryPath: "/unused", workspacePath: "/test", pendingLogin: login.promise, onEvent: () => {} });
+  const state = client as unknown as {
+    openStartupSession: (options: { resumeSessionId: string }) => Promise<void>;
+    listSessions: () => Promise<Array<{ sessionId: string }>>;
+  };
+  let listed = false;
+  state.listSessions = async () => { listed = true; return [{ sessionId: "REMEMBERED" }]; };
+  client.resumeSession = async () => { assert.fail("resume started before Start Plan access was confirmed"); };
+  try {
+    const opening = state.openStartupSession({ resumeSessionId: "REMEMBERED" });
+    await tick();
+    assert.ok(listed, "the list waited on login");
+    login.resolve({ ok: false, picker: [] });
+    await opening;
+    assert.equal(client.currentSessionId, null);
+  } finally {
+    client.dispose();
+  }
+});
+
 test("a new session created during the overlapped startup login is configured from that login", async () => {
   const login = deferred<{ ok: boolean; runtime: ResolvedRuntime; picker: [] }>();
   const client = new ZCodeClient({ binaryPath: "/unused", workspacePath: "/test", pendingLogin: login.promise, onEvent: () => undefined });
@@ -1740,6 +1894,21 @@ test("startup consumes an explicit model catalog once and never reuses it across
     internal.noteSnapshotCompleteness({ settings: { model: { available: [] } } });
     assert.deepEqual((await client.readAvailableModels(true)).available, []);
     assert.equal(reads, 3, "an explicitly empty catalog is authoritative too");
+  } finally { client.dispose(); }
+});
+
+test("a failed, catalog-less, or cold-session read is not reported as an empty model registry", async () => {
+  const { client, state } = fixture();
+  let reply: () => unknown = () => { throw new Error("session/read timed out"); };
+  state.sendRequest = async () => reply();
+  try {
+    assert.deepEqual(await client.readAvailableModels(), { available: [], known: false });
+    reply = () => ({ settings: { mode: { current: "build" } } });
+    assert.equal((await client.readAvailableModels()).known, false);
+    reply = () => ({ settings: { model: { available: [] } } });
+    assert.equal((await client.readAvailableModels()).known, false, "a cold session advertises an empty shell");
+    reply = () => ({ settings: { model: { available: [{ providerId: "sample", modelId: "m" }] } } });
+    assert.equal((await client.readAvailableModels()).known, true);
   } finally { client.dispose(); }
 });
 
@@ -1941,6 +2110,72 @@ async function attachRunningProjection(state: Internals): Promise<void> {
   };
   await state.subscribeConversation();
 }
+
+test("projected file diffs reach both the live tool and restored history", async t => {
+  const { client, state, events } = fixture();
+  t.after(() => client.dispose());
+  await attachRunningProjection(state);
+  const row = { rowId: 4, kind: "toolCall", turnId: "turn", toolCallId: "file-tool", toolName: "Edit", status: "success",
+    output: { text: "Edited file", display: { kind: "file_diff", filePath: "src/example.ts", additions: 7, deletions: 2,
+      structuredPatch: [{ oldStart: 3, oldLines: 1, newStart: 3, newLines: 1, lines: ["-old", "+new"] }] } },
+  };
+  state.handleConversationFrame({
+    topic: "conversation/A", subscriptionId: "stop-sub", fromSeq: 1, toSeq: 2,
+    payload: { kind: "deltas", deltas: [{ op: "row.appended", row }] },
+  });
+  const live = events.filter(event => event.type === "tool_call").at(-1)?.data as { fileChange?: { added?: number; removed?: number } };
+  assert.equal(live?.fileChange?.added, 7);
+  assert.equal(live.fileChange?.removed, 2);
+  const history = await client.loadHistory();
+  const restored = history.items.flatMap(item => item.tools).find(tool => tool.toolCallId === "file-tool");
+  assert.deepEqual(restored?.fileChange, live.fileChange);
+});
+
+for (const reply of [
+  { status: "noop" },
+  { status: "failed", reasonCode: "fault.command.backgroundWorkCancelRejected.not_running" },
+]) {
+  test(`background cancellation refreshes the list after a task finishes first (${reply.reasonCode ?? reply.status})`, async t => {
+    const { client, state } = fixture();
+    t.after(() => client.dispose());
+    await attachRunningProjection(state);
+    const running = { workId: "work", title: "Local preview", status: "running", cancellable: true };
+    state.handleConversationFrame({
+      topic: "conversation/A", subscriptionId: "stop-sub", fromSeq: 1, toSeq: 2,
+      payload: { kind: "deltas", deltas: [{ op: "state.updated", patch: { backgroundWorks: [running] } }] },
+    });
+    const requests: string[] = [];
+    state.sendRequest = async (method, params) => {
+      requests.push(method);
+      if (method === "v4/command") {
+        assert.deepEqual((params as { payload: unknown }).payload, { workId: "work" });
+        return reply;
+      }
+      if (method === "v4/conversation/resync") state.handleConversationFrame(projectionSnapshot(3, "running"));
+      return {};
+    };
+    await client.stopBackgroundActivity("work");
+    assert.deepEqual(requests, ["v4/command", "v4/conversation/resync"]);
+    assert.deepEqual(client.conversationActivity()?.running, []);
+    await client.stopBackgroundActivity("work");
+    assert.equal(requests.length, 2, "an ended task should not be cancelled again");
+  });
+}
+
+test("background cancellation still reports a real backend denial", async t => {
+  const { client, state } = fixture();
+  t.after(() => client.dispose());
+  await attachRunningProjection(state);
+  state.handleConversationFrame({
+    topic: "conversation/A", subscriptionId: "stop-sub", fromSeq: 1, toSeq: 2,
+    payload: { kind: "deltas", deltas: [{ op: "state.updated", patch: { backgroundWorks: [
+      { workId: "work", title: "Local preview", status: "running", cancellable: true },
+    ] } }] },
+  });
+  state.sendRequest = async () => ({ status: "failed", reasonCode: "fault.command.backgroundWorkCancelRejected.cancel_not_supported" });
+  await assert.rejects(client.stopBackgroundActivity("work"), /cancel_not_supported/);
+  assert.equal(client.conversationActivity()?.running.length, 1);
+});
 
 test("stop aborts the foreground turn and waits for the projection to interrupt", async () => {
   const { client, state, events } = fixture();
@@ -2334,6 +2569,54 @@ test("new session cannot announce readiness after its configured model is reject
   finally {client.dispose();}
 });
 
+for (const catalog of ["empty", "placeholder-only", "registered", "disabled", "oauth"] as const) {
+  test(`new session handles a backend placeholder with a ${catalog} configured default`, async () => {
+    const target = { providerId: "local-api", modelId: "working" };
+    const placeholder = { providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.3" };
+    const runtime: ResolvedRuntime = {
+      ...target, providerName: "Local API", kind: "openai", baseURL: "http://localhost",
+      apiKey: "test-only", models: { working: {} }, source: "custom-provider",
+    };
+    const { client, state, events } = fixture(target, async model => {
+      if (model.providerId !== target.providerId) return null;
+      assert.notEqual(catalog, "oauth", "an OAuth launch must not look up a stale API default");
+      return catalog === "disabled" ? false : runtime;
+    });
+    client.setDefaultRuntime(catalog === "registered" ? runtime : {
+      ...runtime, providerId: "legacy-alias", models: {},
+      source: catalog === "oauth" ? "desktop-personal-oauth" : runtime.source,
+    });
+    state.subscribeConversation = async () => {};
+    let current = placeholder;
+    let switches = 0;
+    const snapshot = () => ({ settings: { model: {
+      current, available: catalog === "registered" ? [{ ref: target }] :
+        catalog === "placeholder-only" ? [{ ref: placeholder }] : [],
+    } } });
+    state.sendRequest = async (method, params) => {
+      if (method === "session/create") return { session: { sessionId: "NEW" } };
+      if (method === "session/subscribe") return { snapshot: snapshot() };
+      if (method === "session/read") return snapshot();
+      if (method === "v4/command") {
+        assert.deepEqual((params as { payload: unknown }).payload,
+          { provider: target.providerId, model: target.modelId, thought: "max" });
+        assert.ok(events.some(event => event.type === "session_title"), "persist the new workspace identity first");
+        assert.ok(!events.some(event => event.type === "session_ready"));
+        switches++;
+        current = target;
+        return { status: "accepted" };
+      }
+      return {};
+    };
+    try {
+      await client.newSession();
+      const usesApi = catalog !== "disabled" && catalog !== "oauth";
+      assert.deepEqual(client.confirmedModel(), usesApi ? target : placeholder);
+      assert.equal(switches, usesApi ? 1 : 0);
+    } finally { client.dispose(); }
+  });
+}
+
 test("new-session defaults apply model before model-specific reasoning and before readiness", async () => {
   const { client, state, events } = fixture();
   const base = { providerId: "base-provider", modelId: "base-model" };
@@ -2500,6 +2783,79 @@ test("release after a failed new attachment never replays the previous conversat
   }finally{client.dispose();}
 });
 
+for (const availableStart of [true, false]) {
+  test(`new Start session selects its registered model despite stale personal/paid defaults (available=${availableStart})`, async () => {
+    const { client, state } = fixture();
+    client.setDefaultRuntime({ providerId: "builtin:bigmodel-start-plan", providerName: "Start Plan", modelId: "GLM-5.3-Flash",
+      kind: "anthropic", baseURL: "https://zcode.z.ai/api/v1/zcode-plan/anthropic", apiKey: "TEST-JWT",
+      models: { "GLM-5.3-Flash": {} }, source: "desktop-personal-oauth" });
+    const desired = { providerId: "account:bigmodel-start-plan", modelId: "GLM-5.3-Flash" };
+    const personal = { providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.3" };
+    const paid = { providerId: "paid", modelId: "paid" };
+    let selected = personal;
+    const writes: unknown[] = [];
+    state.subscribeConversation = async () => {};
+    state.sendRequest = async (method, params) => {
+      const snapshot = { settings: { model: { current: selected,
+        available: [paid, personal, ...(availableStart ? [desired] : [])].map(ref => ({ ref })),
+      } } };
+      if (method === "session/create") { state.sessionId = "START"; return {}; }
+      if (method === "session/subscribe") return { snapshot };
+      if (method === "session/read") return snapshot;
+      if (method === "v4/command") {
+        const command = params as { payload: { provider: string; model: string } };
+        writes.push(command.payload);
+        assert.equal(command.payload.provider, desired.providerId);
+        selected = desired;
+        return { status: "accepted" };
+      }
+      if (method === "session/send") assert.fail("failed Start setup must never send through the stale model");
+      return {};
+    };
+    try {
+      if (availableStart) { await client.newSession(); assert.ok(writes.length); assert.deepEqual(selected, desired); }
+      else {
+        await assert.rejects(client.newSession());
+        await assert.rejects(client.sendMessage("RETRY_START_MESSAGE"));
+        assert.equal(writes.length, 0);
+      }
+    } finally { client.dispose(); }
+  });
+}
+
+for (const accepted of [true, false]) {
+  for (const subsequent of [false, true]) {
+    test(`API-key recovery requires its selected model (subsequent=${subsequent}, accepted=${accepted})`, async () => {
+      const { client, state, events } = fixture();
+      const desired = { providerId: "deepseek", modelId: "deepseek-v4-pro" };
+      const stale = subsequent ? { providerId: "other-paid", modelId: "other-model" } : { providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.3" };
+      client.setDefaultRuntime({ ...desired, providerName: "DeepSeek", kind: "openai-compatible",
+        baseURL: "https://example.test", apiKey: "TEST-DEEPSEEK", models: { [desired.modelId]: {} }, source: "vscode-override" });
+      state.subscribeConversation = async () => {};
+      const selections: unknown[] = [];
+      state.sendRequest = async (method, params) => {
+        if (method === "session/create") return { session: { sessionId: "NEW_RECOVERY" } };
+        if (method === "session/subscribe") return { snapshot: { settings: { model: { current: stale, available: subsequent ? [{ref: stale}] : [] } } } };
+        if (method === "v4/command") {
+          const { provider, model } = (params as { payload: { provider: string; model: string } }).payload;
+          selections.push({ providerId: provider, modelId: model });
+          if (!accepted) throw new Error("Requested API-key model is unavailable");
+          return { status: "accepted" };
+        }
+        return {};
+      };
+      try {
+        const operation = subsequent ? client.newSession({ model: desired }, desired) : state.createSession(true, { model: desired }, desired);
+        if (accepted) await operation;
+        else await assert.rejects(operation, /Requested API-key model is unavailable/);
+        assert.deepEqual(selections, [desired]);
+        assert.equal(events.some(event => event.type === "session_ready"), accepted);
+        if (accepted) assert.deepEqual(client.confirmedModel(), desired);
+      } finally { client.dispose(); }
+    });
+  }
+}
+
 for (const current of [true, false]) {
   test(`new account session uses workspace registry instead of absent builtin provider (${current ? "current" : "available"})`, async () => {
     const {client,state,events}=fixture();
@@ -2613,7 +2969,7 @@ test("submitting /goal uses the desktop goal command instead of a normal prompt"
 
 test("new sessions do not inherit plan or full-access controls, while switching back preserves session state", async () => {
   const {client,state} = fixture();
-  state.sendRequest = async method => method === "session/list" ? {sessions:[]} : {};
+  state.sendRequest = async method => method === "session/list" ? {sessions:[]} : method === "session/create" ? { session: { sessionId: "NEW" } } : {};
   await client.setMode("yolo"); await client.setMode("plan");
   state.afterSessionAttached = async () => {};
   state.adoptResumedModel = async () => {};
@@ -2689,6 +3045,100 @@ for (const failed of [false,true]) {
       assert.notEqual(replies[0].result.requestAuth?.apiKey,"expired-test-key");
       if(!failed){await state.handleProviderRuntimeHeaders(11,{providerId:"prov"});assert.equal(reads,1);assert.equal(replies[1].result.requestAuth?.apiKey,"fresh-test-key");}
     } finally {client.dispose();}
+  });
+}
+
+for (const scenario of ["unattributed", "headers", "rotated", "other-provider"] as const) {
+  test(`provider 401 after send admission invalidates only the failed turn's credential (${scenario})`, async t => {
+    const providerId = "account:bigmodel-individual-coding-plan";
+    const runtime: ResolvedRuntime = {
+      providerId, providerName: "Test", modelId: "m", kind: "anthropic", baseURL: "http://localhost",
+      apiKey: "old-test-key", models: {}, source: "desktop-personal-oauth",
+      ...(scenario === "headers" ? { apiKey: "startup-test-key", apiKeyId: "project-key-id" } : {}),
+    };
+    let authReads = 0;
+    const client = new ZCodeClient({
+      binaryPath: "/unused", workspacePath: "/test", runtime, onEvent: () => {},
+      resolveProviderAuth: async () => {
+        authReads++;
+        return { apiKey: scenario === "unattributed" ? "new-test-key" : "old-test-key" };
+      },
+    });
+    t.after(() => client.dispose());
+    const state = client as unknown as Internals & {
+      loginStale: boolean;
+      projectionPhase: () => string;
+      resyncConversation: () => Promise<void>;
+      handleLine: (line: string) => void;
+      handleProviderRuntimeHeaders: (id: number, params: unknown) => Promise<void>;
+      isRejectedAuth: (apiKey: string) => boolean;
+    };
+    state.sessionId = "A";
+    state.sessionModel = { providerId, modelId: "m" };
+    state.projectionPhase = () => "running";
+    state.resyncConversation = async () => {};
+    const replies: Array<{ result: { headersApplied: boolean; requestAuth?: { apiKey: string } } }> = [];
+    state.write = reply => replies.push(reply as typeof replies[number]);
+    const event = (type: string, payload?: unknown) => state.handleLine(JSON.stringify({
+      method: "session/event", params: { sessionId: "A", turnId: "turn-A", type, payload },
+    }));
+    if (scenario === "unattributed") client.setSessionRuntime({ ...runtime, apiKey: "new-test-key" });
+    event("turn.started");
+    if (scenario !== "unattributed") {
+      await state.handleProviderRuntimeHeaders(1, { providerId, sessionId: "A", turnId: "turn-A" });
+      assert.equal(replies.at(-1)?.result.requestAuth?.apiKey, "old-test-key");
+    }
+    if (scenario === "rotated") client.setSessionRuntime({ ...runtime, apiKey: "new-test-key" });
+    event("turn.failed", {
+      error: { attribution: {
+        source: "provider", statusCode: 401, providerId: scenario === "other-provider" ? "different" : providerId,
+      } },
+    });
+    assert.equal(state.isRejectedAuth("old-test-key"), scenario === "headers" || scenario === "rotated");
+    assert.equal(state.isRejectedAuth("new-test-key"), false);
+    assert.equal(state.isRejectedAuth("startup-test-key"), false);
+    const readsBeforeRetry = authReads;
+    await state.handleProviderRuntimeHeaders(2, { providerId });
+    assert.equal(authReads - readsBeforeRetry, scenario === "unattributed" || scenario === "headers" ? 1 : 0);
+    assert.equal(state.loginStale, scenario === "headers");
+    assert.equal(replies.at(-1)?.result.requestAuth?.apiKey,
+      scenario === "rotated" || scenario === "unattributed" ? "new-test-key" : scenario === "other-provider" ? "old-test-key" : undefined);
+  });
+}
+
+for (const scenario of ["refresh", "unsupported", "desktop-plan"] as const) {
+  test(`send after an unattributed provider 401 requires backend refresh or reconnection (${scenario})`, async t => {
+    const providerId = scenario === "desktop-plan" ? "account:bigmodel-individual-coding-plan" : "custom";
+    const model = { providerId, modelId: "test" };
+    let credentialReads = 0;
+    const { client, state } = fixture(undefined, async () => {
+      credentialReads++;
+      return { ...model, providerName: "Test", kind: "anthropic", baseURL: "http://localhost",
+        apiKey: "new-test-key", models: {}, source: "desktop-apikey" };
+    });
+    t.after(() => client.dispose());
+    state.sessionModel = model;
+    state.liveModelReady = true;
+    const calls: string[] = [];
+    state.sendRequest = async method => {
+      calls.push(method);
+      if (method !== "provider/refreshRegistry") return {};
+      if (scenario === "unsupported") throw new Error("-32601: Method not found");
+      return { refreshed: true };
+    };
+    state.handleSessionEvent({ sessionId: "A", turnId: "turn-A", type: "turn.failed",
+      payload: { error: { attribution: { source: "provider", statusCode: 401, providerId } } } });
+
+    if (scenario === "refresh") {
+      await client.sendMessage("first retry");
+      await client.sendMessage("next message");
+      assert.deepEqual(calls, ["provider/refreshRegistry", "session/send", "session/send"]);
+      assert.equal((state.sessionRuntime as ResolvedRuntime).apiKey, "new-test-key");
+    } else {
+      await assert.rejects(client.sendMessage("retry"), /重新读取登录|Reload desktop login/);
+      assert.deepEqual(calls, scenario === "unsupported" ? ["provider/refreshRegistry"] : []);
+    }
+    assert.equal(credentialReads, scenario === "desktop-plan" ? 0 : 1);
   });
 }
 
@@ -2977,6 +3427,19 @@ test("staged model credentials do not replace the confirmed model after a reject
   client.dispose();
 });
 
+test("a model switch rejected by the session registry is distinguishable from other failures", async () => {
+  const {client, state} = fixture();
+  state.sendRequest = async () => ({status:"rejected",reasonCode:"provider.notInRegistry",
+    message:'provider "account:bigmodel-start-plan" is not in the workspace model registry'});
+  const rejected = await client.setModel("account:bigmodel-start-plan","GLM-5.3").then(() => null, (error: unknown) => error);
+  assert.ok(isModelRegistryRejection(rejected));
+  assert.ok(isModelRegistryRejection(new Error("Provider Registry 中不存在 Model: account:bigmodel-start-plan/GLM-5.3")));
+  state.sendRequest = async () => ({status:"rejected",reasonCode:"auth.unauthorized",message:"401 Unauthorized"});
+  assert.ok(!isModelRegistryRejection(await client.setModel("sample","x").then(() => null, (error: unknown) => error)));
+  assert.ok(!isModelRegistryRejection(new Error("ECONNRESET")));
+  client.dispose();
+});
+
 test("confirmed controls preserve the base permission and return independent reasoning options", () => {
   const {client, state} = fixture();
   Object.assign(state,{baseMode:"build",planEnabled:true});
@@ -3066,4 +3529,278 @@ test("the create response wins over a previous chat's late runtime-preferences i
     await client.newSession();
     assert.equal(client.currentSessionId, "CREATED");
   } finally { client.dispose(); }
+});
+
+
+test("model stream delivers original tool input when scheduled events omit it", () => {
+  const events: ZCodeEvent[] = [];
+  const client = new ZCodeClient({binaryPath:"/unused",workspacePath:"/test",onEvent:event=>events.push(event)});
+  const state = client as unknown as Internals;
+  state.sessionId = "A";
+  try {
+    state.handleSessionEvent({sessionId:"B",type:"model.streaming",payload:{kind:"tool_call",toolCallId:"foreign",toolName:"Bash",input:{command:"wrong session"}}});
+    assert.equal(events.filter(e=>e.type==="tool_call").length,0);
+    state.handleSessionEvent({sessionId:"A",type:"model.streaming",payload:{kind:"tool_call",toolCallId:"shell",toolName:"Bash",input:{command:"date",description:"Read clock"}}});
+    state.handleSessionEvent({sessionId:"A",type:"tool.updated",payload:{kind:"scheduled",toolCallId:"shell",toolName:"Bash",inputOmitted:true,inputRef:"model_stream"}});
+    state.handleSessionEvent({sessionId:"A",type:"tool.updated",payload:{kind:"result",toolCallId:"shell",result:"2026-11-04"}});
+    const tools=events.filter(e=>e.type==="tool_call");
+    assert.equal(JSON.parse((tools[0].data as {inputText:string}).inputText).command,"date");
+    assert.equal((tools[2].data as {outputText:string}).outputText,"2026-11-04");
+  } finally {client.dispose();}
+});
+
+test("an overlapping subscribe unsubscribes the superseded ack and does not publish an empty snapshot", async () => {
+  const { client, state, events } = fixture();
+  const calls: Array<{ method: string; subscriptionId?: string }> = [];
+  let releaseFirst: (value: unknown) => void = () => undefined;
+  const firstResponse = new Promise(resolve => { releaseFirst = resolve; });
+  let subscribes = 0;
+  state.sendRequest = async (method, params) => {
+    const body = params as { subscriptionId?: string } | undefined;
+    calls.push({ method, subscriptionId: body?.subscriptionId });
+    if (method === "v4/conversation/subscribe") {
+      subscribes += 1;
+      if (subscribes === 1) return firstResponse;
+      return { ack: { subscriptionId: "sub-2", logEpoch: "epoch-2" } };
+    }
+    return {};
+  };
+  try {
+    const first = state.subscribeConversation();
+    await new Promise(resolve => setImmediate(resolve));
+    const second = state.subscribeConversation();
+    await new Promise(resolve => setImmediate(resolve));
+    releaseFirst({ ack: { subscriptionId: "sub-1", logEpoch: "epoch-1" } });
+    await first;
+    assert.ok(calls.some(call => call.method === "v4/conversation/unsubscribe" && call.subscriptionId === "sub-1"));
+    assert.equal(events.some(event => event.type === "conversation_sync"), false);
+    client.dispose();
+    await second;
+    assert.equal(events.some(event => event.type === "conversation_sync"), false);
+  } finally { client.dispose(); }
+});
+
+for (const started of [undefined, { type: "turn.started", sessionId: "A" }, { type: "turn.started" }]) {
+  test(`legacy send timeout releases the session lock and reports backend activity (${started?.sessionId ?? (started ? "unscoped start" : "no start")})`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { client, state } = fixture();
+    state.liveModelReady = true;
+    const requests: ZCodeRequest[] = [];
+    state.write = request => requests.push(request as ZCodeRequest);
+    try {
+      const sending = assert.rejects(client.sendMessage("hello"), error => {
+        assert.ok(error instanceof SendStatusUnknownError);
+        assert.equal(error.running, !!started);
+        return true;
+      });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(requests.map(request => request.method), ["session/send"]);
+      if (started) state.handleSessionEvent(started);
+      t.mock.timers.tick(14_999);
+      assert.ok(state.pending.has(requests[0].id));
+      t.mock.timers.tick(1);
+      await sending;
+      assert.equal(state.pending.size, 0);
+      state.handleLine(JSON.stringify({ id: requests[0].id, result: {} }));
+
+      const next = client.sendMessage("again");
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(requests.map(request => request.method), ["session/send", "session/send"]);
+      state.handleLine(JSON.stringify({ id: requests[1].id, result: {} }));
+      await next;
+    } finally { client.dispose(); }
+  });
+}
+
+for (const queued of [false, true]) test(`v4 ${queued ? "queued" : "immediate"} send preserves the UI command ID and distinguishes a missing acknowledgement`, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { client, state } = fixture();
+  const requests: ZCodeRequest[] = [];
+  state.liveModelReady = true;
+  Object.assign(state, { replica: { topic: "conversation/A", seq: 1 } });
+  state.write = request => requests.push(request as ZCodeRequest);
+  try {
+    const sending = assert.rejects(queued
+      ? client.insertQueuedMessage("hello", { commandId: "ui-send" })
+      : client.sendMessage("hello", [], "ui-send"), SendStatusUnknownError);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].method, "v4/command");
+    assert.equal((requests[0].params as { commandId: string }).commandId, "ui-send");
+    t.mock.timers.tick(30_000);
+    await sending;
+    state.handleLine(JSON.stringify({ id: requests[0].id, result: { status: "accepted" } }));
+    assert.equal(requests.length, 1);
+  } finally { client.dispose(); }
+});
+
+for (const reason of ["exit", "dispose"]) test(`disconnect before acknowledgement is unconfirmed (${reason})`, async () => {
+  const { client, state } = fixture();
+  const writes: ZCodeRequest[] = [];
+  state.write = request => writes.push(request as ZCodeRequest);
+  try {
+    const legacySend = assert.rejects(state.sendRequest("session/send", { sessionId: "A" }), SendStatusUnknownError);
+    const v4Send = assert.rejects(state.sendRequest("v4/command", { type: "sendText", sessionId: "A" }), SendStatusUnknownError);
+    const metadata = assert.rejects(state.sendRequest("v4/command", { type: "switchModelConfig", sessionId: "A" }), error => {
+      assert.ok(error instanceof Error && !(error instanceof SendStatusUnknownError));
+      return true;
+    });
+    assert.equal(writes.length, 3);
+    if (reason === "dispose") client.dispose();
+    else state.failPending(new Error("ZCode process exited"));
+    await Promise.all([legacySend, v4Send, metadata]);
+    assert.equal(state.pending.size, 0);
+  } finally { if (reason !== "dispose") client.dispose(); }
+});
+
+test("a failed stop does not continue into editUserQuery", async () => {
+  const { client, state } = fixture();
+  await attachRunningProjection(state);
+  state.liveModelReady = true;
+  const commands: string[] = [];
+  state.sendRequest = async (method, params) => {
+    const type = (params as { type?: string } | undefined)?.type;
+    if (method === "v4/command" && type) commands.push(type);
+    if (type === "stop") throw new Error("stop failed");
+    return { status: "accepted", result: { disposition: "rewind" } };
+  };
+  try {
+    await assert.rejects(client.editUserQuery({ rowId: 2, entityId: "user-1" }, "改过的问题", "preserve"), /编辑已取消/);
+    assert.deepEqual(commands, ["stop"]);
+  } finally { client.dispose(); }
+});
+
+test("a session created without an id throws instead of looking successful", async () => {
+  const { client, state, events } = fixture();
+  state.sessionId = null;
+  state.sendRequest = async () => ({});
+  try {
+    await assert.rejects(state.createSession(true), /没有返回会话编号/);
+    assert.equal(events.some(event => event.type === "session_error"), false);
+  } finally { client.dispose(); }
+});
+
+test("permission and input requests without a protocol session are not kept for the next session", async () => {
+  const { client, state, events } = fixture();
+  const replies: Array<{ id: string | number; result: { decision?: string; action?: string } }> = [];
+  state.write = (reply) => replies.push(reply as typeof replies[number]);
+  const line = state as unknown as { handleLine: (value: string) => void };
+  const ask = (id: number, method: string, params: unknown) => line.handleLine(JSON.stringify({ id, method, params }));
+  try {
+    ask(1, "interaction/requestPermission", { requestId: "inferred", toolName: "edit" });
+    ask(2, "interaction/requestUserInput", { requestId: "inferred-input", prompt: "which?" });
+    assert.equal(state.pendingPermissions.get("inferred")?.inferredSession, true);
+    assert.equal(state.pendingUserInputs.get("inferred-input")?.inferredSession, true);
+    assert.equal(events.filter(event => event.type === "permission_request" || event.type === "user_input_request").length, 2);
+    ask(3, "interaction/requestPermission", { requestId: "owned", sessionId: "B", toolName: "edit" });
+    assert.equal(state.pendingPermissions.get("owned")?.inferredSession, undefined);
+    state.sendRequest = async () => { throw new Error("resume failed"); };
+    await assert.rejects(client.resumeSession("B"), /resume failed/);
+    assert.equal(state.pendingPermissions.has("inferred"), false);
+    assert.equal(state.pendingUserInputs.has("inferred-input"), false);
+    assert.equal(state.pendingPermissions.has("owned"), true);
+    assert.ok(replies.some(reply => reply.id === 1 && reply.result.decision === "deny"));
+    assert.ok(replies.some(reply => reply.id === 2 && reply.result.action === "cancel"));
+    await client.prepareViewChange();
+    ask(4, "interaction/requestPermission", { requestId: "late", toolName: "edit" });
+    assert.equal(state.pendingPermissions.has("late"), false);
+    assert.ok(replies.some(reply => reply.id === 4 && reply.result.decision === "deny"));
+    assert.equal(events.filter(event => event.type === "permission_request" && (event.data as { requestId?: string }).requestId === "late").length, 0);
+  } finally { client.dispose(); }
+});
+
+test("resuming the same session replays pending legacy interactions without cancelling them", async () => {
+  const { client, state, events } = fixture();
+  const replies: unknown[] = [];
+  state.write = reply => replies.push(reply);
+  state.sendRequest = async () => ({});
+  state.afterSessionAttached = async () => {};
+  state.adoptResumedModel = async () => {};
+  try {
+    state.handleLine(JSON.stringify({ id: 1, method: "interaction/requestPermission", params: { requestId: "permission" } }));
+    state.handleLine(JSON.stringify({ id: 2, method: "interaction/requestUserInput", params: { requestId: "input" } }));
+    await client.prepareViewChange();
+    events.length = 0;
+    await client.resumeSession("A", { sessionId: "A", title: "Test" });
+    client.endViewChange();
+    assert.equal(state.pendingPermissions.get("permission")?.sessionId, "A");
+    assert.equal(state.pendingUserInputs.get("input")?.sessionId, "A");
+    assert.ok(events.some(event => event.type === "permission_request"));
+    assert.ok(events.some(event => event.type === "user_input_request"));
+    assert.deepEqual(replies, []);
+  } finally { client.dispose(); }
+});
+
+for (const synchronous of [true, false]) {
+  test(`stdin write failure rejects only the matching RPC (synchronous: ${synchronous})`, async () => {
+    const { client, state } = fixture();
+    const writes: ZCodeRequest[] = [];
+    let onWrite: ((error: Error) => void) | undefined;
+    const failure = Object.assign(new Error("broken pipe"), { code: "EPIPE" });
+    const stdin = {
+      write(payload: string, callback: (error: Error) => void) {
+        writes.push(JSON.parse(payload) as ZCodeRequest);
+        if (writes.length === 2) {
+          if (synchronous) throw failure;
+          onWrite = callback;
+        }
+        return true;
+      },
+      end() {},
+    };
+    (client as unknown as { proc: { stdin: typeof stdin; exitCode: null } | null }).proc = { stdin, exitCode: null };
+    try {
+      const delivered = state.sendRequest("session/list");
+      const rejected = assert.rejects(state.sendRequest("session/send"), error => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /ZCode 标准输入不可用/);
+        assert.ok(!(error instanceof SendStatusUnknownError));
+        return true;
+      });
+      onWrite?.(failure);
+      await rejected;
+      assert.ok(state.pending.has(writes[0].id));
+      assert.ok(!state.pending.has(writes[1].id));
+      state.handleLine(JSON.stringify({ id: writes[0].id, result: { sessions: [] } }));
+      assert.deepEqual(await delivered, { sessions: [] });
+      assert.equal(state.pending.size, 0);
+    } finally { client.dispose(); }
+  });
+}
+
+test("stdin errors and notification failures do not escape the read loop", () => {
+  const { client, state } = fixture();
+  const stdin = {
+    write(_payload: string, callback?: (error?: Error) => void) {
+      callback?.(Object.assign(new Error("broken pipe"), { code: "EPIPE" }));
+      return true;
+    },
+  };
+  (client as unknown as { proc: { stdin: typeof stdin } | null }).proc = { stdin };
+  assert.doesNotThrow(() => state.write({ id: 1, method: "session/send" }));
+  const internal = state as unknown as { handleNotification: () => void; handleLine: (value: string) => void };
+  internal.handleNotification = () => { throw new Error("boom"); };
+  assert.doesNotThrow(() => internal.handleLine(JSON.stringify({ method: "session/event", params: { type: "turn.started", sessionId: "A" } })));
+  assert.doesNotThrow(() => internal.handleLine("{"));
+  assert.doesNotThrow(() => internal.handleLine(JSON.stringify({ method: "session/event", params: { type: "turn.completed", sessionId: "A" } })));
+  client.dispose();
+});
+
+test("a second dispose does not cancel the pending SIGKILL", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { client } = fixture();
+  const signals: string[] = [];
+  const proc = {
+    pid: 4242,
+    exitCode: null as number | null,
+    signalCode: null as string | null,
+    stdin: { end() {} },
+    kill(signal?: string) { signals.push(signal ?? ""); return true; },
+  };
+  (client as unknown as { proc: typeof proc | null }).proc = proc;
+  client.dispose();
+  client.dispose();
+  assert.deepEqual(signals, ["SIGTERM"]);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
 });

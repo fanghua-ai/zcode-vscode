@@ -5,12 +5,14 @@ import * as os from "node:os";
 import nodeOs from "node:os";
 import * as path from "node:path";
 import type * as vscode from "vscode";
-import { mergeAvailablePickerModels, quotaProviderIsSelectable, ZCodeViewProvider } from "./extension";
+import { configuredQuotaAdapters, createRetryingDirectoryWatch, fetchConfiguredProviderQuota, mergeAvailablePickerModels, quotaProviderIsSelectable, resolveStartupWorkspacePath, ZCodeViewProvider } from "./extension";
 import type { PickerModel, ResolvedRuntime } from "./desktop";
-import { ZCodeClient } from "./zcodeClient";
+import { readConfiguredProviderApiKey } from "./credentials";
+import { SendStatusUnknownError, ZCodeClient } from "./zcodeClient";
 import { StartupTiming } from "./startupTiming";
 import type { AvailableModel } from "./zcodeClient";
-import { setTestLanguage, setTestFiles, workspace, window as testWindow, recoveryCalls, recoveryNotices, setInformationChoice, configUpdates, resetConfigValues } from "./testSupport/vscode";
+import { Uri, env as testEnv, setTestLanguage, setTestFiles, workspace, window as testWindow, commands, recoveryCalls, recoveryNotices, setInformationChoice, configUpdates, resetConfigValues, setConfigInspection } from "./testSupport/vscode";
+import { DiffDocuments } from "./diffDocuments";
 
 function deferred() {
   let resolve!: (value?: unknown) => void;
@@ -28,10 +30,9 @@ function fixture() {
   const visibility: boolean[] = [];
   let backgroundPolls = 0;
   const response = deferred();
-  const provider = new ZCodeViewProvider({ extensionUri: "file:///unused", extensionPath: "/unused", subscriptions: [], workspaceState: { get: () => undefined } } as unknown as vscode.ExtensionContext);
+  const provider = new ZCodeViewProvider({ extensionUri: "file:///unused", extensionPath: "/unused", subscriptions: [], workspaceState: { get: () => undefined, update: async () => {} } } as unknown as vscode.ExtensionContext);
   const state = provider as unknown as {
-    client: { currentSessionId: string; currentMode: () => string; confirmedModel: () => {providerId: string; modelId: string} | undefined; confirmedControls: () => Partial<import("./zcodeClient").SessionControls>; setViewVisible: (visible: boolean) => void; pollBackgroundRuns: () => void; dispose: () => void; editUserQuery: () => Promise<unknown>; insertQueuedMessage: (text?: unknown) => Promise<unknown>; conversationFileChanges: () => Promise<unknown>; sendMessage: (...args: unknown[]) => Promise<unknown>; setMode: (mode: string) => Promise<void>; setModel: (...args: unknown[]) => Promise<unknown>; hasFreshSessionModel: () => boolean; readAvailableModels: () => Promise<{ current?: { providerId: string; modelId: string }; available: AvailableModel[] }>;
-      stageSessionModel: (model: { providerId: string; modelId: string } | null) => void;
+    client: { currentSessionId: string; currentMode: () => string; confirmedModel: () => {providerId: string; modelId: string} | undefined; confirmedControls: () => Partial<import("./zcodeClient").SessionControls>; setViewVisible: (visible: boolean) => void; pollBackgroundRuns: () => void; dispose: () => void; editUserQuery: () => Promise<unknown>; insertQueuedMessage: (text?: unknown) => Promise<unknown>; conversationFileChanges: () => Promise<unknown>; sendMessage: (...args: unknown[]) => Promise<unknown>; setMode: (mode: string) => Promise<void>; setModel: (...args: unknown[]) => Promise<unknown>; hasFreshSessionModel: () => boolean; readAvailableModels: () => Promise<{ current?: { providerId: string; modelId: string }; available: AvailableModel[]; known: boolean }>;
       activitySince: () => number | undefined; noteHistoryDelivered: () => void; queuedMessages: () => unknown[] };
     switchTicket: number;
     webviewEpoch: number;
@@ -47,12 +48,11 @@ function fixture() {
     disabledModelKeys: Set<string>;
     currentModel?: { providerId: string; modelId: string };
     pendingModel: { sessionId: string; providerId: string; modelId: string } | null;
-    pushModels: () => Promise<void>;
+    pushModels: (forceRead?: boolean) => Promise<void>;
     modelChoices: () => PickerModel[];
     resolveSessionModelRuntime: (model: { providerId: string; modelId: string }) => Promise<import("./desktop").ResolvedRuntime | null | false>;
   };
-  let stagedSessionModel: { providerId: string; modelId: string } | null | undefined;
-  const activeClient = { currentSessionId: "A", currentMode: () => "build", confirmedModel: () => state.currentModel, confirmedControls: () => ({mode:"build"}), setViewVisible: (visible: boolean) => { visibility.push(visible); }, pollBackgroundRuns: () => { backgroundPolls++; }, dispose: () => {}, editUserQuery: () => response.promise, insertQueuedMessage: () => response.promise, conversationFileChanges: () => response.promise, sendMessage: () => response.promise, setMode: async () => {}, setModel: async () => {}, hasFreshSessionModel: () => false, readAvailableModels: async () => ({ available: [] }), stageSessionModel: (model: { providerId: string; modelId: string } | null) => { stagedSessionModel = model; },
+  const activeClient = { currentSessionId: "A", currentMode: () => "build", confirmedModel: () => state.currentModel, confirmedControls: () => ({mode:"build"}), setViewVisible: (visible: boolean) => { visibility.push(visible); }, pollBackgroundRuns: () => { backgroundPolls++; }, dispose: () => {}, editUserQuery: () => response.promise, insertQueuedMessage: () => response.promise, conversationFileChanges: () => response.promise, sendMessage: () => response.promise, setMode: async () => {}, setModel: async () => {}, hasFreshSessionModel: () => false, readAvailableModels: async () => ({ available: [], known: true }),
     activitySince: () => undefined, noteHistoryDelivered: () => {}, queuedMessages: () => [] };
   Object.assign(activeClient, {
     listSessionsPage: async (includeArchived = false) => ({
@@ -86,9 +86,58 @@ function fixture() {
   };
   const setVisible = (visible: boolean) => { view.visible = visible; onVisibilityChange(); };
   const disposeView = () => onViewDispose();
-  const stagedModels = () => stagedSessionModel;
-  return { state, posted, response, handler, switchToB, setVisible, disposeView, releasedListeners, provider, view, visibility, pollState, backgroundPolls: () => backgroundPolls, stagedModels, dispose };
+  const selectModelFromView = (model: { providerId: string; modelId: string }) => state.onWebviewMessage({
+    type: "selectModel", ...model, sessionId: state.client.currentSessionId, viewGen: state.switchTicket,
+  });
+  return { state, posted, response, handler, switchToB, setVisible, disposeView, releasedListeners, provider, view, visibility, pollState, backgroundPolls: () => backgroundPolls, dispose, selectModelFromView };
 }
+
+test("Explorer files wait for the composer and preserve unsaved text in a multi-selection", async t => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-explorer-files-"));
+  t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
+  const a = path.join(folder, "a.ts");
+  const b = path.join(folder, "b.ts");
+  fs.writeFileSync(a, "saved");
+  fs.writeFileSync(b, "saved");
+  const file = (value: string) => Uri.file(value) as unknown as vscode.Uri;
+  const f = fixture();
+  t.after(f.dispose);
+  Object.assign(f.provider, { workspacePath: folder });
+  Object.assign(f.state.client, { refreshSkillCatalog() {}, refreshSubagentCatalog() {} });
+  f.state.pushSessionState = async () => {};
+  const docs = Object.getOwnPropertyDescriptor(workspace, "textDocuments");
+  Object.defineProperty(workspace, "textDocuments", { configurable: true,
+    value: [{ uri: file(b), isDirty: true, getText: () => "", languageId: "typescript" }] });
+  t.after(() => {
+    if (docs) Object.defineProperty(workspace, "textDocuments", docs);
+    else Reflect.deleteProperty(workspace, "textDocuments");
+  });
+  await f.provider.insertExplorerFiles([file(a), file(folder), file(b)]);
+  assert.equal(f.posted.some(msg => msg.type === "addChip"), false);
+  assert.equal(recoveryCalls.at(-1)?.command, "workbench.view.extension.zcode-sidebar");
+  await f.state.onWebviewMessage({ type: "ready" });
+  assert.deepEqual(f.posted.filter(msg => msg.type === "addChip").map(msg => msg.chip), [
+    { path: a, relPath: "a.ts" },
+    { path: b, relPath: "b.ts", snapshot: "", languageId: "typescript" },
+  ]);
+});
+
+test("terminal command without a selection preserves non-text clipboard formats", async t => {
+  const f = fixture();
+  t.after(f.dispose);
+  // An image-only clipboard reads as empty text. Any writeText would destroy it.
+  Object.defineProperty(testWindow, "activeTerminal", { configurable: true, value: {} });
+  Object.defineProperty(testEnv.clipboard, "readText", { configurable: true, value: async () => "" });
+  t.after(() => {
+    Reflect.deleteProperty(testWindow, "activeTerminal");
+    Reflect.deleteProperty(testEnv.clipboard, "readText");
+  });
+  const writes = t.mock.method(testEnv.clipboard, "writeText");
+  await f.provider.insertTerminalSelection();
+  assert.equal(writes.mock.callCount(), 0);
+  assert.equal(recoveryCalls.at(-1)?.command, "workbench.action.terminal.copySelection");
+  assert.equal(f.posted.some(msg => msg.type === "addContextText"), false);
+});
 
 test("Markdown file links open workspace images and reject stale or escaping paths", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-markdown-link-"));
@@ -122,6 +171,35 @@ test("Markdown file links open workspace images and reject stale or escaping pat
     assert.equal(recoveryNotices.length, rejected.length, "rejected local links gave no actionable feedback");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("failed diff commands release virtual documents from both opening paths", async () => {
+  const originalExecute = commands.executeCommand;
+  const failedDiffUris: Array<{ toString(): string }> = [];
+  commands.executeCommand = async (command: string, ...args: unknown[]) => {
+    if (command === "vscode.diff") {
+      failedDiffUris.push(args[0] as { toString(): string }, args[1] as { toString(): string });
+      throw new Error("DIFF_REJECTED");
+    }
+    return originalExecute(command, ...args);
+  };
+  try {
+    const f = fixture();
+    const state = f.state as typeof f.state & {
+      diffDocs: DiffDocuments;
+      openGitDiff: (filePath: string, patches: unknown[], reverted: boolean) => Promise<void>;
+      openFileDiff: (change: { path: string; kind: "edit"; before: string; after: string }) => Promise<void>;
+    };
+    await assert.rejects(state.openGitDiff("file.ts", [], true), /DIFF_REJECTED/);
+    assert.equal(state.diffDocs.provideTextDocumentContent(failedDiffUris[0] as never), "");
+    assert.equal(state.diffDocs.provideTextDocumentContent(failedDiffUris[1] as never), "");
+    await assert.rejects(state.openFileDiff({ path: "file.ts", kind: "edit", before: "old", after: "new" }), /DIFF_REJECTED/);
+    assert.equal(state.diffDocs.provideTextDocumentContent(failedDiffUris[2] as never), "");
+    assert.equal(state.diffDocs.provideTextDocumentContent(failedDiffUris[3] as never), "");
+    f.dispose();
+  } finally {
+    commands.executeCommand = originalExecute;
   }
 });
 
@@ -171,12 +249,12 @@ test("model picker includes enabled backend shortcuts, excludes desktop-disabled
   }];
   f.state.currentModel = { providerId: "account:team", modelId: "current-model" };
   f.state.client.hasFreshSessionModel = () => true;
-  let finishA!: (value: { available: AvailableModel[] }) => void;
+  let finishA!: (value: { available: AvailableModel[]; known: boolean }) => void;
   f.state.client.readAvailableModels = () => new Promise(resolve => { finishA = resolve; });
 
   const staleRead = f.state.pushModels();
   f.switchToB();
-  finishA({ available: [deepseek] });
+  finishA({ available: [deepseek], known: true });
   await staleRead;
   assert.deepEqual(f.state.modelChoices().map(model => model.providerId), ["configured-provider"],
     "a delayed catalog from session A leaked into session B");
@@ -191,7 +269,7 @@ test("model picker includes enabled backend shortcuts, excludes desktop-disabled
     modelId: "k3",
     label: "k3",
     providerLabel: "Kimi",
-  }] });
+  }], known: true });
   await f.state.pushModels();
   const posted = f.posted.filter(message => message.type === "models").at(-1);
   const available = posted?.available as PickerModel[];
@@ -239,6 +317,417 @@ test("desktop-managed shortcut and OAuth providers reject stale live catalog mod
     ["account:bigmodel-team-coding-plan", "GLM-5.3"],
     ["other-provider", "live-model"],
   ], "keep configured official OAuth models but reject stale models from both managed catalogs");
+});
+
+test("the Start Plan picker prefers the live account provider over its login alias", () => {
+  const configured: PickerModel = {
+    providerId: "builtin:bigmodel-start-plan",
+    providerName: "Start Plan",
+    kind: "anthropic",
+    modelId: "glm-5.3",
+    label: "GLM-5.3",
+    hasKey: true,
+  };
+  const account = { providerId: "account:bigmodel-start-plan", modelId: "GLM-5.3", label: "GLM-5.3" };
+  const custom = { ...account, providerId: "custom" };
+  assert.equal(mergeAvailablePickerModels([configured], [])[0].providerId, configured.providerId);
+  assert.deepEqual(mergeAvailablePickerModels([configured], [configured, account, custom])
+    .map(model => [model.providerId, model.modelId]), [
+    [account.providerId, account.modelId],
+    [custom.providerId, custom.modelId],
+  ]);
+});
+
+test("Start Plan choices keep entitled models omitted by the session and hide stale personal options", async () => {
+  const f = fixture();
+  const providerId = "account:bigmodel-start-plan";
+  const personal = { providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.3", label: "GLM-5.3" };
+  const custom = { ...personal, providerId: "custom" };
+  Object.assign(f.state, {
+    runtime: { providerId: "builtin:bigmodel-start-plan", providerName: "Start Plan", kind: "anthropic",
+      models: { "GLM-5.3": {}, "GLM-5.3-Flash": {} } },
+    picker: [{ ...personal, providerName: "Personal", kind: "anthropic", hasKey: true }],
+    livePicker: { client: f.state.client, sessionId: "A", models: [
+      personal, custom, { ...personal, providerId, modelId: "glm-5.3-flash" },
+      { ...personal, providerId: "builtin:bigmodel-start-plan" },
+      { ...personal, providerId, modelId: "UNVERIFIED" },
+    ] },
+  });
+  assert.deepEqual(f.state.modelChoices().map(model => [model.providerId, model.modelId]), [
+    [providerId, "GLM-5.3"], [providerId, "glm-5.3-flash"], ["custom", "GLM-5.3"],
+  ]);
+
+  const switched: string[] = [];
+  f.state.pushModels = async () => {};
+  f.state.resolveSessionModelRuntime = async model => { switched.push(model.modelId); return false; };
+  Object.assign(f.state.client, { isGenerating: () => false });
+  await f.selectModelFromView({ providerId, modelId: "GLM-5.3" });
+  await f.selectModelFromView({ providerId, modelId: "glm-5.3-flash" });
+  await f.selectModelFromView({ providerId, modelId: "UNVERIFIED" });
+  assert.deepEqual(switched, ["GLM-5.3", "glm-5.3-flash"]);
+
+  Object.assign(f.state, { livePicker: null });
+  assert.deepEqual(f.state.modelChoices().map(model => [model.providerId, model.modelId]), [
+    ["builtin:bigmodel-start-plan", "GLM-5.3"], ["builtin:bigmodel-start-plan", "GLM-5.3-Flash"],
+  ], "the plan list covers a catalog that has not loaded yet");
+  f.dispose();
+});
+
+test("plan recovery keeps the API-key model choices when desktop and backend catalogs still list GLM", async t => {
+  const f = fixture();
+  t.after(f.dispose);
+  const personal: PickerModel = { providerId: "account:bigmodel-individual-coding-plan", providerName: "Personal",
+    modelId: "GLM-5.3", label: "GLM-5.3", kind: "anthropic", hasKey: true };
+  const deepseek: PickerModel = { providerId: "deepseek", providerName: "DeepSeek", modelId: "deepseek-v4-pro",
+    label: "deepseek-v4-pro", kind: "openai-compatible", hasKey: true, access: "api-key" };
+  const another: PickerModel = { ...deepseek, providerId: "another", providerName: "Another", modelId: "another-model" };
+  const state = f.state as typeof f.state & {
+    showLoginSetup: (result: import("./desktop").ResolveResult) => void;
+    setResolvedRuntime: (runtime: ResolvedRuntime) => void;
+    startZCode: (options: unknown) => Promise<void>;
+  };
+  const runtime = { providerId: deepseek.providerId, providerName: deepseek.providerName, modelId: deepseek.modelId,
+    models: { [deepseek.modelId]: {} }, kind: deepseek.kind, apiKey: "TEST-DEEPSEEK",
+    baseURL: "https://example.test", source: "vscode-override" as const };
+  const rows = [personal, deepseek, another];
+  state.picker = rows;
+  state.showLoginSetup({ ok: false, accountPlanUnavailable: true, planUnavailable: true, picker: rows });
+  assert.deepEqual(f.posted.find(msg => msg.type === "setup")?.picker, [deepseek, another]);
+
+  let startupOptions: unknown;
+  state.startZCode = async options => { startupOptions = options; state.setResolvedRuntime(runtime); };
+  await state.onWebviewMessage({ type: "selectModel", providerId: deepseek.providerId, modelId: deepseek.modelId, restart: true });
+  assert.deepEqual(startupOptions, { force: true, createNew: true, strictPreferredProvider: true,
+    preferredProviderId: deepseek.providerId, preferredModelId: deepseek.modelId });
+
+  // A metadata refresh rebuilds the local list even when the new backend still
+  // advertises an account model. Neither source should restore it.
+  state.picker = rows;
+  Object.assign(state, { livePicker: { client: state.client, sessionId: "A", models: [
+    { ...personal, providerId: "builtin:bigmodel-coding-plan" }, deepseek,
+  ] } });
+  assert.deepEqual(state.modelChoices().map(model => model.providerId), ["deepseek", "another"]);
+  state.setResolvedRuntime({ ...runtime, providerId: personal.providerId, modelId: personal.modelId, source: "desktop-personal-oauth" });
+  assert.ok(state.modelChoices().some(model => model.providerId === personal.providerId));
+});
+
+function startPlanFixture() {
+  const f = fixture();
+  const providerId = "account:bigmodel-start-plan";
+  Object.assign(f.state, {
+    runtime: { providerId, providerName: "Start Plan", kind: "anthropic", modelId: "GLM-5.3", models: { "GLM-5.3": {}, "GLM-5.3-Flash": {} } },
+    startPlanModelProvider: providerId,
+    picker: [],
+  });
+  const flash: AvailableModel = { providerId, modelId: "GLM-5.3-Flash", label: "GLM-5.3-Flash" };
+  return { f, providerId, flash, ids: () => f.state.modelChoices().map(model => model.modelId) };
+}
+
+test("the model menu keeps both Start Plan options when new chats return only their current model", async t => {
+  const { f, flash } = startPlanFixture();
+  t.after(f.dispose);
+  const glm = { ...flash, modelId: "GLM-5.3", label: "GLM-5.3" };
+  const expected = [glm.modelId, flash.modelId];
+  for (const model of [flash, glm]) {
+    const current = { providerId: model.providerId, modelId: model.modelId };
+    f.state.client.currentSessionId = `new-${current.modelId}`;
+    f.state.switchTicket++;
+    f.state.client.readAvailableModels = async () => ({ current, available: [model], known: true });
+    await f.state.pushModels();
+    const menu = f.posted.filter(message => message.type === "models").at(-1);
+    assert.deepEqual((menu?.available as PickerModel[]).map(model => model.modelId), expected);
+    assert.deepEqual(menu?.current, current);
+  }
+});
+
+test("sending applies a queued Start Plan selection after the catalog changes its alias", async t => {
+  const { f, providerId, flash } = startPlanFixture();
+  t.after(f.dispose);
+  const builtin = "builtin:bigmodel-start-plan";
+  Object.assign(f.state, {
+    runtime: { providerId: builtin, providerName: "Start Plan", kind: "anthropic", modelId: "GLM-5.3",
+      models: { "GLM-5.3": {}, "GLM-5.3-Flash": {} } },
+    startPlanModelProvider: undefined,
+  });
+  Object.assign(f.state.client, { isGenerating: () => true });
+  f.state.resolveSessionModelRuntime = async () => null;
+  const calls: unknown[][] = [];
+  f.state.client.setModel = async (...args) => { calls.push(args); };
+  await f.selectModelFromView({ providerId: builtin, modelId: "GLM-5.3" });
+  assert.equal(f.state.pendingModel?.providerId, builtin);
+  f.state.client.readAvailableModels = async () => ({ known: true, available: [flash] });
+  Object.assign(f.state, { livePicker: null });
+  Object.assign(f.state.client, {
+    sendMessage: async () => { calls.push(["send"]); },
+  });
+  Object.assign(f.state.client, { isGenerating: () => false });
+  await f.state.onWebviewMessage({ type: "send", sessionId: "A", text: "test message" });
+  assert.deepEqual(calls, [[providerId, "GLM-5.3"], ["send"]]);
+  assert.equal(f.state.pendingModel, null);
+});
+
+test("the picker highlights the account entry when the active Start Plan model uses a builtin alias", async t => {
+  const { f, flash } = startPlanFixture();
+  t.after(f.dispose);
+  f.state.client.readAvailableModels = async () => ({
+    known: true,
+    current: { providerId: "builtin:bigmodel-start-plan", modelId: "GLM-5.3" },
+    available: [flash],
+  });
+  await f.state.pushModels(true);
+  assert.equal(f.state.currentModel?.providerId, "builtin:bigmodel-start-plan");
+  const menu = f.posted.filter(message => message.type === "models").at(-1);
+  const current = menu?.current as { providerId: string; modelId: string };
+  assert.ok((menu?.available as PickerModel[]).some(model =>
+    model.providerId === current.providerId && model.modelId === current.modelId));
+});
+
+test("account selection survives a later snapshot listing only the builtin alias", async t => {
+  const { f, providerId, flash } = startPlanFixture();
+  t.after(f.dispose);
+  const builtin = "builtin:bigmodel-start-plan";
+  Object.assign(f.state, {
+    startPlanModelProvider: undefined,
+    runtime: { providerId: builtin, providerName: "Start Plan", kind: "anthropic", modelId: flash.modelId,
+      models: { "GLM-5.3": {}, "GLM-5.3-Flash": {} } },
+  });
+  let generating = true;
+  const calls: string[] = [];
+  Object.assign(f.state.client, {
+    isGenerating: () => generating,
+    readAvailableModels: async () => ({ known: true, available: [flash] }),
+    setModel: async (id: string) => { calls.push(id); },
+    sendMessage: async () => { calls.push("send"); },
+  });
+  f.state.resolveSessionModelRuntime = async () => null;
+  await f.selectModelFromView({ providerId, modelId: "GLM-5.3" });
+  assert.equal(f.state.pendingModel?.providerId, providerId);
+  f.state.client.readAvailableModels = async () => ({ known: true, available: [{ ...flash, providerId: builtin }] });
+  await f.state.pushModels(true);
+  const menu = f.posted.filter(message => message.type === "models").at(-1)!;
+  const current = menu.current as { providerId: string; modelId: string };
+  const highlighted = (menu.available as PickerModel[]).some(model =>
+    model.providerId === current.providerId && model.modelId === current.modelId);
+  generating = false;
+  await f.state.onWebviewMessage({ type: "send", sessionId: "A", text: "test" });
+  assert.deepEqual({ highlighted, calls }, { highlighted: true, calls: [providerId, "send"] });
+});
+
+test("new account catalog arriving during credential lookup does not invalidate queued builtin selection", async t => {
+  const { f, flash } = startPlanFixture();
+  t.after(f.dispose);
+  const builtin = "builtin:bigmodel-start-plan";
+  Object.assign(f.state, {
+    startPlanModelProvider: undefined,
+    runtime: { providerId: builtin, providerName: "Start Plan", kind: "anthropic", modelId: flash.modelId,
+      models: { "GLM-5.3": {}, "GLM-5.3-Flash": {} } },
+  });
+  let generating = true;
+  const calls: string[] = [];
+  Object.assign(f.state.client, {
+    isGenerating: () => generating,
+    readAvailableModels: async () => ({ known: true, available: [{ ...flash, providerId: builtin }] }),
+    setModel: async (id: string) => { calls.push(id); },
+    sendMessage: async () => { calls.push("send"); },
+  });
+  const resolving = deferred();
+  const release = deferred();
+  const authLookups: string[] = [];
+  f.state.resolveSessionModelRuntime = async model => {
+    authLookups.push(model.providerId);
+    resolving.resolve();
+    await release.promise;
+    return null;
+  };
+  await f.selectModelFromView({ providerId: builtin, modelId: "GLM-5.3" });
+  generating = false;
+  const send = f.state.onWebviewMessage({ type: "send", sessionId: "A", text: "test" });
+  await resolving.promise;
+  f.state.client.readAvailableModels = async () => ({ known: true, available: [flash] });
+  await f.state.pushModels(true);
+  release.resolve();
+  await send;
+  assert.deepEqual(calls, [flash.providerId, "send"]);
+  assert.deepEqual(authLookups, [builtin]);
+});
+
+test("an unreadable session catalog neither hides Start Plan models nor replaces the last valid one", async () => {
+  const { f, providerId, flash, ids } = startPlanFixture();
+  f.state.client.hasFreshSessionModel = () => true;
+  f.state.currentModel = { providerId, modelId: "GLM-5.3" };
+  let reads = 0;
+  let reply: { available: AvailableModel[]; known: boolean } = { available: [], known: false };
+  f.state.client.readAvailableModels = async () => { reads++; return reply; };
+  await f.state.pushModels();
+  assert.deepEqual(ids(), ["GLM-5.3", "GLM-5.3-Flash"], "an unknown catalog falls back to the plan list");
+  await f.state.pushModels();
+  assert.equal(reads, 2, "an unknown catalog is read again even while the current model is fresh");
+  reply = { available: [flash], known: true };
+  await f.state.pushModels();
+  assert.deepEqual(ids(), ["GLM-5.3", "GLM-5.3-Flash"]);
+  reply = { available: [], known: false };
+  await f.state.pushModels(true);
+  assert.deepEqual(ids(), ["GLM-5.3", "GLM-5.3-Flash"], "a failed refresh keeps the plan choices");
+  f.dispose();
+});
+
+test("desktop refreshes and failed reads make the cached session catalog read again before switching", async () => {
+  const { f, providerId, flash, ids } = startPlanFixture();
+  const glm: AvailableModel = { ...flash, modelId: "GLM-5.3", label: "GLM-5.3" };
+  const state = f.state as unknown as { refreshDesktopModels: () => Promise<void> };
+  f.state.client.hasFreshSessionModel = () => true;
+  f.state.currentModel = { providerId, modelId: "GLM-5.3-Flash" };
+  let reads = 0;
+  let reply: { available: AvailableModel[]; known: boolean } = { available: [flash], known: true };
+  f.state.client.readAvailableModels = async () => { reads++; return reply; };
+  await f.state.pushModels();
+  await f.state.pushModels();
+  assert.equal(reads, 1, "a fresh catalog is reused");
+
+  reply = { available: [flash, glm], known: true };
+  await state.refreshDesktopModels();
+  assert.equal(reads, 2, "a desktop change reads the backend catalog again");
+  assert.deepEqual(ids(), ["GLM-5.3", "GLM-5.3-Flash"]);
+
+  reply = { available: [], known: false };
+  await f.state.pushModels(true);
+  assert.deepEqual(ids(), ["GLM-5.3", "GLM-5.3-Flash"], "a failed read keeps the last valid list on screen");
+  reply = { available: [flash], known: true };
+  const switched: string[] = [];
+  f.state.resolveSessionModelRuntime = async model => { switched.push(model.modelId); return false; };
+  Object.assign(f.state.client, { isGenerating: () => false });
+  await f.selectModelFromView({ providerId, modelId: "GLM-5.3" });
+  assert.deepEqual(switched, ["GLM-5.3"], "an omitted model still reaches runtime resolution");
+  assert.deepEqual(ids(), ["GLM-5.3", "GLM-5.3-Flash"]);
+  f.switchToB();
+  reply = { available: [glm], known: true };
+  await f.state.pushModels();
+  assert.deepEqual(ids(), ["GLM-5.3", "GLM-5.3-Flash"], "switching to a session with the other model keeps both choices");
+  f.dispose();
+});
+
+test("only a Start Plan switch re-reads a missing or outdated session catalog first", async () => {
+  const { f, providerId, flash } = startPlanFixture();
+  const state = f.state as unknown as { livePicker: { stale?: boolean } | null; refreshDesktopModels: () => Promise<void> };
+  state.refreshDesktopModels = async () => {};
+  f.state.client.hasFreshSessionModel = () => true;
+  f.state.currentModel = { providerId, modelId: "GLM-5.3-Flash" };
+  let reads = 0;
+  f.state.client.readAvailableModels = async () => { reads++; return { available: [flash], known: true }; };
+  const switched: Array<[string, number]> = [];
+  f.state.resolveSessionModelRuntime = async model => { switched.push([model.modelId, reads]); return false; };
+  Object.assign(f.state.client, { isGenerating: () => false });
+
+  await f.selectModelFromView({ providerId, modelId: "GLM-5.3" });
+  assert.deepEqual(switched, [["GLM-5.3", 1]], "a catalog that never loaded is read before judging the switch");
+  assert.equal(reads, 1);
+  state.livePicker!.stale = true;
+  await f.selectModelFromView({ providerId, modelId: "GLM-5.3-Flash" });
+  assert.deepEqual(switched.at(-1), ["GLM-5.3-Flash", 2], "an outdated catalog is read again before judging the switch");
+
+  state.livePicker!.stale = true;
+  await f.selectModelFromView({ providerId: "custom", modelId: "custom-model" });
+  assert.deepEqual(switched.at(-1), ["custom-model", 2], "another provider's switch does not wait for the session catalog");
+  f.dispose();
+});
+
+test("an unreadable catalog leaves Start Plan switches to the backend, whose registry rejection is handled", async t => {
+  const { f, providerId, flash } = startPlanFixture();
+  const warnings: string[] = [];
+  const errors: string[] = [];
+  t.mock.method(testWindow, "showWarningMessage", async (message: string) => { warnings.push(message); return undefined; });
+  t.mock.method(testWindow, "showErrorMessage", async (message: string) => { errors.push(message); return undefined; });
+  const state = f.state as unknown as {
+    livePicker: { client: unknown; sessionId: string; models: AvailableModel[]; stale?: boolean } | null;
+    pendingModel: { sessionId: string; providerId: string; modelId: string } | null;
+    applyPendingModel: (client: unknown) => Promise<boolean>;
+  };
+  const confirmed = { providerId, modelId: "GLM-5.3-Flash" };
+  state.livePicker = { client: f.state.client, sessionId: "A", models: [flash], stale: true };
+  Object.assign(f.state, { providerInventoryAuthoritative: true });
+  f.state.currentModel = confirmed;
+  f.state.client.readAvailableModels = async () => ({ available: [], known: false });
+  f.state.resolveSessionModelRuntime = async () => null;
+  const attempted: unknown[][] = [];
+  let failure: Error = Object.assign(new Error('provider "account:bigmodel-start-plan" is not in the workspace model registry'),
+    { reasonCode: "provider.notInRegistry" });
+  Object.assign(f.state.client, {
+    isGenerating: () => false,
+    confirmedModel: () => confirmed,
+    setModel: async (...args: unknown[]) => { attempted.push(args); throw failure; },
+  });
+
+  await f.selectModelFromView({ providerId, modelId: "GLM-5.3" });
+  assert.deepEqual(attempted, [[providerId, "GLM-5.3"]], "an outdated list cannot prove the model is gone");
+  assert.deepEqual(f.state.currentModel, confirmed);
+  assert.match(warnings.at(-1) ?? "", /该模型已不可用|no longer available/);
+  assert.deepEqual(errors, [], "a registry rejection is explained, not shown as a raw failure");
+  assert.equal(state.livePicker?.stale, true);
+
+  state.pendingModel = { sessionId: "A", providerId, modelId: "GLM-5.3" };
+  f.state.currentModel = { providerId, modelId: "GLM-5.3" };
+  assert.equal(await state.applyPendingModel(f.state.client), false);
+  assert.equal(state.pendingModel, null, "a rejected queued choice is not retried on every send");
+  assert.deepEqual(f.state.currentModel, confirmed);
+
+  failure = new Error("ECONNRESET");
+  state.pendingModel = { sessionId: "A", providerId, modelId: "GLM-5.3" };
+  await assert.rejects(state.applyPendingModel(f.state.client), /ECONNRESET/);
+  assert.equal(state.pendingModel?.modelId, "GLM-5.3", "a transport failure keeps the queued choice for a retry");
+
+  f.state.disabledModelKeys.add(`${providerId}\0GLM-5.3`);
+  attempted.length = 0;
+  await f.selectModelFromView({ providerId, modelId: "GLM-5.3" });
+  assert.equal(await state.applyPendingModel(f.state.client), false);
+  assert.equal(state.pendingModel, null);
+  assert.deepEqual(attempted, [], "an explicit disable still blocks direct and queued switches");
+  f.dispose();
+});
+
+test("an earlier catalog read cannot overwrite a later result", async () => {
+  const { f, flash, ids } = startPlanFixture();
+  const glm: AvailableModel = { ...flash, modelId: "GLM-5.3", label: "GLM-5.3" };
+  const replies: Array<(value: { available: AvailableModel[]; known: boolean }) => void> = [];
+  f.state.client.readAvailableModels = () => new Promise(resolve => { replies.push(resolve); });
+  const older = f.state.pushModels(true);
+  const newer = f.state.pushModels(true);
+  replies[1]({ available: [flash, glm], known: true });
+  await newer;
+  replies[0]({ available: [flash], known: true });
+  await older;
+  assert.deepEqual(ids(), ["GLM-5.3", "GLM-5.3-Flash"], "the later catalog wins");
+
+  const state = f.state as unknown as { livePicker: { stale?: boolean } | null };
+  const olderSuccess = f.state.pushModels(true);
+  const newerFailure = f.state.pushModels(true);
+  replies[3]({ available: [], known: false });
+  await newerFailure;
+  replies[2]({ available: [flash], known: true });
+  await olderSuccess;
+  assert.equal(state.livePicker?.stale, true, "an earlier success cannot clear a later failure");
+  assert.deepEqual(ids(), ["GLM-5.3", "GLM-5.3-Flash"]);
+  f.dispose();
+});
+
+test("a queued Start Plan switch allows entitled models omitted by the session", async () => {
+  const { f, providerId, flash } = startPlanFixture();
+  const state = f.state as unknown as {
+    livePicker: unknown; pendingModel: { sessionId: string; providerId: string; modelId: string } | null;
+    applyPendingModel: (client: unknown) => Promise<boolean>; context: { workspaceState: { update?: unknown } };
+  };
+  state.livePicker = { client: f.state.client, sessionId: "A", models: [flash] };
+  state.context.workspaceState.update = async () => {};
+  const applied: unknown[][] = [];
+  f.state.client.setModel = async (...args: unknown[]) => { applied.push(args); };
+  f.state.pushModels = async () => {};
+  f.state.resolveSessionModelRuntime = async () => null;
+  state.pendingModel = { sessionId: "A", providerId, modelId: "GLM-5.3" };
+  assert.equal(await state.applyPendingModel(f.state.client), true);
+  assert.equal(state.pendingModel, null);
+  state.pendingModel = { sessionId: "A", providerId, modelId: "GLM-5.3-Flash" };
+  assert.equal(await state.applyPendingModel(f.state.client), true);
+  assert.deepEqual(applied, [[providerId, "GLM-5.3"], [providerId, "GLM-5.3-Flash"]]);
+  f.dispose();
 });
 
 test("authoritative desktop provider inventory rejects deleted providers from the live catalog", () => {
@@ -382,18 +871,53 @@ test("resolving a new view releases the previous view's listeners first", () => 
 
 test("every page load receives the session state, even without a new resolveWebviewView", async () => {
   const f = fixture();
-  const pushes: Array<{ forceHistory?: boolean } | undefined> = [];
+  const slashCommands = [{ name: "goal", description: "Set the session goal", inputHint: "/goal [objective]" }];
+  let historyReads = 0;
   const refreshed: string[] = [];
-  Object.assign(f.state.client, { refreshSkillCatalog: () => refreshed.push("skills"), refreshSubagentCatalog: () => refreshed.push("agents") });
-  f.state.pushSessionState = async opts => { pushes.push(opts); f.state.pushedEpoch = f.state.webviewEpoch; };
+  Object.assign(f.state.client, {
+    currentSlashCommands: slashCommands, historyDelivered: () => true,
+    loadHistory: async () => { historyReads++; return { items: [], truncated: false }; },
+    endViewChange: () => {}, emitSessionControls: async () => {},
+    refreshSkillCatalog: () => refreshed.push("skills"), refreshSubagentCatalog: () => refreshed.push("agents"),
+  });
+  Object.assign(f.provider, { refreshSessions: async () => {} });
   await f.state.onWebviewMessage({ type: "ready" });
-  assert.equal(pushes.length, 1);
-  assert.equal(pushes[0]?.forceHistory, true);
+  assert.equal(historyReads, 1);
   // Reload Webviews / renderer recovery: the same view posts "ready" again from a blank page.
   await f.state.onWebviewMessage({ type: "ready" });
-  assert.equal(pushes.length, 2, "a reloaded page stayed blank");
+  assert.equal(historyReads, 2, "a reloaded page stayed blank");
+  assert.deepEqual(f.posted.filter(message => message.type === "session_ready").map(message => message.slashCommands), [slashCommands, slashCommands]);
   assert.deepEqual(refreshed, ["skills", "agents", "skills", "agents"]);
   f.dispose();
+});
+
+test("reloading during a session switch restores its loading state", async () => {
+  const f = fixture();
+  const reset = { type: "view_reset", targetSessionId: "B", viewGen: 2 };
+  Object.assign(f.provider, { currentViewReset: reset, switchTicket: 2 });
+  Object.assign(f.state.client, { viewChanging: true, currentSessionId: "B" });
+  f.state.pushSessionState = async () => { assert.fail("partial session was treated as ready"); };
+  await f.state.onWebviewMessage({ type: "ready" });
+  const transitions = f.posted.filter(message => message.type === "view_reset" || message.type === "session_ready");
+  assert.deepEqual(transitions, [reset]);
+});
+
+test("a reloaded panel replays a failed handoff until the next session change", async () => {
+  const f = fixture();
+  const reset = { type: "view_reset", targetSessionId: "B", viewGen: 2 };
+  const failure = { type: "session_error", failedSwitchTo: "B", message: "resume unavailable", viewGen: 2 };
+  Object.assign(f.provider, { currentViewReset: reset, failedViewChange: failure, switchTicket: 2 });
+  Object.assign(f.state.client, { viewChanging: false, currentSessionId: "B", sessionAttached: false });
+  f.state.pushSessionState = async () => { assert.fail("failed switch was advertised as ready"); };
+  await f.state.onWebviewMessage({ type: "ready" });
+  const transitions = () => f.posted.filter(message => ["view_reset", "session_error", "session_ready"].includes(message.type));
+  assert.deepEqual(transitions(), [reset, failure]);
+  f.posted.length = 0;
+  const retry = { ...reset, viewGen: 3 };
+  Object.assign(f.provider, { currentViewReset: retry, switchTicket: 3 });
+  Object.assign(f.state.client, { viewChanging: true });
+  await f.state.onWebviewMessage({ type: "ready" });
+  assert.deepEqual(transitions(), [retry]);
 });
 
 test("webview session actions acknowledge only after their operation settles", async () => {
@@ -529,6 +1053,22 @@ test("session refresh distinguishes a failed first load from a stale list", asyn
   archivedOnly.dispose();
   activeOnly.dispose();
   moved.dispose();
+});
+
+test("the composer receives local context while backend startup is pending", async () => {
+  const f = fixture();
+  const startup = deferred();
+  Object.assign(f.state, {
+    starting: startup.promise,
+    pendingContextText: ["terminal output"],
+    pushSessionState: async () => {},
+  });
+  Object.assign(f.state.client, { refreshSkillCatalog() {}, refreshSubagentCatalog() {} });
+  const ready = f.state.onWebviewMessage({ type: "ready" });
+  assert.ok(f.posted.some(message => message.type === "addContextText" && message.text === "terminal output"));
+  assert.ok(!f.posted.some(message => message.type === "session_ready"));
+  startup.resolve();
+  await ready;
 });
 
 test("startup status names the phase and reports a long wait without technical details", () => {
@@ -772,6 +1312,132 @@ test("late accepted queue insert is acknowledged to its source session without r
   f.dispose();
 });
 
+test("a queue acknowledgement timeout is unconfirmed in the source session", async () => {
+  const f = fixture();
+  f.handler({ type: "insert", sessionId: "A", text: "insert-A", queueItemId: "command-A" });
+  f.switchToB();
+  f.response.reject(new SendStatusUnknownError(true));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.posted.length, 1);
+  assert.deepEqual({ ...f.posted[0], message: undefined }, {
+    type: "send_unconfirmed", sessionId: "A", commandId: "command-A", running: true, insertion: true, message: undefined,
+  });
+});
+
+test("restart requests waiting on the same startup keep the next launch serialized", async () => {
+  const f = fixture();
+  const state = f.provider as unknown as {
+    startZCode: () => Promise<void>; startZCodeInner: () => Promise<unknown>; disposeClient: () => void;
+  };
+  const launches: ReturnType<typeof deferred>[] = [];
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  let resets = 0;
+  const disposeClient = state.disposeClient.bind(state);
+  state.disposeClient = () => { resets++; disposeClient(); };
+  state.startZCodeInner = () => {
+    const launch = deferred();
+    launches.push(launch);
+    return launch.promise;
+  };
+  const first = state.startZCode();
+  const one = f.provider.restart("one");
+  const two = f.provider.restart("two");
+  await tick();
+  assert.equal(launches.length, 1);
+  assert.equal(resets, 0);
+  launches[0].resolve();
+  await first;
+  await tick();
+  assert.equal(launches.length, 2);
+  assert.equal(resets, 1);
+  launches[1].resolve();
+  await one;
+  await tick();
+  assert.equal(launches.length, 3);
+  assert.equal(resets, 2);
+  launches[2].resolve();
+  await two;
+});
+
+for (const attached of [true, false]) test(`a new-chat request during cold startup is applied after startup settles (attached: ${attached})`, async () => {
+  const f = fixture();
+  const state = f.provider as unknown as {
+    client: object | null; runtime: ResolvedRuntime | null;
+    startZCode: () => Promise<void>; startZCodeInner: (options?: { createNew?: boolean }) => Promise<void>;
+  };
+  const launch = deferred();
+  const calls: string[] = [];
+  const client = Object.assign(f.state.client, {
+    sessionAttached: attached, prepareViewChange: async () => {}, endViewChange: () => {},
+    newSession: async () => { calls.push("create in attached client"); },
+  });
+  state.client = null;
+  // Allow the existing resolved runtime to be used with the fixture's empty login files.
+  state.runtime = { providerId: "fixture", modelId: "fixture" } as ResolvedRuntime;
+  f.state.pushSessionState = async () => {};
+  state.startZCodeInner = async options => {
+    if (options?.createNew) { calls.push("create in a new client"); return; }
+    calls.push("restore");
+    await launch.promise;
+    state.client = client;
+  };
+  const startup = state.startZCode();
+  const newChat = f.provider.newSession();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["restore"]);
+  launch.resolve();
+  await Promise.all([startup, newChat]);
+  assert.deepEqual(calls, ["restore", attached ? "create in attached client" : "create in a new client"]);
+});
+
+test("a model pick must belong to the current visible attachment", async () => {
+  const f = fixture();
+  f.state.switchTicket = 3;
+  const selection = { type: "selectModel", providerId: "sample", modelId: "target" };
+  Object.assign(f.state.client, { isGenerating: () => true, viewChanging: true });
+  await f.selectModelFromView(selection);
+  Object.assign(f.state.client, { viewChanging: false });
+  await f.state.onWebviewMessage(selection);
+  await f.state.onWebviewMessage({ ...selection, sessionId: "old-chat", viewGen: 3 });
+  await f.state.onWebviewMessage({ ...selection, sessionId: "A", viewGen: 2 });
+  assert.equal(f.state.pendingModel ?? null, null);
+  await f.selectModelFromView(selection);
+  assert.deepEqual(f.state.pendingModel, { sessionId: "A", providerId: "sample", modelId: "target" });
+});
+
+test("a superseded attachment cannot select the visible chat or replace its slash commands", () => {
+  const f = fixture();
+  const state = f.provider as unknown as { handleZCodeEvent: (event: { type: "session_ready"; data: object }) => void };
+  f.state.switchTicket = 2;
+  const ready = (sessionId: string, viewGen: number) => state.handleZCodeEvent({
+    type: "session_ready", data: { sessionId, viewGen, kind: "resumed", slashCommands: [{ name: sessionId }] },
+  });
+  ready("B", 1);
+  assert.equal(f.posted.length, 0);
+  ready("C", 2);
+  const selected = f.posted.filter(message => message.type === "session_ready");
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].sessionId, "C");
+  assert.deepEqual(selected[0].slashCommands, [{ name: "C" }]);
+});
+
+test("a failed create without a session ID does not reconnect the previous composer", async () => {
+  const f = fixture();
+  Object.assign(f.state, { runtime: { providerId: "fixture", modelId: "fixture" } });
+  Object.assign(f.state.client, {
+    prepareViewChange: async () => {}, endViewChange: () => {},
+    newSession: async () => {
+      Object.assign(f.state.client, { currentSessionId: null });
+      throw new Error("session/create timed out");
+    },
+  });
+  await assert.rejects(f.provider.newSession(), /session\/create timed out/);
+  const reset = f.posted.find(message => message.type === "view_reset");
+  assert.ok(reset?.clear);
+  assert.ok(f.posted.some(message => message.type === "session_error" && message.failedCreate && message.viewGen === reset.viewGen));
+  assert.ok(!f.posted.some(message => message.type === "session_ready" || message.type === "stream_release"));
+});
+
 test("queued /plan switches its owning session before inserting the task body", async () => {
   const f = fixture();
   const order: string[] = [];
@@ -822,18 +1488,46 @@ test("queue mutations require their exact owning session", async () => {
   f.dispose();
 });
 
-test("queue send-now stops after a pending model change loses session ownership", async () => {
+test("account plan login failure does not silently start an available paid provider", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-start-no-fallback-"));
+  const originalHome = nodeOs.homedir; nodeOs.homedir = () => root;
+  t.after(() => { nodeOs.homedir = originalHome; fs.rmSync(root, { recursive: true, force: true }); });
+  const dir = path.join(root, ".zcode/v2"); fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: "bigmodel",
+    providerFamilyConnectionSelections: { bigmodel: { kind: "start-plan" } },
+  }));
+  fs.writeFileSync(path.join(dir, "credentials.json"), "{}");
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+    paid: { kind: "anthropic", options: { apiKey: "TEST-PAID-KEY" }, models: { paid: {} } },
+  } }));
+  const f = fixture();
+  const state = f.state as unknown as { settleStartupLogin: (request: {}) => Promise<import("./desktop").ResolveResult> };
+  const resolved = await state.settleStartupLogin({});
+  assert.ok(resolved.picker.some(model => model.providerId === "paid" && model.hasKey));
+  assert.equal(resolved.ok, false);
+  assert.equal(resolved.runtime, undefined);
+  f.dispose();
+});
+
+for (const reopen of [false, true]) test(`queue send-now stops after a pending model change loses session ownership (reopen=${reopen})`, async () => {
   const f = fixture();
   let resolveRuntime!: (runtime: null) => void;
   f.state.pendingModel = { sessionId: "A", providerId: "provider", modelId: "new-model" };
   f.state.resolveSessionModelRuntime = () => new Promise(resolve => { resolveRuntime = resolve; });
   let sends = 0;
+  let switches = 0;
+  f.state.client.setModel = async () => { switches++; };
   (f.state.client as typeof f.state.client & { sendQueuedNow: () => Promise<void> }).sendQueuedNow = async () => { sends++; };
   f.handler({ type: "queueSendNow", sessionId: "A", queueItemId: "q-A" });
   f.switchToB();
+  if (reopen) {
+    f.state.client.currentSessionId = "A";
+    f.state.switchTicket++;
+  }
   resolveRuntime(null);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(sends, 0, "queued item was sent in the newly selected session");
+  assert.equal(switches, 0, "the old model change reached the newly selected session");
   f.dispose();
 });
 
@@ -972,6 +1666,16 @@ test("retryLast acknowledges admission and associates a rejected retry with its 
   await f.state.onWebviewMessage({ type: "retryLast", sessionId: "A", commandId: "retry-failed", text: "EXPANDED_QUESTION", recoveryText: "ORIGINAL_QUESTION" });
   assert.deepEqual(f.posted, [{ type: "send_rejected", sessionId: "A", commandId: "retry-failed", text: "ORIGINAL_QUESTION", chips: [], message: "retry rejected" }]);
   f.dispose();
+});
+
+test("legacy send and retry timeouts report an unconfirmed outcome separately from rejection", async () => {
+  const f = fixture();
+  f.state.client.sendMessage = async () => { throw new SendStatusUnknownError(true); };
+  for (const type of ["send", "retryLast"]) {
+    await f.state.onWebviewMessage({ type, sessionId: "A", commandId: type, text: "QUESTION" });
+  }
+  assert.deepEqual(f.posted.map(({type, sessionId, commandId, running}) => ({type, sessionId, commandId, running})),
+    ["send", "retryLast"].map(commandId => ({ type: "send_unconfirmed", sessionId: "A", commandId, running: true })));
 });
 
 test("retryLast reapplies a rejected Plan shortcut before sending and restores controls on failure", async () => {
@@ -1342,19 +2046,167 @@ for (const phase of ["resolve", "switch"]) test(`model ${phase} failure restores
   f.dispose();
 });
 
-test("choosing a model while generating stages it for quota display", async () => {
+for (const unavailable of [true, false]) test(`a send waiting for a failed model selection keeps the message (unavailable: ${unavailable})`, async () => {
   const f = fixture();
-  Object.assign(f.state.client, { isGenerating: () => true });
-
-  await (f.state as unknown as {selectModel:(provider: string, model: string) => Promise<void>}).selectModel("deepseek", "deepseek-chat");
-
-  assert.deepEqual(f.state.pendingModel, { sessionId: "A", providerId: "deepseek", modelId: "deepseek-chat" });
-  assert.deepEqual(f.stagedModels(), { providerId: "deepseek", modelId: "deepseek-chat" });
-  assert.deepEqual(f.posted.find(message => message.type === "models")?.current, {
-    providerId: "deepseek",
-    modelId: "deepseek-chat",
+  const resolving = deferred();
+  const checked = deferred();
+  let sends = 0;
+  Object.assign(f.state.client, {
+    isGenerating: () => false,
+    setModel: async () => { throw new Error("MODEL_REJECTED"); },
+    sendMessage: async () => { sends++; },
   });
+  f.state.resolveSessionModelRuntime = async () => {
+    resolving.resolve();
+    await checked.promise;
+    return unavailable ? false : null;
+  };
+  const selection = f.selectModelFromView({ providerId: "sample", modelId: "target" });
+  await resolving.promise;
+  const message = { type: "send", sessionId: "A", text: "Keep this draft" };
+  const sending = f.state.onWebviewMessage({ ...message, commandId: "waiting" });
+  checked.resolve();
+  await Promise.all([selection, sending]);
+  assert.equal(sends, 0);
+  const rejection = f.posted.find(item => item.type === "send_rejected");
+  assert.equal(rejection?.commandId, "waiting");
+  assert.equal(rejection?.text, message.text);
+
+  await f.state.onWebviewMessage({ ...message, commandId: "manual-retry" });
+  assert.equal(sends, 1, "a failed selection must not block a later explicit send");
+});
+
+test("a queued model remains provisional if the registry rejects it and the catalog cannot be read", async () => {
+  const { f, providerId } = startPlanFixture();
+  const confirmed = { providerId, modelId: "GLM-5.3-Flash" };
+  const target = { providerId, modelId: "GLM-5.3" };
+  const client = new ZCodeClient({
+    binaryPath: "/unused", desktopAppVersion: null, workspacePath: "/unused", onEvent: () => {},
+  });
+  let generating = true;
+  const attempts: string[] = [];
+  Object.assign(client, {
+    sessionId: "A",
+    sessionReadable: true,
+    sessionModel: confirmed,
+    isGenerating: () => generating,
+    sendRequest: async (method: string) => {
+      attempts.push(method);
+      if (method === "v4/command") return { status: "rejected", reasonCode: "provider.notInRegistry" };
+      throw new Error("Session catalog unavailable");
+    },
+  });
+  Object.assign(f.state, { client, currentModel: confirmed });
+  f.state.resolveSessionModelRuntime = async () => null;
+
+  await f.selectModelFromView(target);
+  assert.deepEqual(f.state.pendingModel, { sessionId: "A", ...target });
+  assert.deepEqual(f.posted.filter(message => message.type === "models").at(-1)?.current, target);
+  assert.deepEqual(client.confirmedModel(), confirmed);
+  assert.deepEqual(f.state.currentModel, confirmed);
+
+  generating = false;
+  attempts.length = 0;
+  const state = f.state as unknown as { applyPendingModel: (client: ZCodeClient) => Promise<boolean> };
+  assert.equal(await state.applyPendingModel(client), false);
+  assert.ok(attempts.includes("v4/command"));
+  assert.equal(attempts.at(-1), "session/read");
+  assert.equal(f.state.pendingModel, null);
+  assert.deepEqual(f.posted.filter(message => message.type === "models").at(-1)?.current, confirmed);
+  assert.deepEqual(client.confirmedModel(), confirmed);
   f.dispose();
+});
+
+for (const outcome of ["accepted", "rejected"]) test(`a queued model switch ${outcome} by the server preserves a newer choice`, async () => {
+  const { f, providerId } = startPlanFixture();
+  const state = f.state as unknown as {
+    applyPendingModel: (client: unknown) => Promise<boolean>;
+    context: { workspaceState: { update?: unknown } };
+  };
+  state.context.workspaceState.update = async () => {};
+  const confirmed = { providerId, modelId: "GLM-5.3-Flash" };
+  const first = { providerId, modelId: "GLM-5.3" };
+  const latest = { providerId: "another-provider", modelId: "another-model" };
+  const started = deferred();
+  const response = deferred();
+  const attempted: unknown[][] = [];
+  Object.assign(f.state.client, {
+    confirmedModel: () => confirmed,
+    isGenerating: () => true,
+    readAvailableModels: async () => ({ available: [], known: false }),
+    setModel: async (...args: unknown[]) => {
+      attempted.push(args);
+      if (attempted.length !== 1) return;
+      started.resolve();
+      await response.promise;
+    },
+  });
+  f.state.currentModel = confirmed;
+  f.state.resolveSessionModelRuntime = async () => null;
+  await f.selectModelFromView(first);
+  const applying = state.applyPendingModel(f.state.client);
+  await started.promise;
+  await f.selectModelFromView(latest);
+  if (outcome === "accepted") response.resolve();
+  else response.reject(Object.assign(new Error("registry rejection"), { reasonCode: "provider.notInRegistry" }));
+  assert.equal(await applying, outcome === "accepted");
+  assert.deepEqual(f.state.pendingModel, { sessionId: "A", ...latest });
+  assert.deepEqual(f.state.currentModel, outcome === "accepted" ? first : confirmed);
+  assert.equal(await state.applyPendingModel(f.state.client), true);
+  assert.equal(f.state.pendingModel, null);
+  assert.deepEqual(attempted, [[first.providerId, first.modelId], [latest.providerId, latest.modelId]]);
+});
+
+test("send admits the message before a later direct model selection can apply", async () => {
+  const { f, providerId } = startPlanFixture();
+  const first = { providerId, modelId: "GLM-5.3" };
+  const latest = { providerId: "another-provider", modelId: "another-model" };
+  const checking = deferred();
+  const resume = deferred();
+  const admitting = deferred();
+  const admit = deferred();
+  const operations: string[] = [];
+  let generating = true;
+  let actual = { providerId, modelId: "GLM-5.3-Flash" };
+  Object.assign(f.state.client, {
+    isGenerating: () => generating,
+    confirmedModel: () => actual,
+    readAvailableModels: async () => ({ available: [], known: false }),
+    setModel: async (providerId: string, modelId: string) => {
+      actual = { providerId, modelId };
+      operations.push(`switch:${modelId}`);
+    },
+    sendMessage: async () => {
+      operations.push(`send:${actual.modelId}`);
+      admitting.resolve();
+      await admit.promise;
+    },
+  });
+  f.state.currentModel = actual;
+  const state = f.state as unknown as { context: { workspaceState: { update?: unknown } } };
+  state.context.workspaceState.update = async () => {};
+  f.state.resolveSessionModelRuntime = async model => {
+    if (model.modelId === first.modelId) {
+      checking.resolve();
+      await resume.promise;
+    }
+    return null;
+  };
+
+  await f.selectModelFromView(first);
+  generating = false;
+  const send = f.state.onWebviewMessage({ type: "send", sessionId: "A", text: "test message" });
+  await checking.promise;
+  const nextPick = f.selectModelFromView(latest);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(operations, []);
+  resume.resolve();
+  await admitting.promise;
+  assert.deepEqual(operations, [`switch:${first.modelId}`, `send:${first.modelId}`]);
+  admit.resolve();
+  await Promise.all([send, nextPick]);
+  assert.deepEqual(operations, [`switch:${first.modelId}`, `send:${first.modelId}`, `switch:${latest.modelId}`]);
+  assert.deepEqual(f.state.currentModel, latest);
 });
 
 test("loading older session pages exposes active sessions hidden behind archived records", async () => {
@@ -1445,4 +2297,204 @@ test("a superseded foreground page still completes when its hidden replacement f
   await more;
   assert.equal(f.posted.filter(message=>message.type==="sessions").length,1,"a hidden failure or obsolete page replaced cached rows");
   assert.deepEqual(f.posted.at(-1),{type:"session_list_complete",requestId:"foreground-more"});
+});
+
+
+test("model selections serialize delayed resolution and switching in selection order", async () => {
+  const f = fixture();
+  const first = deferred(), second = deferred(), switching = deferred();
+  const resolved: string[] = [], switched: string[] = [];
+  Object.assign(f.state.client, { isGenerating: () => false, setModel: async (_provider: string, model: string) => {
+    switched.push(model);
+    if (model === "first") await switching.promise;
+  } });
+  f.state.resolveSessionModelRuntime = async model => {
+    resolved.push(model.modelId);
+    await (model.modelId === "first" ? first : second).promise;
+    return null;
+  };
+  f.state.pushModels = async () => {};
+  const select = f.state as unknown as { selectModel(provider: string, model: string): Promise<void> };
+  const a = select.selectModel("sample", "first");
+  const b = select.selectModel("sample", "second");
+  second.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(resolved, ["first"]);
+  assert.deepEqual(switched, []);
+  first.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(switched, ["first"]);
+  assert.deepEqual(resolved, ["first"]);
+  switching.resolve();
+  await Promise.all([a, b]);
+  assert.deepEqual(switched, ["first", "second"]);
+  assert.deepEqual(f.state.currentModel, { providerId: "sample", modelId: "second" });
+});
+
+test("quota adapters read user settings and only allow packaged hosts for missing desktop base URLs", async t => {
+  const manifest = JSON.parse(fs.readFileSync("package.json", "utf8"));
+  assert.equal(manifest.contributes.configuration.properties["zcode.quotaAdapters"].scope, "window",
+    "application scope would ignore quota adapters stored in non-default VS Code profiles");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-quota-scope-"));
+  t.mock.method(nodeOs, "homedir", () => home);
+  t.after(() => { setConfigInspection("quotaAdapters", undefined); fs.rmSync(home, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(home, ".zcode", "v2"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".zcode", "v2", "config.json"), JSON.stringify({
+    provider: Object.fromEntries(["deepseek", "moonshot-kimi", "custom/global"].map(provider => [provider, { options: { apiKey: "TEST-ONLY-KEY" } }])),
+  }));
+  const workspaceOnly = {
+    id: "workspace-only", providerId: "custom/workspace", displayName: "Workspace",
+    endpoint: "https://quota.example.test/usage", auth: "none",
+    fields: [{ label: "Quota", remainingCountPath: "/remaining" }],
+  };
+  const globalOnly = { ...workspaceOnly, id: "global-only", providerId: "custom/global", displayName: "Global",
+    auth: "bearer", apiKeySource: "zcode", providerBaseURL: "https://quota.example.test" };
+  setConfigInspection("quotaAdapters", { workspaceValue: [workspaceOnly], globalValue: [globalOnly], defaultValue: [] });
+  const mixed = configuredQuotaAdapters();
+  assert.ok(mixed.some(item => item.providerId === "custom/global"));
+  assert.equal(mixed.some(item => item.providerId === "custom/workspace"), false);
+  const otherProfile = { ...globalOnly, id: "profile-other", providerId: "custom/profile-other" };
+  setConfigInspection("quotaAdapters", { globalValue: [otherProfile], workspaceValue: [workspaceOnly] });
+  const other = configuredQuotaAdapters();
+  assert.ok(other.some(item => item.providerId === "custom/profile-other"));
+  assert.equal(other.some(item => item.providerId === "custom/global" || item.providerId === "custom/workspace"), false);
+  setConfigInspection("quotaAdapters", { workspaceValue: [workspaceOnly], workspaceFolderValue: [workspaceOnly], defaultValue: [] });
+  assert.equal(configuredQuotaAdapters().some(item => item.providerId === "custom/workspace"), false);
+  const credential = await readConfiguredProviderApiKey("deepseek");
+  assert.equal(credential?.apiKey, "TEST-ONLY-KEY");
+  assert.equal(credential?.baseURL, undefined);
+  const https = require("https") as typeof import("https");
+  const targets: string[] = [];
+  t.mock.method(https, "request", (url: URL) => { targets.push(url.origin); throw new Error("fixture stops request"); });
+  setConfigInspection("quotaAdapters", { globalValue: [globalOnly] });
+  const context = { secrets: { get: async () => { throw new Error("secret storage"); } } } as never;
+  assert.equal(await fetchConfiguredProviderQuota(context, "custom/global"), null);
+  assert.deepEqual(targets, []);
+  await assert.rejects(fetchConfiguredProviderQuota(context, "deepseek"), /request-failed/);
+  await assert.rejects(fetchConfiguredProviderQuota(context, "moonshot-kimi"), /request-failed/);
+  assert.deepEqual(targets, ["https://api.deepseek.com", "https://api.moonshot.cn"]);
+});
+
+test("trusted workspaces keep their own opened directory overrides across projects", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-workspace-path-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const first = path.join(directory, "first");
+  const second = path.join(directory, "second");
+  const nested = path.join(first, "nested");
+  fs.mkdirSync(nested, { recursive: true });
+  fs.mkdirSync(second);
+  const folders = [first, second].map(fsPath => ({ uri: { fsPath } }));
+  assert.deepEqual(resolveStartupWorkspacePath({ inspect: () => ({ globalValue: directory, workspaceValue: second }) }, folders, true), { path: second });
+  assert.deepEqual(resolveStartupWorkspacePath({ inspect: () => ({ globalValue: directory, workspaceValue: "nested" }) }, folders, true), { path: fs.realpathSync(nested) });
+  assert.deepEqual(resolveStartupWorkspacePath({ inspect: () => ({ workspaceValue: second }) }, folders, false), { blocked: true });
+  assert.deepEqual(resolveStartupWorkspacePath({ inspect: () => ({ globalValue: directory, workspaceValue: "" }) }, folders, true), { path: first });
+  assert.deepEqual(resolveStartupWorkspacePath({ inspect: () => ({ globalValue: directory, workspaceValue: directory }) }, folders, true), { path: directory });
+  assert.deepEqual(resolveStartupWorkspacePath({ inspect: () => ({ globalValue: second, workspaceValue: directory }) }, folders, true), { blocked: true });
+  assert.deepEqual(resolveStartupWorkspacePath({ inspect: () => ({ globalValue: second }) }, undefined, true), { path: second });
+  assert.deepEqual(resolveStartupWorkspacePath({ inspect: () => ({}) }, undefined, true), { path: "" });
+});
+
+test("workspace paths reject escaping symlinks while retaining an explicitly opened root alias", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-workspace-links-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const root = path.join(directory, "root");
+  const nested = path.join(root, "nested");
+  const external = path.join(directory, "root-external");
+  const rootAlias = path.join(directory, "alias");
+  const nestedAlias = path.join(root, "nested-link");
+  const escape = path.join(root, "escape");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  fs.mkdirSync(nested, { recursive: true });
+  fs.mkdirSync(external);
+  fs.symlinkSync(root, rootAlias, linkType);
+  fs.symlinkSync(external, escape, linkType);
+  fs.symlinkSync(nested, nestedAlias, linkType);
+  fs.writeFileSync(path.join(root, "file.txt"), "fixture");
+  const resolve = (workspaceValue: string) => resolveStartupWorkspacePath({ inspect: () => ({ workspaceValue }) }, [{ uri: { fsPath: rootAlias } }], true);
+  assert.deepEqual(resolve(rootAlias), { path: rootAlias });
+  assert.deepEqual(resolve(nestedAlias), { path: fs.realpathSync(nested) });
+  for (const entry of [escape, external, "escape", "../root-external", "not-found", "file.txt"]) {
+    assert.deepEqual(resolve(entry), { blocked: true }, entry);
+  }
+});
+
+test("startup blocks an external project path without switching directories and offers User Settings", async () => {
+  const f = fixture();
+  const state = f.state as typeof f.state & { startZCodeInner: () => Promise<void>; workspacePath: string };
+  Object.assign(state.client, { clearTiming() {} });
+  const previous = workspace.workspaceFolders;
+  workspace.workspaceFolders = [{ uri: { fsPath: path.join(os.tmpdir(), "opened") } }];
+  setConfigInspection("workspacePath", { workspaceValue: path.join(os.tmpdir(), "not-opened") });
+  try {
+    await state.startZCodeInner();
+    assert.equal(state.workspacePath, "");
+    assert.ok(f.posted.some(message => message.type === "workspace_required" && message.pathBlocked === true));
+    assert.equal(f.posted.some(message => JSON.stringify(message).includes(os.homedir())), false);
+    f.handler({ type: "openWorkspacePathSettings" });
+    assert.equal(recoveryCalls.at(-1)?.command, "workbench.action.openGlobalSettings");
+  } finally {
+    workspace.workspaceFolders = previous;
+    setConfigInspection("workspacePath", undefined);
+  }
+});
+
+test("editing an invalid or unchanged workspace path leaves the active session connected", async t => {
+  const f = fixture();
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-workspace-restart-"));
+  const first = path.join(directory, "first");
+  const second = path.join(directory, "second");
+  fs.mkdirSync(first);
+  fs.mkdirSync(second);
+  const previous = workspace.workspaceFolders;
+  workspace.workspaceFolders = [first, second].map(fsPath => ({ uri: { fsPath } }));
+  t.after(() => {
+    workspace.workspaceFolders = previous;
+    setConfigInspection("workspacePath", undefined);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  Object.assign(f.provider, { workspacePath: first });
+  const restart = t.mock.method(f.provider, "restart", async () => {});
+  const warn = t.mock.method(testWindow, "showWarningMessage", async () => undefined);
+  setConfigInspection("workspacePath", { workspaceValue: directory });
+  await f.provider.applyWorkspacePathSetting();
+  assert.equal(warn.mock.callCount(), 1);
+  setConfigInspection("workspacePath", { workspaceValue: first });
+  await f.provider.applyWorkspacePathSetting();
+  assert.equal(restart.mock.callCount(), 0);
+  setConfigInspection("workspacePath", { workspaceValue: second });
+  await f.provider.applyWorkspacePathSetting();
+  assert.equal(restart.mock.callCount(), 1);
+});
+
+test("directory watch retries and dispose does not close an already closed watcher", () => {
+  const events: string[] = [];
+  let onError: (error: unknown) => void = () => {};
+  let exists = false;
+  const handle = createRetryingDirectoryWatch({
+    exists: () => exists,
+    watch: (report) => {
+      events.push("watch");
+      onError = report;
+      return { close() { events.push("close"); if (events.filter(item => item === "close").length > 1) throw new Error("closed twice"); } };
+    },
+    schedule: (run) => { events.push("retry"); return { cancel() { events.push("cancel"); void run; } }; },
+    log: () => events.push("log"),
+  });
+  assert.deepEqual(events, ["retry"]);
+  handle.dispose();
+  assert.deepEqual(events, ["retry", "cancel"]);
+  exists = true;
+  let failed = false;
+  const started = createRetryingDirectoryWatch({
+    exists: () => true,
+    watch: (report) => {
+      onError = report;
+      return { close() { if (failed) throw new Error("closed twice"); failed = true; } };
+    },
+    schedule: () => ({ cancel() {} }),
+    log: () => {},
+  });
+  onError(new Error("watch failed"));
+  started.dispose();
+  assert.equal(failed, true);
 });

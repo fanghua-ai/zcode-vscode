@@ -3,10 +3,12 @@ import assert from "node:assert/strict";
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
-import { type V2Provider, usesProjectTokens, tryPlanOAuth, fetchPlanQuota, readConfiguredProviderApiKey, readCredentialsWithRetry, readStoredPlanApiKeyWithRetry, readV2ConfigWithRetry, resolveApiKey } from "./credentials";
+import { createStartupStartPlanCheck, type V2Provider, usesProjectTokens, usesLegacyPlanKeys, tryPlanOAuth, fetchPlanQuota, readStartPlanAuth, readStartPlanAccess, readConfiguredProviderApiKey, readCredentialsWithRetry, readStoredPlanApiKeyWithRetry, readV2ConfigWithRetry, resolveApiKey, pickOrgAndProject, planAuthErrorDetails } from "./credentials";
 import { readDesktopJsonWithRetry } from "./desktopJson";
-import { mergeDesktopApiProviders, syncCliConfig, resolveProviderRequestAuth, resolveRuntime, resolveRuntimeForSession } from "./desktop";
+import { createStartupPlanChecks, isSessionModelAvailable, mergeDesktopApiProviders, syncCliConfig, resolveProviderRequestAuth, resolveRuntime, resolveRuntimeForSession } from "./desktop";
 import { ZCodeClient } from "./zcodeClient";
+import { ZCodeViewProvider } from "./extension";
+import type { ExtensionContext } from "vscode";
 
 const os = require("os") as typeof import("os");
 const writableFs = require("fs") as typeof import("fs");
@@ -367,7 +369,7 @@ for (const transient of [true, false]) {
     t.after(() => { https.get = get; });
     const request = resolveApiKey("bigmodel","TEST-TOKEN",{organizationId:"test-org",projectId:"test-project"});
     if (transient) { assert.equal(await request,"TEST-KEY.TEST-SECRET"); assert.equal(calls,3); }
-    else { await assert.rejects(request,/Failed to list API keys/); assert.equal(calls,1); }
+    else { await assert.rejects(request,/list_keys: rejected/); assert.equal(calls,1); }
   });
 }
 
@@ -378,21 +380,24 @@ function mockPlanQuotaApi(t: TestContext, issueToken?: () => unknown, listedKeys
   const originalRequest = https.request;
   const requests: Array<{ method: string; host: string; path: string; headers: Record<string, string>; body?: string }> = [];
   let holdRequest: ((method: string, requestPath: string, headers: Record<string, string>) => Promise<void>) | undefined;
+  let overrideResponse: ((requestPath: string, payload: unknown) => { payload: unknown; status?: number }) | undefined;
   const respond = (method: string, host: string, requestPath: string, headers: Record<string, string>, body: string, callback: (response: unknown) => void) => {
     requests.push({ method, host, path: requestPath, headers, ...(body ? { body } : {}) });
     let payload: unknown;
-    if (requestPath === "/api/auth/z/login") {
-      payload = { code: 200, data: { access_token: "TEST-ZAI-BIZ-TOKEN" } };
-    } else if (requestPath === "/api/biz/customer/getCustomerInfo") {
+    if (requestPath === "/api/biz/customer/getCustomerInfo") {
       payload = { code: 200, data: { organizations: [{ organizationId: "org-current", projects: [{ projectId: "project-current" }] }] } };
+    } else if (requestPath.startsWith("/api/v1/zcode-plan/billing/balance")) {
+      payload = { code: 0, data: { plans: [], balances: [] } };
+    } else if (requestPath === "/api/biz/subscription/list") {
+      payload = { code: 200, data: [{ productName: "Coding Plan", status: "VALID", inCurrentPeriod: true }] };
     } else if (requestPath.endsWith("/api_keys")) {
       const isTeam = headers["bigmodel-organization"] === "org-current";
       payload = { code: 200, data: [{ name: isTeam ? "zcode-team-api-key" : "zcode-api-key", keyType: isTeam ? 2 : 1, apiKey: isTeam ? "TEST-TEAM-KEY-ID" : "TEST-PERSONAL-KEY-ID" }] };
       if (listedKeys) payload = { code: 200, data: method === "GET" ? listedKeys : {
         ...JSON.parse(body), apiKey: "TEST-CREATED-KEY-ID",
       } };
-    } else if (requestPath.endsWith("/access_tokens") && issueToken) {
-      payload = issueToken();
+    } else if (requestPath.endsWith("/access_tokens")) {
+      payload = issueToken?.() ?? { code: 200, data: { accessToken: "TEST-PAT", tokenType: "Bearer", expiresIn: 600, expiresAt: Date.now() / 1000 + 600 } };
     } else if (requestPath.includes("/copy/")) {
       payload = { code: 200, data: { secretKey: "TEST-ONLY-SECRET" } };
     } else if (requestPath.startsWith("/api/monitor/usage/quota/limit")) {
@@ -403,9 +408,11 @@ function mockPlanQuotaApi(t: TestContext, issueToken?: () => unknown, listedKeys
     } else {
       throw new Error(`Unexpected simulated plan request: ${method} ${host}${requestPath}`);
     }
+    const override = overrideResponse?.(requestPath, payload);
     const response = new EventEmitter();
+    Object.assign(response, { statusCode: override?.status ?? 200, complete: true, destroy() {} });
     callback(response);
-    response.emit("data", JSON.stringify(payload));
+    response.emit("data", JSON.stringify(override?.payload ?? payload));
     response.emit("end");
   };
   https.get = ((input: string | URL, options: { headers?: Record<string, string> }, callback: (response: unknown) => void) => {
@@ -437,7 +444,8 @@ function mockPlanQuotaApi(t: TestContext, issueToken?: () => unknown, listedKeys
   };
   https.request = post as unknown as typeof https.request;
   t.after(() => { https.get = originalGet; https.request = originalRequest; });
-  return { requests, hold(next: typeof holdRequest) { holdRequest = next; } };
+  return { requests, hold(next: typeof holdRequest) { holdRequest = next; },
+    respond(next: typeof overrideResponse) { overrideResponse = next; } };
 }
 
 for (const appVersion of ["3.14.4", "3.16.2"]) {
@@ -603,21 +611,19 @@ for (const family of ["bigmodel", "zai"] as const) {
 }
 
 for (const family of ["bigmodel", "zai"] as const) {
-  test(`${family} Start Plan OAuth fallback shares exchanges but a newly stored key takes precedence`, async t => {
+  test(`${family} Start Plan never falls back to OAuth personal API key exchange`, async t => {
     const dir = fixture(t), file = path.join(dir, "credentials.json");
     const credentials = { [`oauth:${family}:access_token`]: "TEST-OAUTH" };
     fs.writeFileSync(file, JSON.stringify(credentials));
     const planApi = mockPlanQuotaApi(t); const { requests } = planApi;
     const providerId = `account:${family}-start-plan`;
     const resolve = () => resolveProviderRequestAuth(providerId, "3.16.2");
-    const [first, concurrent] = await Promise.all([resolve(), resolve()]);
-    assert.ok(first?.apiKey);
-    assert.equal(concurrent?.apiKey, first.apiKey);
-    assert.equal(requests.filter(r => r.path.endsWith("/api_keys")).length, 1);
+    assert.equal(await resolve(), null);
+    assert.equal(requests.length, 0);
     fs.writeFileSync(file, JSON.stringify({ ...credentials,
       [`account-provider:coding-plan:${providerId}:account:test:api-key`]: "TEST-STORED-KEY" }));
     assert.equal((await resolve())?.apiKey, "TEST-STORED-KEY", "cached OAuth must not hide a new desktop key");
-    assert.equal(requests.filter(r => r.path.endsWith("/api_keys")).length, 1);
+    assert.equal(requests.length, 0);
   });
 }
 
@@ -625,10 +631,11 @@ for (const family of ["bigmodel", "zai"] as const) {
   for (const kind of ["individual-coding-plan", "team-coding-plan"] as const) {
     test(`${family} ${kind} quota uses the selected OAuth account and scope`, async t => {
       const dir = fixture(t);
-      fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ [`oauth:${family}:access_token`]: `TEST-${family.toUpperCase()}-OAUTH` }));
+      const storedLogin = family === "zai" ? "TEST-ZAI-DESKTOP-BUSINESS" : "TEST-BIGMODEL-OAUTH";
+      fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ [`oauth:${family}:access_token`]: storedLogin }));
       const planApi = mockPlanQuotaApi(t); const { requests } = planApi;
       const team = kind === "team-coding-plan" ? { organizationId: "org-current", projectId: "project-current" } : undefined;
-      const quota = await fetchPlanQuota({ family, kind, ...(team ? { team } : {}) });
+      const quota = await fetchPlanQuota({ family, kind, ...(team ? { team } : {}) }, "3.14.4");
 
       assert.deepEqual(quota.map(row => [row.label, row.remainingPercent, row.remainingCount]), [
         ["5 小时", 75, 75000], ["每周", 60, 60000],
@@ -642,7 +649,7 @@ for (const family of ["bigmodel", "zai"] as const) {
       const customerRequest = requests.find(request => request.path === "/api/biz/customer/getCustomerInfo");
       const keyListRequest = requests.find(request => request.path.endsWith("/api_keys"));
       assert.ok(keyListRequest, "selected account and project key were not resolved");
-      const businessToken = family === "zai" ? "Bearer TEST-ZAI-BIZ-TOKEN" : "TEST-BIGMODEL-OAUTH";
+      const businessToken = family === "zai" ? `Bearer ${storedLogin}` : storedLogin;
       assert.equal(keyListRequest.headers.Authorization, businessToken);
       if (kind === "team-coding-plan") {
         assert.equal(customerRequest, undefined, "team scope must use the desktop-selected project directly");
@@ -655,22 +662,513 @@ for (const family of ["bigmodel", "zai"] as const) {
         assert.equal(customerRequest.headers.Authorization, businessToken);
         assert.equal(quotaRequest.headers["bigmodel-organization"], undefined);
       }
-      if (family === "zai") {
-        const exchange = requests.find(request => request.path === "/api/auth/z/login");
-        assert.ok(exchange, "Z.ai OAuth token exchange missing");
-        assert.equal(exchange.host, "api.z.ai");
-        assert.equal(JSON.parse(exchange.body ?? "{}").token, "TEST-ZAI-OAUTH");
-      } else {
-        assert.equal(requests.some(request => request.path === "/api/auth/z/login"), false);
+      assert.equal(requests.some(request => request.path === "/api/auth/z/login"), false,
+        "Desktop credentials must never be exchanged as raw OAuth tokens");
+    });
+  }
+}
+
+for (const failure of ["no-entitlement", "expired", "pending", "other-account", "no-jwt", "http-error"] as const) {
+  test(`Start Plan ${failure} does not reuse personal keys or silently select paid API`, async t => {
+    const dir = fixture(t);
+    fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+      "oauth:active_provider": failure === "other-account" ? "zai" : "bigmodel",
+      "oauth:bigmodel:access_token": "TEST-OAUTH", ...(failure === "no-jwt" ? {} : { zcodejwttoken: "TEST-START-JWT" }),
+    }));
+    fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: "bigmodel",
+      providerFamilyConnectionSelections: { bigmodel: { kind: "start-plan" } },
+    }));
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+      "builtin:bigmodel-start-plan": { kind: "anthropic", models: { "GLM-5.3-Flash": {} } },
+      paid: { kind: "anthropic", options: { apiKey: "TEST-PAID-KEY" }, models: { paid: {} } },
+    } }));
+    const api = mockPlanQuotaApi(t);
+    api.respond((requestPath, payload) => requestPath.includes("billing/balance") ? {
+      status: failure === "http-error" ? 403 : 200,
+      payload: { code: 0, data: { server_time: 2000000000,
+        plans: failure === "no-entitlement" ? [] : [{ plan_id: "zcode-v3-start-plan", status: "active",
+          ...(failure === "expired" ? { ends_at: 1900000000 } : {}),
+          ...(failure === "pending" ? { entitlements: [{ effective_at: 2100000000 }] } : {}),
+        }], balances: [],
+      } },
+    } : { payload });
+    const resolved = await resolveRuntime({ appVersion: "3.17.2" });
+    assert.equal(resolved.ok, false);
+    assert.equal(resolved.accountPlanUnavailable, true);
+    assert.equal(resolved.planUnavailable, ["no-entitlement", "expired", "pending"].includes(failure));
+    assert.deepEqual(resolved.picker.map(({ providerId, access }) => [providerId, access]), [["paid", "api-key"]]);
+    assert.equal(api.requests.some(request => request.path.includes("api_keys") || request.path.includes("subscription/list")), false);
+    if (failure === "other-account" || failure === "no-jwt") assert.equal(api.requests.length, 0);
+    const model = {providerId: "builtin:bigmodel-start-plan", modelId: "GLM-5.3-Flash"};
+    assert.equal(await resolveRuntimeForSession(model, "3.17.2"), resolved.planUnavailable ? false : null);
+
+  });
+}
+
+for (const selection of [undefined, "individual-coding-plan", "team-coding-plan"] as const) {
+  test(`${selection ?? "missing"} selection preserves available personal/team Coding Plan`, async t => {
+    const dir = fixture(t);
+    fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ "oauth:active_provider": "bigmodel",
+      "oauth:bigmodel:access_token": "TEST-OAUTH", zcodejwttoken: "TEST-START-JWT" }));
+    fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: "bigmodel",
+      ...(selection ? { providerFamilyConnectionSelections: { bigmodel: { kind: selection,
+        ...(selection === "team-coding-plan" ? { organizationId: "org-current", projectId: "project-current" } : {}),
+      } } } : {}),
+    }));
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+      "builtin:bigmodel-coding-plan": { kind: "anthropic", models: { "GLM-5.3": {} } },
+    } }));
+    const api = mockPlanQuotaApi(t);
+    const resolved = await resolveRuntime({ appVersion: "3.14.4" });
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.runtime?.providerId, "builtin:bigmodel-coding-plan");
+    assert.equal(resolved.runtime?.apiKey, selection === "team-coding-plan" ? "TEST-TEAM-KEY-ID.TEST-ONLY-SECRET" : "TEST-PERSONAL-KEY-ID.TEST-ONLY-SECRET");
+    if (selection === "team-coding-plan") assert.equal(api.requests.some(request => request.path.includes("billing/balance")), false);
+  });
+}
+
+for (const family of ["bigmodel", "zai"] as const) {
+  for (const appVersion of ["3.14.4", "3.17.1"]) {
+    test(`${family} ${appVersion} keeps personal Coding Plan when the entitlement service is inconclusive`, async t => {
+      const dir = fixture(t);
+      fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+        "oauth:active_provider": family, [`oauth:${family}:access_token`]: "TEST-DESKTOP-TOKEN",
+        zcodejwttoken: "TEST-START-JWT",
+      }));
+      fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: family,
+        providerFamilyConnectionSelections: { [family]: { kind: "individual-coding-plan" } },
+      }));
+      const providerId = `builtin:${family}-coding-plan`;
+      fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+        [providerId]: { kind: "anthropic", models: { "GLM-5.3": {} } },
+      } }));
+      const api = mockPlanQuotaApi(t);
+      for (const response of [
+        { status: 503, payload: {} },
+        { status: 200, payload: { code: 500 } },
+        { status: 200, payload: { code: 200, data: [{ productName: "Coding Plan", status: "VALID" }] } },
+      ]) {
+        api.respond((requestPath, payload) => requestPath.endsWith("/subscription/list") ? response : { payload });
+        const resolved = await resolveRuntime({ appVersion });
+        assert.equal(resolved.ok, true);
+        assert.equal(resolved.runtime?.providerId, providerId);
+        assert.ok(resolved.runtime?.apiKey && resolved.runtime.apiKey !== "TEST-START-JWT");
       }
+      assert.ok(api.requests.some(request => request.path.endsWith("/subscription/list")));
+      assert.equal(api.requests.some(request => request.path.includes("billing/balance")), false);
     });
   }
 }
 
 for (const family of ["bigmodel", "zai"] as const) {
+  for (const appVersion of ["3.14.4", "3.17.1"]) {
+    test(`${family} ${appVersion} keeps personal Coding Plan when both plans are available and no choice was saved`, async t => {
+      const dir = fixture(t);
+      fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+        "oauth:active_provider": family, [`oauth:${family}:access_token`]: "TEST-DESKTOP-TOKEN",
+        zcodejwttoken: "TEST-START-JWT",
+      }));
+      fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: family }));
+      const providerId = `builtin:${family}-coding-plan`;
+      fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+        [providerId]: { kind: "anthropic", models: { "GLM-5.3": {} } },
+      } }));
+      const api = mockPlanQuotaApi(t);
+      api.respond((requestPath, payload) => ({ payload: requestPath.includes("billing/balance") ? {
+        code: 0, data: {
+          plans: [{ user_plan_id: "start", plan_id: "zcode-start-plan", status: "active" }],
+          balances: [{ user_plan_id: "start", capabilities: ["model:GLM-5.3"] }],
+        },
+      } : payload }));
+      const resolved = await resolveRuntime({ appVersion });
+      assert.equal(resolved.runtime?.providerId, providerId);
+      assert.equal(api.requests.some(request => request.path.includes("billing/balance")), false);
+      api.respond((requestPath, payload) => requestPath.endsWith("getCustomerInfo")
+        ? { status: 503, payload: {} } : { payload });
+      // Use a different account token to exercise a fresh exchange.
+      fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+        "oauth:active_provider": family, [`oauth:${family}:access_token`]: "TEST-SECOND-DESKTOP-TOKEN",
+        zcodejwttoken: "TEST-START-JWT",
+      }));
+      const failed = await resolveRuntime({ appVersion });
+      assert.equal(failed.ok, false);
+      assert.equal(api.requests.some(request => request.path.includes("billing/balance")), false);
+    });
+  }
+}
+
+for (const change of ["switch", "sign-out", "expired request"] as const) {
+  test(`Start Plan discards an in-flight balance after ${change}`, async t => {
+    const file = path.join(fixture(t), "credentials.json");
+    const save = (jwt?: string) => fs.writeFileSync(file, JSON.stringify(
+      jwt ? { "oauth:active_provider": "bigmodel", zcodejwttoken: jwt } : {}));
+    save("TEST-OLD-JWT");
+    const api = mockPlanQuotaApi(t);
+    api.hold(async (_method, _path, headers) => {
+      if (headers.Authorization === "Bearer TEST-OLD-JWT") {
+        save(change === "sign-out" ? undefined : "TEST-NEW-JWT");
+      }
+    });
+    api.respond(() => {
+      const old = api.requests.at(-1)?.headers.Authorization === "Bearer TEST-OLD-JWT";
+      if (old && change === "expired request") return { status: 401, payload: {} };
+      return { payload: { code: 0, data: {
+        plans: [{ user_plan_id: "start", plan_id: "zcode-start-plan", status: "active" }],
+        balances: [{ user_plan_id: "start", capabilities: [old ? "model:GLM-5.3" : "model:GLM-5.3-Flash"] }],
+      } } };
+    });
+    const access = await readStartPlanAccess("bigmodel", "3.17.2");
+    if (change === "sign-out") {
+      assert.equal(access, null);
+      assert.equal(api.requests.length, 1);
+    } else {
+      assert.equal(access?.auth.apiKey, "TEST-NEW-JWT");
+      assert.deepEqual(access?.models, ["GLM-5.3-Flash"]);
+      assert.deepEqual(api.requests.map(request => request.headers.Authorization), ["Bearer TEST-OLD-JWT", "Bearer TEST-NEW-JWT"]);
+    }
+  });
+}
+
+test("Start model names use desktop canonical IDs, deduplicate case-insensitively and preserve unknown spelling", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ "oauth:active_provider": "bigmodel", zcodejwttoken: "TEST-START-JWT" }));
+  const api = mockPlanQuotaApi(t);
+  api.respond(() => ({ payload: { code: 0, data: {
+    plans: [{ user_plan_id: "start", plan_id: "zcode-v3-start-plan", status: "active" }],
+    balances: [
+      { user_plan_id: "start", capabilities: ["model:glm-5.3-flash", "model:GLM-5.3-Flash", "model:gLm-4.7-fLaShX", "model:glm-Next-Preview"] },
+      { user_plan_id: "start", show_name: "GLM-5.3-FLASH" },
+      { user_plan_id: "start", capabilities: ["model:GLM-NEXT-PREVIEW", "model:CustomMODEL", "model:custommodel"] },
+      { user_plan_id: "start", show_name: "UnKnown-Display-Name" },
+    ],
+  } } }));
+  assert.deepEqual((await readStartPlanAccess("bigmodel"))?.models,
+    ["GLM-5.3-Flash", "GLM-4.7-FlashX", "glm-Next-Preview", "CustomMODEL", "UnKnown-Display-Name"]);
+});
+
+test("Start Plan request headers use the current desktop login and stop after sign-out", async t => {
+  const file = path.join(fixture(t), "credentials.json");
+  const save = (jwt?: string) => fs.writeFileSync(file, JSON.stringify(
+    jwt ? { "oauth:active_provider": "bigmodel", zcodejwttoken: jwt } : {}));
+  const providerId = "account:bigmodel-start-plan";
+  const client = new ZCodeClient({ binaryPath: "/unused", workspacePath: "/test", onEvent: () => {},
+    runtime: { providerId, providerName: "Start Plan", modelId: "GLM-5.3", models: {},
+      kind: "anthropic", baseURL: "https://example.invalid", apiKey: "TEST-STARTUP-JWT", source: "desktop-personal-oauth" },
+  });
+  t.after(() => client.dispose());
+  const replies: Array<{ result: { headersApplied: boolean; requestAuth?: { apiKey: string } } }> = [];
+  const state = client as unknown as {
+    write: (reply: (typeof replies)[number]) => void;
+    handleProviderRuntimeHeaders: (id: number, params: unknown) => Promise<void>;
+  };
+  state.write = reply => replies.push(reply);
+  save("TEST-ROTATED-JWT");
+  await state.handleProviderRuntimeHeaders(1, { providerId });
+  save();
+  await state.handleProviderRuntimeHeaders(2, { providerId });
+  assert.deepEqual(replies.map(reply => [reply.result.headersApplied, reply.result.requestAuth?.apiKey]),
+    [[true, "TEST-ROTATED-JWT"], [false, undefined]]);
+});
+
+test("missing selection with no personal entitlement and no Start credential requires login", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ "oauth:bigmodel:access_token": "TEST-OAUTH" }));
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: "bigmodel" }));
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+    "builtin:bigmodel-coding-plan": { kind: "anthropic", models: { "GLM-5.3": {} } },
+    paid: { kind: "anthropic", options: { apiKey: "TEST-PAID-KEY" }, models: { paid: {} } },
+  } }));
+  const api = mockPlanQuotaApi(t);
+  api.respond((requestPath, payload) => ({ payload: requestPath.includes("subscription/list") ? { code: 200, data: [] } : payload }));
+  const resolved = await resolveRuntime();
+  assert.equal(resolved.ok, false);
+  assert.equal(resolved.accountPlanUnavailable, true);
+  assert.equal(resolved.planUnavailable, false, "missing Start credentials cannot confirm Start entitlement");
+});
+
+for (const selection of ["desktop selection", "old CLI default"] as const) {
+  test(`an expired account with a ${selection} offers only models backed by API keys`, async t => {
+    const dir = fixture(t);
+    const personal = "account:bigmodel-individual-coding-plan";
+    fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+      "oauth:active_provider": "bigmodel", "oauth:bigmodel:access_token": "TEST-OAUTH", zcodejwttoken: "TEST-JWT",
+    }));
+    fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+      providerFamilyDomain: "bigmodel",
+      ...(selection === "desktop selection" ? { providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } } } : {}),
+    }));
+    const builtin = path.join(dir, "runtime/provider/test/zcode-builtin.json");
+    fs.mkdirSync(path.dirname(builtin), { recursive: true });
+    fs.writeFileSync(builtin, JSON.stringify({ config: { providerConfigRules: { providerRules: [
+      { providerId: personal, providerName: "BigModel Individual Coding Plan",
+        config: { builtinModelIds: ["GLM-5.3", "GLM-5.3-Flash"] } },
+    ] } } }));
+    const cli = path.join(path.dirname(dir), "cli/config.json");
+    fs.mkdirSync(path.dirname(cli), { recursive: true });
+    fs.writeFileSync(cli, JSON.stringify({ model: `${personal}/GLM-5.3` }));
+    fs.writeFileSync(path.join(dir, "provider_config.json"), JSON.stringify({ config: { providerConfigRules: { providerRules: [
+      { providerId: "deepseek", providerName: "DeepSeek", config: {
+        access: { type: "api-key", apiKey: "TEST-DEEPSEEK" },
+        api: { type: "openai-chat-completions", baseUrl: "https://deepseek.example.test" },
+        modelOrder: ["deepseek-flash", "deepseek-v4-pro"],
+      } },
+      { providerId: "another", providerName: "Another", config: {
+        access: { type: "api-key", apiKey: "TEST-ANOTHER" },
+        api: { type: "anthropic-messages", baseUrl: "https://another.example.test" },
+        modelOrder: ["another-model"],
+      } },
+    ] } } }));
+    const api = mockPlanQuotaApi(t);
+    api.respond((requestPath, payload) => ({
+      payload: requestPath === "/api/biz/subscription/list" ? { code: 200, data: [] }
+        : requestPath.includes("billing/balance") ? { code: 0, data: {
+          server_time: 2000000000, plans: [{ plan_id: "zcode-v3-start-plan", status: "active", ends_at: 1900000000 }], balances: [],
+        } } : payload,
+    }));
+    const appVersion = "3.18.2";
+    const result = await resolveRuntime({ appVersion });
+    assert.equal(result.ok, false);
+    assert.equal(result.planUnavailable, true);
+    assert.ok(api.requests.some(request => request.path.includes("billing/balance")));
+    assert.deepEqual(result.picker.map(({ providerId, modelId, access }) => [providerId, modelId, access]), [
+      ["deepseek", "deepseek-flash", "api-key"], ["deepseek", "deepseek-v4-pro", "api-key"], ["another", "another-model", "api-key"],
+    ]);
+    assert.doesNotMatch(JSON.stringify(result.picker), /TEST-(?:DEEPSEEK|ANOTHER)/);
+
+    // Keep the window open with the login from before expiry. Neither a
+    // stale menu selection nor New Chat may reach the corresponding RPC.
+    const current = { providerId: "deepseek", modelId: "deepseek-flash" };
+    const calls: string[] = [];
+    const posted: Array<{type: string; planUnavailable?: boolean; picker?: unknown[]}> = [];
+    const provider = new ZCodeViewProvider({ subscriptions: [], workspaceState: {get() {}},
+      globalState: {get() {}} } as unknown as ExtensionContext);
+    const client = {
+      currentSessionId: "sess_existing", isGenerating: () => false, confirmedModel: () => current,
+      prepareViewChange: async () => {}, endViewChange() {}, setModel: async () => { calls.push("switch"); },
+      newSession: async () => { calls.push("create"); },
+    };
+    Object.assign(provider, { client, desktopAppVersion: appVersion, currentModel: current,
+      runtime: { providerId: personal, modelId: "GLM-5.3", source: "desktop-personal-oauth" },
+      post: (msg: typeof posted[number]) => posted.push(msg), pushModels: async () => {}, pushSessionState: async () => {} });
+    await (provider as unknown as {selectModel(id: string, model: string): Promise<void>}).selectModel(personal, "GLM-5.3");
+    await provider.newSession();
+    assert.equal(calls.length, 0);
+    assert.equal(posted.some(msg => msg.type === "view_reset"), false);
+    const setup = posted.find(msg => msg.type === "setup");
+    assert.equal(setup?.planUnavailable, true);
+    assert.deepEqual(setup?.picker, result.picker);
+
+
+    api.requests.length = 0;
+    const picked = await resolveRuntime({
+      appVersion, strictPreferredProvider: true, preferredProviderId: "deepseek", preferredModelId: "deepseek-v4-pro",
+    });
+    assert.equal(picked.runtime?.modelId, "deepseek-v4-pro");
+    assert.equal(picked.runtime?.apiKey, "TEST-DEEPSEEK");
+    assert.equal(api.requests.length, 0);
+
+    // After explicit recovery, subsequent chats must validate that same key;
+    // removing it must not silently choose the other metered provider.
+    const recoveryModel = { providerId: "deepseek", modelId: "deepseek-v4-pro" };
+    Object.assign(provider, { recoveryModel, runtime: picked.runtime });
+    Object.assign(client, { setDefaultRuntime() {}, currentSessionId: null,
+      newSession: async (defaults: {model?: unknown}, required: unknown) => {
+        assert.deepEqual(defaults.model, recoveryModel);
+        assert.deepEqual(required, recoveryModel);
+        calls.push("create with chosen key");
+      } });
+    await provider.newSession();
+    const providerFile = path.join(dir, "provider_config.json");
+    const originalProviders = fs.readFileSync(providerFile);
+    fs.writeFileSync(providerFile, JSON.stringify({config:{providerConfigRules:{providerRules:[]}}}));
+    await provider.newSession();
+    assert.deepEqual(calls, ["create with chosen key"]);
+    assert.equal(posted.filter(msg => msg.type === "setup").length, 2);
+
+    fs.writeFileSync(providerFile, originalProviders);
+    Object.assign(provider, { recoveryModel });
+    Object.assign(client, { currentSessionId: "NEW", dispose() { calls.push("dispose"); },
+      newSession: async () => { throw new Error("Backend rejected the recovered model"); } });
+    posted.length = 0;
+    await provider.newSession();
+    assert.equal(calls.at(-1), "dispose");
+    assert.equal(posted.some(msg => msg.type === "session_ready"), false);
+    assert.deepEqual(posted.find(msg => msg.type === "setup")?.picker, result.picker);
+  });
+}
+
+for (const family of ["bigmodel", "zai"] as const) {
+  for (const selection of [undefined, "start-plan", "individual-coding-plan"] as const) {
+    test(`${family} Start-only account resolves ${selection ?? "missing"} selection to JWT and entitled models`, async t => {
+      const dir = fixture(t);
+      fs.writeFileSync(path.join(dir, "telemetry-state.json"), JSON.stringify({ deviceMid: "a383f8b6-2933-48c1-b7da-b3e7faf51a51" }));
+      fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+        "oauth:active_provider": family, [`oauth:${family}:access_token`]: "TEST-OAUTH", zcodejwttoken: "TEST-START-JWT",
+      }));
+      fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: family,
+        ...(selection ? { providerFamilyConnectionSelections: { [family]: { kind: selection } } } : {}),
+      }));
+      fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+        [`builtin:${family}-coding-plan`]: { kind: "anthropic", models: { "GLM-5.3": {} } },
+        [`builtin:${family}-start-plan`]: { kind: "anthropic", options: { baseURL: "https://wrong.example.test" }, models: { "GLM-5.3": {} } },
+        paid: { kind: "anthropic", options: { apiKey: "TEST-PAID-KEY" }, models: { paid: {} } },
+      } }));
+      const api = mockPlanQuotaApi(t);
+      api.respond((requestPath, payload) => ({ payload: requestPath.startsWith("/api/v1/zcode-plan/billing/balance") ? {
+        code: "0", data: { server_time: 2000000000,
+          plans: [{ user_plan_id: "start", plan_id: "zcode-v3-start-plan", status: "active" }],
+          balances: [{ user_plan_id: "start", show_name: "套餐额度", capabilities: ["model:glm-5.3-flash"], total_units: 100, remaining_units: 80 }],
+        },
+      } : requestPath === "/api/biz/subscription/list" ? { code: 200, data: [] } : payload }));
+      const resolved = await resolveRuntime({ appVersion: "3.17.2" });
+      assert.equal(resolved.ok, true);
+      assert.equal(resolved.runtime?.providerId, `builtin:${family}-start-plan`);
+      assert.equal(resolved.runtime?.apiKey, "TEST-START-JWT");
+      assert.equal(resolved.runtime?.baseURL, "https://zcode.z.ai/api/v1/zcode-plan/anthropic");
+      assert.equal(resolved.runtime?.modelId, "GLM-5.3-Flash");
+      assert.deepEqual(Object.keys(resolved.runtime?.models ?? {}), ["GLM-5.3-Flash"]);
+      assert.ok(resolved.picker.some(model => model.providerId === `builtin:${family}-start-plan` && model.modelId === "GLM-5.3-Flash"));
+      const rulesDir = path.join(dir, "runtime/provider/test"); fs.mkdirSync(rulesDir, { recursive: true });
+      fs.writeFileSync(path.join(rulesDir, "zcode-builtin.json"), JSON.stringify({ config: { providerConfigRules: { providerRules:
+        ["individual-coding-plan", "start-plan"].map(kind => ({ providerId: `account:${family}-${kind}`, config: {
+          access: { type: "zhipu-account", mode: kind, accountType: family }, builtinModelIds: ["GLM-5.3"],
+        } })),
+      } } }));
+      const client = new ZCodeClient({ binaryPath: "/unused", workspacePath: "/test", pendingLogin: Promise.resolve(resolved), onEvent: () => {} });
+      const internal = client as unknown as { syncAccountProviders: () => Promise<void>; sendRequest: (method: string, payload: unknown) => Promise<void> };
+      let sync: { states: Record<string, { entitled: boolean }>; providers: Record<string, { builtinModelIds: string[] }> } | undefined;
+      internal.sendRequest = async (_method, payload) => { sync = payload as typeof sync; };
+      await internal.syncAccountProviders(); client.dispose();
+      assert.equal(sync?.states[`account:${family}-start-plan`].entitled, true);
+      assert.equal(sync?.states[`account:${family}-individual-coding-plan`].entitled, false);
+      assert.deepEqual(sync?.providers[`account:${family}-start-plan`].builtinModelIds, ["GLM-5.3-Flash"]);
+      assert.equal((await resolveProviderRequestAuth(`account:${family}-start-plan`, "3.17.2"))?.apiKey, "TEST-START-JWT");
+      const quota = await fetchPlanQuota({ family, kind: "start-plan" }, "3.17.2");
+      assert.equal(quota[0]?.remainingPercent, 80);
+      const balanceRequest = api.requests.find(request => request.path.includes("billing/balance"));
+      assert.equal(balanceRequest?.headers.Authorization, "Bearer TEST-START-JWT");
+      assert.equal(balanceRequest?.headers["X-Device-Mid"], "a383f8b6-2933-48c1-b7da-b3e7faf51a51");
+      assert.equal(balanceRequest?.headers["X-ZCode-App-Version"], "3.17.2");
+      assert.match(balanceRequest?.path ?? "", /app_version=3.17.2/);
+      if (selection === "start-plan") assert.equal(api.requests.some(request => request.path.includes("/api_keys")), false,
+        "An explicit Start Plan selection must not exchange personal/team keys");
+      const savedPersonal = await resolveRuntime({ appVersion: "3.17.2",
+        preferredProviderId: `builtin:${family}-coding-plan`, preferredModelId: "GLM-5.3" });
+      assert.equal(savedPersonal.runtime?.providerId, `builtin:${family}-start-plan`, "stale new-session personal defaults must not hide Start Plan");
+      assert.equal(await resolveRuntimeForSession({ providerId: `builtin:${family}-coding-plan`, modelId: "GLM-5.3" }, "3.17.2"), false,
+        "confirmed absence of a personal plan must block that model without substituting Start Plan");
+      const restored = await resolveRuntimeForSession({ providerId: `account:${family}-start-plan`, modelId: "GLM-5.3-Flash" }, "3.17.2");
+      assert.ok(restored, "lowercase balance capability must allow restoring a saved canonical model");
+      assert.equal(restored.modelId, "GLM-5.3-Flash");
+      assert.equal(await resolveRuntimeForSession({ providerId: `account:${family}-start-plan`, modelId: "GLM-5.3" }, "3.17.2"), false,
+        "a model absent from the confirmed Start entitlement list must be unavailable");
+
+      api.respond((p, payload) => p.includes("billing/balance") ? { status: 503, payload: {} }
+        : { payload: p.includes("subscription/list") ? { code: 200, data: [] } : payload });
+      for (const preferredProviderId of [undefined, `builtin:${family}-coding-plan`]) {
+        const retry = await resolveRuntime({ appVersion: "3.17.2", preferredProviderId });
+        assert.equal(retry.ok, false);
+        assert.equal(retry.planUnavailable, false);
+        assert.equal(retry.failedStartPlanFamily, family);
+      }
+
+      const calls: string[] = [];
+      const provider = new ZCodeViewProvider({ subscriptions: [], globalState: {get() {}},
+        workspaceState: {get() {}} } as unknown as ExtensionContext);
+      Object.assign(provider, { runtime: resolved.runtime, desktopAppVersion: "3.17.2", pushSessionState: async () => {},
+        client: { prepareViewChange: async () => {}, endViewChange() {}, setDefaultRuntime(runtime: unknown) {
+          assert.equal(runtime, resolved.runtime);
+        }, newSession: async () => { calls.push("create"); } },
+        post: (msg: {type: string}) => { if (msg.type === "setup") calls.push("setup"); } });
+      await provider.newSession();
+      fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+        "oauth:active_provider": family, [`oauth:${family}:access_token`]: "TEST-OAUTH", zcodejwttoken: "OTHER-START-JWT",
+      }));
+      await provider.newSession();
+      assert.deepEqual(calls, ["create", "setup"], "only the previously verified Start login may continue after 503");
+    });
+  }
+  for (const scenario of ["balance offline", "model replaced", "replacement rejected"] as const) {
+    test(`${family} new Start chat through first send: ${scenario}`, async t => {
+      const dir = fixture(t);
+      fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+        "oauth:active_provider": family, zcodejwttoken: "TEST-START-JWT",
+      }));
+      fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: family,
+        providerFamilyConnectionSelections: { [family]: { kind: "start-plan" } },
+      }));
+      const api = mockPlanQuotaApi(t);
+      const original = { providerId: `account:${family}-start-plan`, modelId: "GLM-5.3-Flash" };
+      const replacement = { ...original, modelId: "GLM-5.3" };
+      let entitledModel = original.modelId;
+      let offline = false;
+      api.respond((p, payload) => {
+        if (!p.includes("billing/balance")) return { payload };
+        if (offline) return { status: 503, payload: {} };
+        return { payload: { code: 0, data: {
+          plans: [{ user_plan_id: "start", plan_id: "zcode-v3-start-plan", status: "active" }],
+          balances: [{ user_plan_id: "start", capabilities: ["model:" + entitledModel.toLowerCase()] }],
+        } } };
+      });
+      const appVersion = "3.17.2";
+      const initial = await resolveRuntime({ appVersion });
+      assert.ok(initial.runtime);
+      offline = scenario === "balance offline";
+      if (!offline) entitledModel = replacement.modelId;
+      let current = offline ? { providerId: `account:${family}-individual-coding-plan`, modelId: "GLM-5.3" } : original;
+      const snapshot = () => ({ session: { sessionId: "NEW" }, settings: {
+        model: { current, available: [{ ref: original }] },
+      } });
+      const switches: typeof original[] = [];
+      const sends: typeof original[] = [];
+      const client = new ZCodeClient({ binaryPath: "/unused", workspacePath: "/test", runtime: initial.runtime,
+        resolveSessionRuntime: m => resolveRuntimeForSession(m, appVersion), isSessionModelAvailable, onEvent() {} });
+      t.after(() => client.dispose());
+      Object.assign(client, {
+        subscribeConversation: async () => {}, startPlanQuota() {}, refreshSkillCatalog() {}, refreshSubagentCatalog() {},
+        sendRequest: async (method: string, params: {type?: string; payload?: {provider: string; model: string}}) => {
+          if (method === "session/create") return { session: { sessionId: "NEW" } };
+          if (method === "session/subscribe") return { snapshot: snapshot() };
+          if (method === "session/read") return snapshot();
+          if (method === "v4/command" && params.type === "switchModelConfig") {
+            const target = { providerId: params.payload!.provider, modelId: params.payload!.model };
+            switches.push(target);
+            if (scenario === "replacement rejected") throw new Error("Model unavailable in workspace");
+            current = target;
+            return { status: "accepted" };
+          }
+          if (method === "session/send" || (method === "v4/command" && params.type === "sendText")) sends.push(current);
+          return {};
+        },
+      });
+      const view = new ZCodeViewProvider({ subscriptions: [], globalState: {get() {}},
+        workspaceState: {get() {}} } as unknown as ExtensionContext);
+      let offeredModels: string[] | undefined;
+      Object.assign(view, { client, runtime: initial.runtime, desktopAppVersion: appVersion,
+        newSessionDefaults: () => ({ model: original }), rememberSession() {}, pushSessionState: async () => {},
+        post(msg: {type: string; needsSelection?: boolean; available?: {modelId: string}[]}) {
+          if (msg.type === "models" && msg.needsSelection) offeredModels = msg.available?.map(m => m.modelId);
+        } });
+      const expected = offline ? original : replacement;
+      if (scenario === "replacement rejected") {
+        await assert.rejects(view.newSession());
+        await assert.rejects(client.sendMessage("test"));
+        await assert.rejects(client.insertQueuedMessage("queued"));
+        assert.deepEqual(sends, []);
+        assert.deepEqual(offeredModels, [replacement.modelId]);
+      } else {
+        await view.newSession();
+        await client.sendMessage("test");
+        assert.deepEqual(client.confirmedModel(), expected);
+        assert.deepEqual(sends, [expected]);
+      }
+      assert.ok(switches.length > 0);
+      for (const target of switches) assert.deepEqual(target, expected);
+    });
+  }
   test(`${family} Start Plan uses the ZCode JWT balance buckets`, async t => {
     const dir = fixture(t);
-    fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ zcodejwttoken: "TEST-ZCODE-JWT" }));
+    fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ "oauth:active_provider": family, zcodejwttoken: "TEST-ZCODE-JWT" }));
     const https = require("https") as typeof import("https");
     const { EventEmitter } = require("events") as typeof import("events");
     const originalGet = https.get;
@@ -722,18 +1220,376 @@ for (const family of ["bigmodel", "zai"] as const) {
 }
 
 
+test("Start model quotas keep separate gift periods without granting extra models", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "bigmodel", zcodejwttoken: "TEST-JWT",
+  }));
+  const daily = { user_plan_id: "trial", show_name: "Daily", capabilities: ["model:GLM-5.4-Flash"],
+    total_units: 100, remaining_units: 80 };
+  const night = { ...daily, user_plan_id: "gift", bucket_id: "night", period_start: 2000, period_end: 3000 };
+  mockPlanQuotaApi(t).respond(() => ({ payload: { code: 0, data: {
+    server_time: 2100,
+    plans: [
+      { user_plan_id: "trial", name: "Start Plan", status: "active" },
+      { user_plan_id: "gift", name: "Night promotion", status: "active" },
+    ],
+    balances: [daily, night, night, { ...night, period_start: 900, period_end: 2000 },
+      { ...night, bucket_id: "unrelated", capabilities: ["model:Other"] }],
+  } } }));
+  const access = await readStartPlanAccess("bigmodel");
+  assert.deepEqual(access?.models, ["GLM-5.4-Flash"]);
+  assert.deepEqual(access.quota.map(row => [row.startBucket?.models, row.startBucket?.planName,
+    row.startBucket?.startsAt, row.startBucket?.endsAt]), [
+    [["GLM-5.4-Flash"], "Start Plan", undefined, undefined],
+    [["GLM-5.4-Flash"], "Night promotion", 2000000, 3000000],
+  ]);
+});
+
+test("Start model catalog and quota use the same active balance periods", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "bigmodel", zcodejwttoken: "TEST-JWT",
+  }));
+  let now = 2100;
+  const bucket = (model: string, start: number, end: number) => ({
+    user_plan_id: "trial", capabilities: ["model:" + model], period_start: start, period_end: end,
+    total_units: 100, remaining_units: 80,
+  });
+  mockPlanQuotaApi(t).respond(() => ({ payload: { code: 0, data: {
+    server_time: now, plans: [{ user_plan_id: "trial", name: "Start Plan", status: "active" }],
+    balances: [bucket("Current", 1500, 2100), bucket("Current", 2100, 2200),
+      bucket("ExpiredOnly", 1500, 2100), bucket("FutureOnly", 2200, 2300)],
+  } } }));
+  const access = await readStartPlanAccess("bigmodel");
+  assert.deepEqual(access?.models, ["Current"]);
+  assert.deepEqual(access?.quota.map(row => row.startBucket?.models), [["Current"], ["FutureOnly"]]);
+  now = 2200;
+  assert.deepEqual((await readStartPlanAccess("bigmodel"))?.models, ["FutureOnly"]);
+  now = 2300;
+  assert.equal(await readStartPlanAccess("bigmodel"), null);
+});
+
+test("Start Plan startup shares its validated balance across login, resume and quota", async t => {
+  const dir = fixture(t);
+  const family = "bigmodel";
+  const version = "3.19.1";
+  const model = { providerId: "builtin:bigmodel-start-plan", modelId: "GLM-5.3-Flash" };
+  const credentials = (jwt?: string) => fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": family, zcodejwttoken: jwt,
+  }));
+  credentials("TEST-FIRST");
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: family,
+    providerFamilyConnectionSelections: { [family]: { kind: "start-plan" } },
+  }));
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {} }));
+  const api = mockPlanQuotaApi(t);
+  api.respond(() => ({ payload: { code: 0, data: {
+    plans: [{ user_plan_id: "trial", plan_id: "zcode-start-plan", status: "active" }],
+    balances: [{ user_plan_id: "trial", capabilities: ["model:glm-5.3-flash"], total_units: 100, remaining_units: 80 }],
+  } } }));
+  const check = createStartupStartPlanCheck();
+  assert.equal((await resolveRuntime({ appVersion: version, startPlanAccess: check })).runtime?.apiKey, "TEST-FIRST");
+  const resumed = await resolveRuntimeForSession(model, version, { startPlanAccess: check });
+  assert.ok(resumed && resumed.apiKey === "TEST-FIRST");
+  const quota = await fetchPlanQuota({ family, kind: "start-plan" }, version, check);
+  assert.equal(quota[0]?.remainingPercent, 80);
+  assert.equal(api.requests.length, 1);
+
+  credentials("TEST-SECOND");
+  assert.equal((await resolveRuntime({ appVersion: version, startPlanAccess: check })).runtime?.apiKey, "TEST-SECOND");
+  assert.equal(api.requests.at(-1)?.headers.Authorization, "Bearer TEST-SECOND");
+  await fetchPlanQuota({ family, kind: "start-plan" }, "3.19.2", check);
+  assert.equal(api.requests.length, 3);
+  assert.match(api.requests.at(-1)!.path, /app_version=3\.19\.2/);
+  credentials();
+  assert.deepEqual(await fetchPlanQuota({ family, kind: "start-plan" }, "3.19.2", check), []);
+  assert.equal(api.requests.length, 3);
+});
+
+test("personal Coding Plan reuses only a confirmed subscription for the same startup credential", async t => {
+  const dir = fixture(t);
+  const family = "bigmodel";
+  const version = "3.19.1";
+  const model = { providerId: "account:bigmodel-individual-coding-plan", modelId: "GLM-5.3" };
+  const login = (value: string) => fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": family, "oauth:bigmodel:access_token": value,
+  }));
+  login("TEST-OAUTH-FIRST");
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: family,
+    providerFamilyConnectionSelections: { [family]: { kind: "individual-coding-plan" } },
+  }));
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+    "builtin:bigmodel-coding-plan": { kind: "anthropic", models: { "GLM-5.3": {} } },
+  } }));
+  let issued = 0;
+  const api = mockPlanQuotaApi(t, () => ({ code: 200, data: {
+    accessToken: "TEST-PAT-" + ++issued, tokenType: "Bearer", expiresIn: 600, expiresAt: Date.now() / 1000 + 600,
+  } }));
+  const subscriptionCalls = () => api.requests.filter(r => r.path.endsWith("/subscription/list"));
+  const checks = createStartupPlanChecks();
+  assert.equal((await resolveRuntime({ appVersion: version, ...checks })).runtime?.apiKey, "TEST-PAT-1");
+  assert.ok(await resolveRuntimeForSession(model, version, checks));
+  assert.equal(subscriptionCalls().length, 1);
+  assert.ok(await resolveRuntimeForSession(model, version));
+  assert.equal(subscriptionCalls().length, 2, "a later operation should check independently");
+
+  login("TEST-OAUTH-SECOND");
+  assert.ok(await resolveRuntimeForSession(model, version, checks));
+  assert.equal(subscriptionCalls().length, 3);
+  assert.equal(subscriptionCalls().at(-1)?.headers.Authorization, "TEST-PAT-2");
+
+  await assert.rejects(async () => {
+    api.respond(() => ({ status: 503, payload: {} }));
+    await checks.personalPlanEntitlement(family, "TEST-UNAVAILABLE");
+  });
+  api.respond((_path, payload) => ({ payload }));
+  assert.equal(await checks.personalPlanEntitlement(family, "TEST-UNAVAILABLE"), true);
+  assert.equal(subscriptionCalls().length, 5);
+});
+
 test("Coding Plan authentication preserves legacy desktops and recognizes PAT releases", () => {
   for (const version of [null, "", "invalid", "3.12.3", "3.14.4", "3.15.0"]) assert.equal(usesProjectTokens(version), false);
   for (const version of ["3.15.1", "3.16.2", "4.0.0"]) {
     assert.equal(usesProjectTokens(version), true);
   }
+  for (const version of ["3.12.3", "3.14.4", "3.15.0"]) assert.equal(usesLegacyPlanKeys(version), true);
+  for (const version of [null, "", "invalid", "3.15.1", "3.17.2"]) assert.equal(usesLegacyPlanKeys(version), false);
+});
+
+for (const family of ["bigmodel", "zai"] as const) {
+  test(`${family} unknown desktop version can reuse a stored personal key when project tokens cannot be issued`, async t => {
+    const dir = fixture(t);
+    const providerId = `account:${family}-individual-coding-plan`;
+    const key = "TEST-STORED-LEGACY-KEY";
+    const stored = { [`account-provider:coding-plan:${providerId}:account:old:api-key`]: key };
+    const file = path.join(dir, "credentials.json");
+    fs.writeFileSync(file, JSON.stringify(stored));
+    fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: family,
+      providerFamilyConnectionSelections: { [family]: { kind: "individual-coding-plan" } },
+    }));
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+      [`builtin:${family}-coding-plan`]: { kind: "anthropic", models: { "GLM-5.3": {} } },
+    } }));
+    const api = mockPlanQuotaApi(t);
+    const quota = { family, kind: "individual-coding-plan" } as const;
+    assert.equal((await resolveProviderRequestAuth(providerId, null))?.apiKey, key);
+    assert.equal((await resolveRuntime({ appVersion: null })).runtime?.apiKey, key);
+    assert.equal((await fetchPlanQuota(quota, null)).length, 2);
+    assert.ok(api.requests.some(request => request.path === "/api/biz/subscription/list" && request.headers.Authorization === key));
+    assert.ok(api.requests.some(request => request.path === "/api/monitor/usage/quota/limit" && request.headers.Authorization === key));
+    assert.equal(await resolveProviderRequestAuth(providerId, "3.17.2"), null);
+    const rejected = crypto.createHash("sha256").update(key).digest("hex");
+    assert.equal(await resolveProviderRequestAuth(providerId, null, rejected), null);
+    assert.equal(await tryPlanOAuth(family, { organizationId: "org-current", projectId: "project-current" }, null), null);
+
+    fs.writeFileSync(file, JSON.stringify({ ...stored, [`oauth:${family}:access_token`]: "TEST-LOGIN" }));
+    let status = 503;
+    api.respond((requestPath, payload) => requestPath.endsWith("/access_tokens")
+      ? { status, payload: { code: status } } : { payload });
+    for (const transient of [503, 429]) {
+      status = transient;
+      assert.equal((await resolveRuntime({ appVersion: null })).runtime?.apiKey, key);
+      assert.equal((await resolveProviderRequestAuth(providerId, null))?.apiKey, key);
+      assert.equal(await resolveProviderRequestAuth(providerId, null, rejected), null);
+      assert.equal(await resolveProviderRequestAuth(providerId, "3.17.2"), null);
+      assert.equal(await tryPlanOAuth(family, { organizationId: "org-current", projectId: "project-current" }, null), null);
+    }
+    for (const rejectedStatus of [401, 403]) {
+      status = rejectedStatus;
+      assert.equal(await resolveProviderRequestAuth(providerId, null), null);
+    }
+    status = 404;
+    assert.equal((await resolveProviderRequestAuth(providerId, null))?.apiKey, key);
+    api.respond((requestPath, payload) => {
+      if (!requestPath.endsWith("/access_tokens")) return { payload };
+      fs.writeFileSync(file, JSON.stringify({ ...stored, [`oauth:${family}:access_token`]: "OTHER-LOGIN" }));
+      return { status: 503, payload: { code: 503 } };
+    });
+    assert.equal(await resolveProviderRequestAuth(providerId, null), null, "an account switch during issuance prevents fallback");
+    assert.equal(api.requests.some(request => request.path.includes("/copy/")), false);
+    assert.equal(api.requests.some(request => request.path.includes("/api/auth/z/login")), false);
+  });
+
+  test(`${family} unknown desktop version issues a project token before any legacy key`, async t => {
+    const dir = fixture(t);
+    fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+      [`oauth:${family}:access_token`]: "TEST-LOGIN",
+      [`account-provider:coding-plan:account:${family}-individual-coding-plan:account:old:api-key`]: "TEST-OLD-KEY",
+    }));
+    const { requests } = mockPlanQuotaApi(t);
+    assert.equal((await resolveProviderRequestAuth(`account:${family}-individual-coding-plan`, null))?.apiKey, "TEST-PAT");
+    const issue = requests.find(r => r.path.endsWith("/access_tokens"));
+    assert.deepEqual(JSON.parse(issue?.body ?? "null"), { clientType: "zcode", clientVersion: "3.15.1" });
+    assert.equal(requests.some(r => r.path.includes("/copy/")), false);
+  });
+
+  test(`${family} unknown desktop version uses the legacy key only when project tokens are unsupported`, async t => {
+    const dir = fixture(t);
+    fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ [`oauth:${family}:access_token`]: "TEST-LOGIN" }));
+    const api = mockPlanQuotaApi(t);
+    let failure: { status: number; code: number } = { status: 200, code: 404 };
+    api.respond((requestPath, payload) => requestPath.endsWith("/access_tokens")
+      ? { status: failure.status, payload: { code: failure.code } } : { payload });
+    for (const next of [{ status: 503, code: 503 }, { status: 429, code: 429 }, { status: 403, code: 403 }, { status: 401, code: 401 }]) {
+      failure = next;
+      assert.equal(await tryPlanOAuth(family, undefined, null), null, `HTTP ${next.status} keeps the project-token error`);
+    }
+    assert.equal(api.requests.some(r => r.path.includes("/copy/") || r.method === "POST" && r.path.endsWith("/api_keys")), false);
+    for (const next of [{ status: 200, code: 404 }, { status: 404, code: 404 }]) {
+      failure = next;
+      api.requests.length = 0;
+      assert.equal((await tryPlanOAuth(family, undefined, null))?.apiKey, "TEST-PERSONAL-KEY-ID.TEST-ONLY-SECRET");
+      assert.ok(api.requests.some(r => r.path.endsWith("/access_tokens")), "the project token is always tried first");
+    }
+    assert.ok(api.requests.length > 0);
+    failure = { status: 404, code: 404 };
+    api.requests.length = 0;
+    assert.equal(await tryPlanOAuth(family, undefined, "3.17.2"), null, "a known PAT desktop never copies legacy secrets");
+    assert.equal(api.requests.some(r => r.path.includes("/copy/")), false);
+  });
+}
+
+test("a 401 prevents both runtime refresh paths from reinstalling a stored personal key", async t => {
+  const dir = fixture(t);
+  const file = path.join(dir, "credentials.json");
+  const providerId = "account:bigmodel-individual-coding-plan";
+  const model = { providerId, modelId: "test" };
+  const saveKey = (apiKey: string) => fs.writeFileSync(file, JSON.stringify({
+    [`account-provider:coding-plan:${providerId}:account:old:api-key`]: apiKey,
+  }));
+  saveKey("TEST-OLD-STORED-KEY");
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+    [providerId]: { kind: "anthropic", models: { test: {} } },
+  } }));
+  mockPlanQuotaApi(t);
+  const initial = await resolveRuntime({ preferredProviderId: providerId, preferredModelId: "test", appVersion: null });
+  assert.ok(initial.ok && initial.runtime);
+  const client = new ZCodeClient({
+    binaryPath: "/unused", workspacePath: "/test", desktopAppVersion: null, runtime: initial.runtime,
+    resolveSessionRuntime: candidate => resolveRuntimeForSession(candidate, null), onEvent: () => {},
+  });
+  t.after(() => client.dispose());
+  const state = client as unknown as {
+    loginStale: boolean; sessionRuntime: { apiKey: string } | null; sessionId: string;
+    pending: Map<number, unknown>; write: (reply: unknown) => void; handleLine: (line: string) => void;
+    handleProviderRuntimeHeaders: (id: number, params: unknown) => Promise<void>;
+    alignSessionRuntime: (candidate: typeof model) => Promise<void>;
+  };
+  const replies: Array<{ result: { headersApplied: boolean; requestAuth?: { apiKey: string } } }> = [];
+  state.write = reply => replies.push(reply as typeof replies[number]);
+  state.sessionId = "A";
+  state.pending.set(1, { reject() {} });
+  state.handleLine(JSON.stringify({ id: 1, error: { code: 401, message: "Unauthorized" } }));
+
+  await state.handleProviderRuntimeHeaders(2, { providerId });
+  assert.equal(replies.at(-1)?.result.headersApplied, false);
+  await state.alignSessionRuntime(model);
+  assert.equal(state.sessionRuntime?.apiKey, undefined);
+  assert.equal(state.loginStale, true);
+
+  saveKey("TEST-NEW-STORED-KEY");
+  await state.alignSessionRuntime(model);
+  assert.equal(state.sessionRuntime?.apiKey, "TEST-NEW-STORED-KEY");
+  await state.handleProviderRuntimeHeaders(3, { providerId });
+  assert.equal(replies.at(-1)?.result.requestAuth?.apiKey, "TEST-NEW-STORED-KEY");
+  assert.equal(state.loginStale, false);
+});
+
+for (const linked of [false, true]) test(`PAT refresh keeps a still-valid token through temporary outages only (linked=${linked})`, async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:bigmodel:access_token": "TEST-LOGIN",
+    ...(linked ? {
+      "oauth:active_provider": "bigmodel",
+      "oauth:bigmodel:user_info": JSON.stringify({id:"person",username:"test",displayName:"Test"}),
+      "oauth:linked_bigmodel": JSON.stringify({userId:"person",customerId:"customer",accessToken:"TEST-LINKED"}),
+    } : {}),
+  }));
+  let issued = 0;
+  let status = 200;
+  const api = mockPlanQuotaApi(t, () => ({ code: 200, data: {
+    accessToken: `TEST-PAT-${status === 200 ? ++issued : "UNUSED"}`, tokenType: "Bearer", expiresIn: 600, expiresAt: Date.now() / 1000 + 600,
+  } }));
+  api.respond((requestPath, payload) => requestPath.endsWith("/access_tokens") && status !== 200
+    ? { status, payload: { code: status } } : { payload });
+  const issues = () => api.requests.filter(r => r.path.endsWith("/access_tokens")).length;
+  const resolve = (rejected?: string) => tryPlanOAuth("bigmodel", undefined, "3.17.2", rejected);
+  assert.equal((await resolve())?.apiKey, "TEST-PAT-1");
+
+  const originalNow = Date.now;
+  t.after(() => { Date.now = originalNow; });
+  Date.now = () => originalNow() + 500_000;
+  status = 503;
+  const [deferred, shared] = await Promise.all([resolve(), resolve()]);
+  assert.equal(deferred?.apiKey, "TEST-PAT-1");
+  assert.equal(shared?.apiKey, "TEST-PAT-1");
+  assert.equal(issues(), 2);
+  assert.equal((await resolve())?.apiKey, "TEST-PAT-1", "retries wait for the short backoff");
+  assert.equal(issues(), 2);
+
+  status = 401;
+  Date.now = () => originalNow() + 510_000;
+  assert.equal(await resolve(), null, "authentication failures never reuse the old token");
+  status = 200;
+  assert.equal((await resolve())?.apiKey, "TEST-PAT-2");
+
+  status = 503;
+  Date.now = () => originalNow() + 1_010_000;
+  const fingerprint = crypto.createHash("sha256").update("TEST-PAT-2").digest("hex");
+  assert.equal(await resolve(fingerprint), null, "a rejected token is not kept");
+  status = 200;
+  assert.equal((await resolve())?.apiKey, "TEST-PAT-3");
+  status = 503;
+  Date.now = () => originalNow() + 2_000_000;
+  assert.equal(await resolve(), null, "an expired token is not kept");
+});
+
+test("PAT refresh never reuses the previous account's token after an outage", async t => {
+  const dir = fixture(t);
+  const file = path.join(dir, "credentials.json");
+  fs.writeFileSync(file, JSON.stringify({ "oauth:bigmodel:access_token": "TEST-LOGIN-A" }));
+  let status = 200;
+  const api = mockPlanQuotaApi(t);
+  api.respond((requestPath, payload) => requestPath.endsWith("/access_tokens") && status !== 200
+    ? { status, payload: { code: status } } : { payload });
+  const resolve = () => tryPlanOAuth("bigmodel", undefined, "3.17.2");
+  assert.equal((await resolve())?.apiKey, "TEST-PAT");
+
+  const originalNow = Date.now;
+  t.after(() => { Date.now = originalNow; });
+  Date.now = () => originalNow() + 500_000;
+  status = 503;
+  api.hold(async (_method, requestPath) => {
+    if (requestPath.endsWith("/access_tokens")) fs.writeFileSync(file, JSON.stringify({ "oauth:bigmodel:access_token": "TEST-LOGIN-B" }));
+  });
+  assert.equal(await resolve(), null);
+  api.hold(undefined);
+  fs.writeFileSync(file, JSON.stringify({ "oauth:bigmodel:access_token": "TEST-LOGIN-A" }));
+  assert.equal((await resolve())?.apiKey, "TEST-PAT", "the same account still survives the outage");
+
+  Date.now = () => originalNow() + 595_000;
+  const read = writableFs.readFileSync;
+  t.after(() => { writableFs.readFileSync = read; });
+  api.hold(async (_method, requestPath) => {
+    if (!requestPath.endsWith("/access_tokens")) return;
+    writableFs.readFileSync = ((name: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+      if (String(name).endsWith("credentials.json")) {
+        Date.now = () => originalNow() + 700_000;
+        writableFs.readFileSync = read;
+      }
+      return (read as (...values: unknown[]) => unknown)(name, ...args);
+    }) as typeof fs.readFileSync;
+  });
+  assert.equal(await resolve(), null, "a token that expires while credentials are re-read is not returned");
 });
 
 for (const family of ["bigmodel", "zai"] as const) {
   for (const teamPlan of [false, true]) {
     test(`${family} ${teamPlan ? "team" : "personal"} PAT uses endpoint-specific headers, shares refresh, and never copies secrets`, async t => {
       const dir = fixture(t);
-      const credentials = { [`oauth:${family}:access_token`]: "TEST-OAUTH" };
+      const login = family === "zai" ? "TEST-DESKTOP-BUSINESS" : "TEST-OAUTH";
+      const credentials = { [`oauth:${family}:access_token`]: login };
       fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify(credentials));
       let issued = 0;
       const { requests } = mockPlanQuotaApi(t, () => ({ code: "200", data: {
@@ -746,13 +1602,13 @@ for (const family of ["bigmodel", "zai"] as const) {
       assert.deepEqual(shared, first);
       assert.equal(issued, 1);
       assert.equal((await resolve())?.apiKey, "TEST-PAT-1");
-      const login = family === "zai" ? "TEST-ZAI-BIZ-TOKEN" : "TEST-OAUTH";
       assert.equal(requests.find(r => r.path.endsWith("getCustomerInfo"))?.headers.Authorization, login);
       assert.equal(requests.find(r => r.path.endsWith("/api_keys"))?.headers.Authorization, !team && family === "zai" ? `Bearer ${login}` : login);
       const issue = requests.find(r => r.path.endsWith("/access_tokens"));
       assert.equal(issue?.headers.Authorization, `Bearer ${login}`);
       assert.deepEqual(JSON.parse(issue?.body ?? "null"), { clientType: "zcode", clientVersion: "3.16.2" });
       assert.equal(requests.some(r => r.path.includes("/copy/")), false);
+      assert.equal(requests.some(r => r.path === "/api/auth/z/login"), false);
       assert.equal(first?.apiKeyId, teamPlan ? "TEST-TEAM-KEY-ID" : "TEST-PERSONAL-KEY-ID");
 
       const originalNow = Date.now;
@@ -787,6 +1643,23 @@ for (const data of [
 }
 
 
+for (const family of ["bigmodel", "zai"] as const) test(`${family} request-time legacy login exchanges only when the stored key was rejected`, async t => {
+  const dir = fixture(t);
+  const providerId = `account:${family}-individual-coding-plan`;
+  const stored = "TEST-STORED-LEGACY-KEY";
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    [`oauth:${family}:access_token`]: "TEST-OAUTH",
+    [`account-provider:coding-plan:${providerId}:account:old:api-key`]: stored,
+  }));
+  const { requests } = mockPlanQuotaApi(t);
+  assert.equal((await resolveProviderRequestAuth(providerId, "3.14.4"))?.apiKey, stored);
+  assert.equal(requests.length, 0);
+  const fingerprint = crypto.createHash("sha256").update(stored).digest("hex");
+  assert.equal((await resolveProviderRequestAuth(providerId, "3.14.4", fingerprint))?.apiKey,
+    "TEST-PERSONAL-KEY-ID.TEST-ONLY-SECRET");
+  assert.equal(requests.filter(request => request.path.endsWith("/api_keys")).length, 1);
+});
+
 for (const version of ["3.14.4", "3.15.1", "3.16.2"]) {
   test(`runtime and request-time login select the correct authentication for desktop ${version}`, async t => {
     const dir = fixture(t);
@@ -813,7 +1686,8 @@ for (const version of ["3.14.4", "3.15.1", "3.16.2"]) {
     assert.ok(session);
     assert.equal(session.apiKey, expected);
     assert.equal(result.runtime?.apiKeyId, version === "3.14.4" ? undefined : "TEST-PERSONAL-KEY-ID");
-    if (version === "3.14.4") assert.equal(requests.length, 0);
+    if (version === "3.14.4") assert.ok(requests.every(request => request.path === "/api/biz/subscription/list"),
+      "stored keys still require entitlement validation, without repeating key exchange");
   });
 }
 
@@ -847,6 +1721,100 @@ test("PAT creation uses the dedicated Coding Plan key and usage scene", async t 
   });
 });
 
+test("3.19 linked BigModel team login offers its model and admits the first message", async t => {
+  const dir = fixture(t);
+  const appVersion = "3.19.0";
+  const model = { providerId: "account:bigmodel-team-coding-plan", modelId: "GLM-5.3" };
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "zai_cn",
+    "oauth:zai_cn:access_token": "TEST-SESSION",
+    "oauth:zai_cn:user_info": JSON.stringify({ user_id: "person" }),
+    "oauth:linked_bigmodel": JSON.stringify({ userId: "person", customerId: "customer", accessToken: "TEST-LINKED" }),
+  }));
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+    providerFamilyDomain: "bigmodel",
+    providerFamilyConnectionSelections: { bigmodel: {
+      kind: "team-coding-plan", organizationId: "org-current", projectId: "project-current",
+    } },
+  }));
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+    [model.providerId]: { kind: "anthropic", models: { [model.modelId]: {} } },
+  } }));
+  const catalog = path.join(dir, "runtime", "provider", "test", "zcode-builtin.json");
+  fs.mkdirSync(path.dirname(catalog), { recursive: true });
+  fs.writeFileSync(catalog, JSON.stringify({ config: { providerConfigRules: { providerRules: [{
+    providerId: model.providerId, providerName: "Fixture team plan",
+    config: { access: { type: "zhipu-account", accountType: "bigmodel", mode: "team-coding-plan" },
+      builtinModelIds: [model.modelId] },
+  }] } } }));
+  const api = mockPlanQuotaApi(t);
+  const resolved = await resolveRuntime({ appVersion });
+  assert.ok(resolved.runtime, "linked team credentials must resolve on startup");
+  assert.ok(resolved.picker.some(m => m.providerId === model.providerId && m.modelId === model.modelId
+    && m.providerName === "Fixture team plan" && !m.disabledReason));
+  assert.equal(resolved.runtime.apiKey, "TEST-PAT");
+  assert.equal(api.requests.find(r => r.path.endsWith("getCustomerInfo"))?.headers.Authorization, "TEST-LINKED");
+
+  const client = new ZCodeClient({ binaryPath: "/unused", workspacePath: "/test", runtime: resolved.runtime,
+    resolveSessionRuntime: m => resolveRuntimeForSession(m, appVersion), isSessionModelAvailable, onEvent() {} });
+  t.after(() => client.dispose());
+  const snapshot = { session: { sessionId: "NEW" }, settings: { model: { current: model, available: [{ ref: model }] } } };
+  const sends: unknown[] = [];
+  Object.assign(client, {
+    subscribeConversation: async () => {}, startPlanQuota() {}, refreshSkillCatalog() {}, refreshSubagentCatalog() {},
+    sendRequest: async (method: string, params: { type?: string }) => {
+      if (method === "session/create") return { session: snapshot.session };
+      if (method === "session/subscribe") return { snapshot };
+      if (method === "session/read") return snapshot;
+      if (method === "session/send" || (method === "v4/command" && params.type === "sendText")) sends.push(params);
+      return {};
+    },
+  });
+  await client.newSession({ model }, model);
+  await client.sendMessage("linked team first message");
+  assert.deepEqual(client.confirmedModel(), model);
+  assert.equal(sends.length, 1);
+  assert.match(JSON.stringify(sends[0]), /linked team first message/);
+});
+
+for (const active of ["bigmodel", "zai", "zai_cn"]) for (const teamPlan of [true, false]) {
+  test(`3.19 BigModel ${teamPlan ? "team" : "personal"} exchange uses the business credential linked to the active ${active} login`, async t => {
+    const dir = fixture(t);
+    const credentials = {
+      "oauth:active_provider": active,
+      [`oauth:${active}:access_token`]: "TEST-SESSION",
+      [`oauth:${active}:user_info`]: JSON.stringify(active === "bigmodel" ? { id: "person", username: "test", displayName: "Test" } : { user_id: "person" }),
+      "oauth:linked_bigmodel": JSON.stringify({ userId: "person", customerId: "customer", accessToken: "TEST-LINKED" }),
+    };
+    const write = () => fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify(credentials));
+    write();
+    const api = mockPlanQuotaApi(t);
+    const team = teamPlan ? { organizationId: "org-current", projectId: "project-current" } : undefined;
+    assert.ok(await tryPlanOAuth("bigmodel", team, "3.19.0"));
+    assert.equal(api.requests.find(r => r.path.endsWith("getCustomerInfo"))?.headers.Authorization, "TEST-LINKED");
+    credentials["oauth:linked_bigmodel"] = JSON.stringify({userId:"someone-else",customerId:"customer",accessToken:"TEST-FOREIGN"});
+    write();
+    await tryPlanOAuth("bigmodel", team, "3.19.0");
+    assert.ok(!api.requests.some(r => r.headers.Authorization?.includes("TEST-FOREIGN")));
+  });
+}
+
+for (const [active, linked, bigmodel, zai] of [
+  ["bigmodel", false, true, false], ["zai_cn", false, true, false],
+  ["zai", false, false, true], ["zai", true, true, true],
+] as const) {
+  test(`Start Plan JWT follows the desktop family for ${active} with linked account=${linked}`, async t => {
+    fs.writeFileSync(path.join(fixture(t), "credentials.json"), JSON.stringify({
+      "oauth:active_provider": active, [`oauth:${active}:access_token`]: "TEST-LOGIN",
+      [`oauth:${active}:user_info`]: JSON.stringify({user_id:"person"}), zcodejwttoken:"TEST-JWT",
+      ...(linked ? {"oauth:linked_bigmodel":JSON.stringify({userId:"person",customerId:"customer",accessToken:"TEST-BUSINESS"})} : {}),
+    }));
+    for (const [family, allowed] of [["bigmodel",bigmodel],["zai",zai]] as const) {
+      assert.equal((await readStartPlanAuth(family))?.apiKey, allowed ? "TEST-JWT" : undefined);
+    }
+  });
+}
+
 test("a team outside customerInfo cannot obtain a project token", async t => {
   const dir = fixture(t);
   fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ "oauth:bigmodel:access_token": "TEST-OAUTH" }));
@@ -855,12 +1823,122 @@ test("a team outside customerInfo cannot obtain a project token", async t => {
   assert.equal(requests.length, 1);
 });
 
+for (const version of ["3.14.4", "3.16.2"]) {
+  for (const team of [false, true]) {
+    for (const prefixed of [false, true]) {
+      test(`Desktop Z.ai business credentials ${version} ${team ? "team" : "personal"} ${prefixed ? "with" : "without"} Bearer skip re-exchange`, async t => {
+        const dir = fixture(t);
+        fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+          "oauth:zai:access_token": `${prefixed ? "Bearer " : ""}TEST-DESKTOP-BUSINESS`,
+        }));
+        const api = mockPlanQuotaApi(t, () => ({ code: "200", data: {
+          accessToken: "TEST-PROJECT-TOKEN", tokenType: "Bearer", expiresIn: 600, expiresAt: Date.now() / 1000 + 600,
+        } }));
+        api.respond((requestPath, payload) => ({ payload: {
+          ...payload as object, code: "200",
+          ...(requestPath.endsWith("getCustomerInfo") ? { data: { organizations: [
+            { organizationId: "other-org", projects: [{ projectId: "other-project", projectType: 1 }] },
+            { organizationId: "org-current", organizationName: "默认机构", projects: [
+              { projectId: "team-project", projectType: "2", projectName: "默认项目" },
+              { projectId: "other-personal", projectType: 1 },
+              { projectId: "project-current", projectType: 1, projectName: "默认项目" },
+            ] },
+          ] } } : {}),
+        } }));
+        const selectedTeam = team ? { organizationId: "org-current", projectId: "team-project" } : undefined;
+        const result = await tryPlanOAuth("zai", selectedTeam, version);
+        assert.ok(result?.apiKey);
+        const keyRequest = api.requests.find(request => request.path.endsWith("/api_keys"))!;
+        assert.ok(keyRequest.path.includes(`/organization/org-current/projects/${team ? "team-project" : "project-current"}/`));
+        assert.equal(keyRequest.headers.Authorization, version === "3.16.2" && team
+          ? "TEST-DESKTOP-BUSINESS" : "Bearer TEST-DESKTOP-BUSINESS");
+        assert.equal(api.requests.some(request => request.path.includes("/api/auth/z/login")), false);
+        assert.equal(api.requests.some(request => request.headers.Authorization?.includes("Bearer Bearer")), false);
+        assert.equal(api.requests.some(request => request.path.includes("/copy/")), version === "3.14.4");
+      });
+    }
+  }
+}
+
+for (const version of ["3.14.4", "3.16.2"]) {
+  for (const team of [false, true]) {
+    test(`Plan ${version} ${team ? "team" : "personal"} never reuses a key with the wrong name/type`, async t => {
+      const dir = fixture(t);
+      fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ "oauth:zai:access_token": "TEST-BUSINESS" }));
+      const api = mockPlanQuotaApi(t, () => ({ code: 200, data: {
+        accessToken: "TEST-PAT", tokenType: "Bearer", expiresIn: 600, expiresAt: Date.now() / 1000 + 600,
+      } }), [{ name: team ? "zcode-team-api-key" : "unrelated-key", apiKey: "TEST-WRONG-KEY", keyType: 1 }]);
+      assert.ok(await tryPlanOAuth("zai", team ? { organizationId: "org-current", projectId: "project-current" } : undefined, version));
+      const created = api.requests.find(request => request.method === "POST" && request.path.endsWith("/api_keys"))!;
+      assert.ok(created);
+      assert.deepEqual(JSON.parse(created.body!), { name: team ? "zcode-team-api-key" : "zcode-api-key",
+        ...(team ? { keyType: 2 } : {}), ...(version === "3.16.2" ? { usageScene: 1 } : {}) });
+      assert.equal(api.requests.some(request => request.path.includes("TEST-WRONG-KEY")), false);
+    });
+  }
+}
+
+test("personal project selection excludes team-only organizations and matches Desktop's defaults", () => {
+  const organizations = [
+    { organizationId: "team-only", organizationName: "默认机构", projects: [{ projectId: "team", projectType: " 2 " }] },
+    { organizationId: "first", projects: [{ projectId: "first-project" }] },
+    { organizationId: "personal", organizationName: "个人默认机构", projects: [
+      { projectId: "another" }, { projectId: "default", projectName: "默认项目" },
+    ] },
+  ];
+  assert.deepEqual(pickOrgAndProject({ organizations }), { organizationId: "personal", projectId: "default" });
+  assert.deepEqual(pickOrgAndProject({ organizations: organizations.slice(0, 2) }), { organizationId: "first", projectId: "first-project" });
+  assert.equal(pickOrgAndProject({ organizations: organizations.slice(0, 1) }), null);
+});
+
+for (const [failurePath, expectedStage] of [["getCustomerInfo", "customer_info"], ["/api_keys", "list_keys"], ["/copy/", "copy_secret"]]) {
+  test(`Plan HTTP failure at ${expectedStage} retains status/stage without leaking server secrets`, async t => {
+    fixture(t);
+    const api = mockPlanQuotaApi(t);
+    api.respond((requestPath, payload) => requestPath.includes(failurePath)
+      ? { status: 403, payload: { code: 403, msg: "TEST-SERVER-SECRET", data: { secretKey: "TEST-SECRET" } } }
+      : { payload });
+    await assert.rejects(resolveApiKey("zai", "Bearer TEST-PRIVATE-BUSINESS"), error => {
+      const details = planAuthErrorDetails(error);
+      assert.equal(details.stage, expectedStage);
+      assert.equal(details.status, 403);
+      assert.equal(details.category, "http");
+      assert.equal(details.code, "HTTP_STATUS");
+      assert.doesNotMatch(JSON.stringify(details) + String(error), /TEST-/);
+      return true;
+    });
+  });
+}
+
+for (const rejected of [true, false]) {
+  test(`Plan copy diagnostics distinguish ${rejected ? "business rejection" : "missing secret"}`, async t => {
+    fixture(t);
+    const api = mockPlanQuotaApi(t);
+    api.respond((requestPath, payload) => requestPath.includes("/copy/")
+      ? { payload: { code: rejected ? "401" : "200", msg: "TEST-RAW-SECRET", data: {} } } : { payload });
+    await assert.rejects(resolveApiKey("zai", "Bearer TEST-BUSINESS"), error => {
+      const details = planAuthErrorDetails(error);
+      assert.equal(details.stage, "copy_secret");
+      assert.equal(details.status, 200);
+      assert.equal(details.resultCode, rejected ? "401" : "200");
+      assert.equal(details.category, rejected ? "business" : "invalid_response");
+      assert.doesNotMatch(JSON.stringify(details) + String(error), /TEST-/);
+      return true;
+    });
+  });
+}
+
+test("Plan diagnostics never project arbitrary error messages, names or codes", () => {
+  const error = Object.assign(new Error("TEST-PRIVATE-TOKEN"), { name: "TEST-PRIVATE-KEY", code: "TEST-PRIVATE-SECRET" });
+  assert.doesNotMatch(JSON.stringify(planAuthErrorDetails(error)), /TEST-/);
+});
+
 
 for (const stale of [false, true]) {
   for (const [type, kind] of [["openai-chat-completions", "openai-compatible"], ["anthropic-messages", "anthropic"], ["openai-responses", "openai"]]) {
     test(`chat uses current ${type} credentials and endpoint with ${stale ? "stale" : "no"} legacy config`, async t => {
       const dir = fixture(t);
-      const providerId = "new-provider";
+      const providerId = stale ? "example-coding-plan" : "example-start-plan";
       const legacy: Record<string, V2Provider> = stale ? { [providerId]: {
         kind: "openai-compatible", options: { apiKey: "TEST-OLD-KEY", baseURL: "https://old.example.test/v1" },
         models: { "old-model": {} },
@@ -947,5 +2025,56 @@ test("CLI synchronization updates or removes credentials for providers other tha
     if (key) assert.deepEqual([provider.options.apiKey, provider.options.baseURL, provider.kind],
       ["TEST-NEW-KEY", "https://new.example.test", "anthropic"]);
     else assert.equal(provider, undefined);
+  }
+});
+
+test("plan quota failures keep the server message out of the error", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "account-provider:coding-plan:account:bigmodel-individual-coding-plan:account:old:api-key": "TEST-STORED-LEGACY-KEY",
+  }));
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+    providerFamilyDomain: "bigmodel",
+    providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
+  }));
+  const api = mockPlanQuotaApi(t);
+  api.respond((requestPath) => requestPath.startsWith("/api/monitor/usage/quota/limit")
+    ? { payload: { code: 500, msg: "SECRET_SERVER_TEXT apiKey=LEAKED" } }
+    : undefined as unknown as { payload: unknown });
+  await assert.rejects(fetchPlanQuota({ family: "bigmodel", kind: "individual-coding-plan" }, "3.14.4"), (error: Error) => {
+    const rendered = `${error.message}\n${JSON.stringify(error)}`;
+    assert.match(error.message, /quota: rejected/);
+    assert.doesNotMatch(rendered, /SECRET_SERVER_TEXT|LEAKED/);
+    return true;
+  });
+});
+
+test("API-key mode selects the configured provider instance over the legacy alias", async t => {
+  const dir = fixture(t);
+  for (const family of ["bigmodel", "zai"]) {
+    const legacyId = `builtin:${family}`;
+    const providerId = `migrated-${family}`;
+    const modelId = "GLM-5.3";
+    fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+      providerFamilyDomain: family, modelProviderFamilyModes: { [family]: "apiKey" },
+    }));
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ provider: {
+      [legacyId]: { options: { apiKey: "TEST-STALE" }, models: { [modelId]: {} } },
+    } }));
+    fs.writeFileSync(path.join(dir, "provider_config.json"), JSON.stringify({ config: {
+      defaultModelSelection: { providerId, modelId },
+      providerConfigRules: { providerRules: [{
+        providerId, templateId: `${family}-standard-api`,
+        config: { access: { type: "api-key", apiKey: "TEST-CURRENT" }, modelOrder: [modelId] },
+      }] },
+    } }));
+    const result = await resolveRuntime({ appVersion: "3.18.2" });
+    assert.equal(result.runtime?.providerId, providerId);
+    assert.equal(result.runtime?.source, "desktop-apikey");
+    assert.deepEqual([...new Set(result.picker.map(model => model.providerId))], [providerId]);
+    assert.equal(result.picker.filter(model => model.modelId === modelId).length, 1);
+    assert.equal(await resolveRuntimeForSession({ providerId: legacyId, modelId }), false);
+    assert.equal((await resolveRuntime({ preferredProviderId: providerId, preferredModelId: modelId,
+      strictPreferredProvider: true })).runtime?.apiKey, "TEST-CURRENT");
   }
 });

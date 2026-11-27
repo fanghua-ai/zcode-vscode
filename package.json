@@ -2,7 +2,7 @@
   "name": "zcode-desktop-chat",
   "displayName": "ZCode Chat",
   "description": "在 VS Code 右侧边栏里和 ZCode 智能体对话，复用桌面端的登录、模型和会话。Chat with the ZCode agent in the VS Code secondary side bar using the desktop app's account, models, and sessions.",
-  "version": "2.1.7",
+  "version": "2.3.0",
   "publisher": "fanghua",
   "author": "fanghua",
   "license": "MIT",
@@ -46,7 +46,7 @@
         {
           "id": "zcode-sidebar",
           "title": "ZCode",
-          "icon": "media/icon-zcode-vscode.png"
+          "icon": "media/icon-zcode-sidebar.svg"
         }
       ]
     },
@@ -91,11 +91,51 @@
       },
       {
         "command": "zcode.sendSelection",
+        "title": "%command.sendSelection.title%"
+      },
+      {
+        "command": "zcode.sendSelection.zh-CN",
         "title": "ZCode: 把选区加入对话"
       },
       {
+        "command": "zcode.sendSelection.zh-TW",
+        "title": "ZCode: 將選取內容加入對話"
+      },
+      {
+        "command": "zcode.sendSelection.en",
+        "title": "ZCode: Add Selection to Chat"
+      },
+      {
         "command": "zcode.sendCurrentFile",
+        "title": "%command.sendCurrentFile.title%"
+      },
+      {
+        "command": "zcode.sendCurrentFile.zh-CN",
         "title": "ZCode: 把当前文件加入对话"
+      },
+      {
+        "command": "zcode.sendCurrentFile.zh-TW",
+        "title": "ZCode: 將目前檔案加入對話"
+      },
+      {
+        "command": "zcode.sendCurrentFile.en",
+        "title": "ZCode: Add Current File to Chat"
+      },
+      {
+        "command": "zcode.addExplorerFiles",
+        "title": "%command.addExplorerFiles.title%"
+      },
+      {
+        "command": "zcode.addExplorerFiles.zh-CN",
+        "title": "ZCode: 把文件加入对话"
+      },
+      {
+        "command": "zcode.addExplorerFiles.zh-TW",
+        "title": "ZCode: 將檔案加入對話"
+      },
+      {
+        "command": "zcode.addExplorerFiles.en",
+        "title": "ZCode: Add to Chat"
       },
       {
         "command": "zcode.showChromeSettings",
@@ -104,18 +144,233 @@
       {
         "command": "zcode.setQuotaApiKey",
         "title": "%command.setQuotaApiKey.title%"
+      },
+      {
+        "command": "zcode.addTerminalSelection",
+        "title": "%command.addTerminalSelection.title%",
+        "enablement": "terminalTextSelected"
+      },
+      {
+        "command": "zcode.addTerminalSelection.zh-CN",
+        "title": "ZCode: 把终端选区加入对话",
+        "enablement": "terminalTextSelected"
+      },
+      {
+        "command": "zcode.addTerminalSelection.zh-TW",
+        "title": "ZCode: 將終端機選取內容加入對話",
+        "enablement": "terminalTextSelected"
+      },
+      {
+        "command": "zcode.addTerminalSelection.en",
+        "title": "ZCode: Add Terminal Selection to Chat",
+        "enablement": "terminalTextSelected"
+      },
+      {
+        "command": "zcode.addProblems",
+        "title": "%command.addProblems.title%"
+      },
+      {
+        "command": "zcode.addProblems.zh-CN",
+        "title": "ZCode: 把问题加入对话"
+      },
+      {
+        "command": "zcode.addProblems.zh-TW",
+        "title": "ZCode: 將問題加入對話"
+      },
+      {
+        "command": "zcode.addProblems.en",
+        "title": "ZCode: Add Problems to Chat"
       }
     ],
     "menus": {
+      "terminal/context": [
+        {
+          "command": "zcode.addTerminalSelection",
+          "when": "terminalTextSelected && config.zcode.language == auto",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addTerminalSelection.zh-CN",
+          "when": "terminalTextSelected && config.zcode.language == zh-CN",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addTerminalSelection.zh-TW",
+          "when": "terminalTextSelected && config.zcode.language == zh-TW",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addTerminalSelection.en",
+          "when": "terminalTextSelected && config.zcode.language == en",
+          "group": "zcode"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "zcode.addProblems",
+          "when": "view == workbench.panel.markers.view && config.zcode.language == auto",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addProblems.zh-CN",
+          "when": "view == workbench.panel.markers.view && config.zcode.language == zh-CN",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addProblems.zh-TW",
+          "when": "view == workbench.panel.markers.view && config.zcode.language == zh-TW",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addProblems.en",
+          "when": "view == workbench.panel.markers.view && config.zcode.language == en",
+          "group": "zcode"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "zcode.addExplorerFiles",
+          "when": "resourceScheme == file && !explorerResourceIsFolder && config.zcode.language == auto",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addExplorerFiles.zh-CN",
+          "when": "resourceScheme == file && !explorerResourceIsFolder && config.zcode.language == zh-CN",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addExplorerFiles.zh-TW",
+          "when": "resourceScheme == file && !explorerResourceIsFolder && config.zcode.language == zh-TW",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addExplorerFiles.en",
+          "when": "resourceScheme == file && !explorerResourceIsFolder && config.zcode.language == en",
+          "group": "zcode"
+        }
+      ],
       "editor/context": [
         {
           "command": "zcode.sendSelection",
-          "when": "editorHasSelection",
+          "when": "editorHasSelection && config.zcode.language == auto",
+          "group": "zcode@1"
+        },
+        {
+          "command": "zcode.sendSelection.zh-CN",
+          "when": "editorHasSelection && config.zcode.language == zh-CN",
+          "group": "zcode@1"
+        },
+        {
+          "command": "zcode.sendSelection.zh-TW",
+          "when": "editorHasSelection && config.zcode.language == zh-TW",
+          "group": "zcode@1"
+        },
+        {
+          "command": "zcode.sendSelection.en",
+          "when": "editorHasSelection && config.zcode.language == en",
           "group": "zcode@1"
         },
         {
           "command": "zcode.sendCurrentFile",
-          "group": "zcode@2"
+          "group": "zcode@2",
+          "when": "config.zcode.language == auto"
+        },
+        {
+          "command": "zcode.sendCurrentFile.zh-CN",
+          "group": "zcode@2",
+          "when": "config.zcode.language == zh-CN"
+        },
+        {
+          "command": "zcode.sendCurrentFile.zh-TW",
+          "group": "zcode@2",
+          "when": "config.zcode.language == zh-TW"
+        },
+        {
+          "command": "zcode.sendCurrentFile.en",
+          "group": "zcode@2",
+          "when": "config.zcode.language == en"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "zcode.sendSelection",
+          "when": "config.zcode.language == auto"
+        },
+        {
+          "command": "zcode.sendSelection.zh-CN",
+          "when": "config.zcode.language == zh-CN"
+        },
+        {
+          "command": "zcode.sendSelection.zh-TW",
+          "when": "config.zcode.language == zh-TW"
+        },
+        {
+          "command": "zcode.sendSelection.en",
+          "when": "config.zcode.language == en"
+        },
+        {
+          "command": "zcode.sendCurrentFile",
+          "when": "config.zcode.language == auto"
+        },
+        {
+          "command": "zcode.sendCurrentFile.zh-CN",
+          "when": "config.zcode.language == zh-CN"
+        },
+        {
+          "command": "zcode.sendCurrentFile.zh-TW",
+          "when": "config.zcode.language == zh-TW"
+        },
+        {
+          "command": "zcode.sendCurrentFile.en",
+          "when": "config.zcode.language == en"
+        },
+        {
+          "command": "zcode.addExplorerFiles",
+          "when": "config.zcode.language == auto"
+        },
+        {
+          "command": "zcode.addExplorerFiles.zh-CN",
+          "when": "config.zcode.language == zh-CN"
+        },
+        {
+          "command": "zcode.addExplorerFiles.zh-TW",
+          "when": "config.zcode.language == zh-TW"
+        },
+        {
+          "command": "zcode.addExplorerFiles.en",
+          "when": "config.zcode.language == en"
+        },
+        {
+          "command": "zcode.addTerminalSelection",
+          "when": "terminalTextSelected && config.zcode.language == auto"
+        },
+        {
+          "command": "zcode.addTerminalSelection.zh-CN",
+          "when": "terminalTextSelected && config.zcode.language == zh-CN"
+        },
+        {
+          "command": "zcode.addTerminalSelection.zh-TW",
+          "when": "terminalTextSelected && config.zcode.language == zh-TW"
+        },
+        {
+          "command": "zcode.addTerminalSelection.en",
+          "when": "terminalTextSelected && config.zcode.language == en"
+        },
+        {
+          "command": "zcode.addProblems",
+          "when": "config.zcode.language == auto"
+        },
+        {
+          "command": "zcode.addProblems.zh-CN",
+          "when": "config.zcode.language == zh-CN"
+        },
+        {
+          "command": "zcode.addProblems.zh-TW",
+          "when": "config.zcode.language == zh-TW"
+        },
+        {
+          "command": "zcode.addProblems.en",
+          "when": "config.zcode.language == en"
         }
       ]
     },
@@ -137,7 +392,7 @@
         "zcode.workspacePath": {
           "type": "string",
           "default": "",
-          "description": "Workspace path for ZCode agent (defaults to first workspace folder)"
+          "description": "Workspace path for the ZCode agent. A trusted workspace can select an open folder or a directory inside it. Confirm an outside path in User Settings. When empty, ZCode uses the first folder in the window."
         },
         "zcode.model": {
           "type": "string",
@@ -151,6 +406,7 @@
         },
         "zcode.quotaAdapters": {
           "type": "array",
+          "scope": "window",
           "default": [],
           "description": "%config.quotaAdapters.description%",
           "items": {

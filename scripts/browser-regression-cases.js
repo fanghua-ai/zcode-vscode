@@ -9,6 +9,135 @@
  let gen=100;const reset=(sessionId='A')=>{emit({type:'view_reset',clear:true,viewGen:++gen});emit({type:'session_ready',sessionId,viewGen:gen,title:'自定义会话头发发布'});emit({type:'history',sessionId,viewGen:gen,items:[]});emit({type:'stream_release'});document.getElementById('input').value='';document.getElementById('input').dispatchEvent(new Event('input'));document.querySelectorAll('#attachments .ctx-chip button, #selected-skills button').forEach(button=>button.click());document.getElementById('active-command')?.click();window.sent.length=0;};
  const input=document.getElementById('input');const sendBtn=document.getElementById('send-btn');const messages=document.getElementById('messages');const type=text=>{input.value=text;input.dispatchEvent(new Event('input'));};
 
+ await test('composer activity restores, expands, cancels and stays scoped to its chat',()=>{
+  reset('activity-chat');
+  const bar=document.getElementById('composer-activity');
+  const tasks=document.getElementById('activity-tasks');
+  const running=document.getElementById('activity-running');
+  const panel=document.getElementById('composer-activity-panel');
+  const activity={tasks:[{content:'Prepare',status:'completed'},{content:'<Verify>',status:'inProgress'}],
+    running:[{workId:'build',title:'Local preview',cancellable:true,startedAt:Date.now()-90000}]};
+  emit({type:'history',sessionId:'activity-chat',viewGen:gen,items:[],activity});
+  check(!bar.hidden&&panel.hidden&&tasks.querySelector('.activity-count').textContent==='1/2','activity summary did not restore');
+  tasks.click();
+  check(tasks.getAttribute('aria-expanded')==='true'&&panel.textContent.includes('<Verify>'),'task list did not expand or escape text');
+  running.click();
+  check(tasks.getAttribute('aria-expanded')==='false'&&panel.textContent.includes('Local preview')&&panel.querySelector('[data-started-at]').textContent,'running panel did not replace tasks');
+  const stop=panel.querySelector('[data-work-id="build"]');
+  stop.click();stop.click();
+  check(sent.filter(m=>m.type==='stopBackgroundActivity'&&m.sessionId==='activity-chat'&&m.workId==='build').length===1,'stop was duplicated or lost its owner');
+  emit({type:'background_activity_stop_result',sessionId:'activity-chat',workId:'build',message:'Retry'});
+  check(!panel.querySelector('[data-work-id="build"]').disabled,'failed stop could not be retried');
+  panel.querySelector('[data-work-id="build"]').click();
+  emit({type:'background_activity_stop_result',sessionId:'activity-chat',workId:'build'});
+  check(panel.querySelector('[data-work-id="build"]').disabled,'accepted stop re-enabled button before task exited');
+  panel.querySelector('[data-work-id="build"]').focus();
+  messages.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+  check(panel.hidden&&document.activeElement!==running,'outside pointerdown stole focus back to capsule');
+  running.click();
+  emit({type:'conversation_activity',sessionId:'activity-chat',activity:{...activity,running:[]}});
+  check(running.hidden&&panel.hidden&&!tasks.hidden,'completed background work stayed visible');
+  tasks.click();
+  tasks.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  check(panel.hidden,'Escape did not close the activity details');
+  reset('another-chat');
+  emit({type:'conversation_activity',sessionId:'activity-chat',activity});
+  check(bar.hidden&&getComputedStyle(bar).display==='none','previous chat activity leaked or left empty space');
+ });
+
+ await test('completed tasks hide their capsule without hiding background activity',()=>{
+  const sessionId='activity-done';
+  const bar=document.getElementById('composer-activity');
+  const tasks=document.getElementById('activity-tasks');
+  const running=document.getElementById('activity-running');
+  const panel=document.getElementById('composer-activity-panel');
+  const work={workId:'background-task',title:'Preview',cancellable:true};
+  const completed={content:'Review',status:'completed'};
+  reset(sessionId);
+  emit({type:'history',sessionId,viewGen:gen,items:[],activity:{tasks:[completed],running:[]}});
+  check(bar.hidden&&tasks.hidden,'restored completed tasks are visible');
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[{...completed,status:'inProgress'}],running:[work]}});
+  tasks.focus();tasks.click();
+  check(!tasks.hidden&&!panel.hidden,'active list did not open');
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[completed],running:[work]}});
+  check(tasks.hidden&&panel.hidden&&!bar.hidden&&!running.hidden,'completion did not close only the task list');
+  check(document.activeElement===running,'keyboard focus was lost when the task capsule disappeared');
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[completed],running:[]}});
+  check(bar.hidden&&running.hidden,'zero background tasks left an empty row');
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[completed],running:[work]}});
+  check(!bar.hidden&&tasks.hidden&&!running.hidden&&panel.hidden,'new background work did not restore its capsule');
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[completed],running:[]}});
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[completed,{content:'Follow-up',status:'pending'}],running:[]}});
+  check(!tasks.hidden&&panel.hidden&&tasks.querySelector('.activity-count').textContent==='1/2','new pending work did not restore the capsule');
+  reset();
+ });
+
+ await test('centered activity clears the running spinner in normal and narrow layouts',async()=>{
+  const composer=document.getElementById('composer');
+  const bar=document.getElementById('composer-activity');
+  const tasks=document.getElementById('activity-tasks');
+  const panel=document.getElementById('composer-activity-panel');
+  try {
+   for(const [width,two] of [['',false],['',true],['130px',true]]){
+    composer.style.width=width;
+    reset('activity-layout');
+    const activity={tasks:[{content:'Verify placement',status:'inProgress'}],
+      running:two?[{workId:'layout-work',title:'Background test',cancellable:true}]:[]};
+    const items=[{id:'activity-layout-q',role:'user',text:'Check layout'},
+      {id:'activity-layout-a',role:'assistant',text:'Working…\n\n'.repeat(80),running:true}];
+    emit({type:'history',sessionId:'activity-layout',viewGen:gen,items,activity,activeSince:Date.now()});
+    await new Promise(resolve=>setTimeout(resolve,80));
+    const spinner=document.querySelector('#working-indicator svg').getBoundingClientRect();
+    const row=bar.getBoundingClientRect();
+    const capsules=[...bar.querySelectorAll(':scope > button:not([hidden])')].map(button=>button.getBoundingClientRect());
+    const left=Math.min(...capsules.map(box=>box.left)),right=Math.max(...capsules.map(box=>box.right));
+    check(Math.abs(left+right-row.left-row.right)<=2,'capsule group is not centered');
+    check(spinner.bottom<=row.top,'composer did not lift the spinner above the capsules');
+    tasks.click();
+    const popup=panel.getBoundingClientRect();
+    check(popup.left>=spinner.right&&popup.right<=row.right,'expanded task list covers the spinner gutter or overflows');
+   }
+  } finally {
+   composer.style.width='';
+   reset();
+  }
+ });
+
+ await test('the last copy and timestamp stay above the activity row',async()=>{
+  const sessionId='activity-footer';
+  reset(sessionId);
+  emit({type:'history',sessionId,viewGen:gen,items:[{id:'footer-q',role:'user',text:'Review'}]});
+  emit({type:'status',sessionId,status:'running'});
+  emit({type:'assistant_text_delta',partId:'footer-a',fullText:'A finished reply.\n\n'.repeat(80),streaming:false});
+  emit({type:'status',sessionId,status:'completedSuccess'});
+  await new Promise(resolve=>setTimeout(resolve,80));
+  document.getElementById('jump-latest').click();
+  const footer=messages.querySelector('.reply-meta');
+  const copy=footer.querySelector('.msg-copy'),time=footer.querySelector('.msg-time');
+  const activity={tasks:[{content:'Review later',status:'pending'}],running:[]};
+  emit({type:'conversation_activity',sessionId,activity});
+  await new Promise(resolve=>setTimeout(resolve,80));
+  const bar=document.getElementById('composer-activity');
+  const top=bar.getBoundingClientRect().top;
+  check(!bar.hidden&&!time.hidden&&copy.getBoundingClientRect().bottom<=top&&time.getBoundingClientRect().bottom<=top,
+    `activity overlaps footer (copy ${copy.getBoundingClientRect().bottom}, time ${time.getBoundingClientRect().bottom}, time hidden ${time.hidden}, top ${top}, remaining ${messages.scrollHeight-messages.scrollTop-messages.clientHeight}, hidden ${bar.hidden})`);
+  const withActivity=parseFloat(getComputedStyle(messages).paddingBottom);
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[],running:[]}});
+  check(bar.hidden&&parseFloat(getComputedStyle(messages).paddingBottom)<withActivity,'empty activity reserved transcript space');
+  reset();
+ });
+
+ await test('a blocked workspace path has its own recovery prompt and opens User Settings',()=>{
+  reset('workspace-path-blocked');
+  emit({type:'workspace_required',pathBlocked:true});
+  const settingsButton=document.getElementById('open-workspace-path-settings');
+  check(sendBtn.disabled&&settingsButton,'blocked path did not stop sends and show recovery');
+  settingsButton.click();
+  check(sent.some(message=>message.type==='openWorkspacePathSettings'),'recovery did not request User Settings');
+  emit({type:'workspace_required'});
+  check(!document.getElementById('open-workspace-path-settings'),'empty window shows the wrong recovery');
+ });
+
 
 
  await test('suppressed skill opens one host confirmation without a duplicate toast',()=>{
@@ -39,6 +168,8 @@
   emit({type:'conversation_sync',sessionId:'A',editable:{target:{rowId:2,entityId:'preserved-editor-q'},text:'ORIGINAL_EDIT',attachments:images},turns:[]});
   messages.querySelector('.turn-edit-btn').click();
   const bubble=messages.querySelector('.message.user.editing'),editor=bubble.querySelector('.user-edit'),attempt=bubble.dataset.editRequestId;
+  emit({type:'image_failed',edit:true,sessionId:'A',editRequestId:attempt,imageId:'never-added',message:'Image exceeds size limit'});
+  check(document.getElementById('toast').textContent==='Image exceeds size limit','early edit attachment error was hidden');
   editor.value='UNSENT_EDIT_TEXT';editor.setSelectionRange(2,8);
   bubble.querySelector('.image-remove').click();
   emit({type:'image_pending',edit:true,sessionId:'A',editRequestId:attempt,imageId:'preserved-upload',fileName:'added.png'});
@@ -91,6 +222,51 @@
   emit({...second,type:'query_rewound'});check(editor.isConnected,'old submission from the same edit attempt closed the retry');
   emit({...retry,type:'query_rewound'});
   check(!messages.querySelector('.user-edit')&&messages.querySelector('.user-body').textContent==='NEW_UNSENT_EDIT','matching acknowledgement did not apply exact text');
+ });
+ await test('an edited question is not duplicated by a fast double submit and the following history',()=>{
+  reset();
+  emit({type:'history',sessionId:'A',viewGen:gen,items:[{id:'edit-dup-q',role:'user',text:'BEFORE_EDIT'},{id:'edit-dup-a',role:'assistant',text:'REPLY'}]});
+  emit({type:'conversation_sync',sessionId:'A',editable:{target:{rowId:1,entityId:'edit-dup-q'},text:'BEFORE_EDIT'},turns:[]});
+  messages.querySelector('.turn-edit-btn').click();
+  const editor=messages.querySelector('.message.user.editing');
+  editor.querySelector('.user-edit').value='AFTER_EDIT';
+  const button=editor.querySelector('[data-uedit="send"]');button.click();button.click();
+  const submissions=sent.filter(message=>message.type==='editLast');
+  check(submissions.length===1,'double edit click submitted twice');
+  emit({...submissions[0],type:'query_rewound',text:'AFTER_EDIT'});
+  check(messages.querySelectorAll('.message.user').length===1,'rewound edit duplicated the question');
+  emit({type:'history',sessionId:'A',viewGen:gen,items:[{id:'edit-dup-q-new',role:'user',text:'AFTER_EDIT'}]});
+  const questions=[...messages.querySelectorAll('.message.user')];
+  check(questions.length===1,'canonical history duplicated the edited question');
+  check(questions[0].querySelector('.user-body')?.textContent==='AFTER_EDIT','edited text lost after history');
+ });
+ await test('a rewind snapshot arriving before the edit acknowledgement keeps the previous question intact',()=>{
+  for(const accepted of [true,false]){
+   reset();
+   const past=[{id:'earlier',role:'user',text:'Previous question'},{id:'earlier-answer',role:'assistant',text:'Previous answer'}];
+   const history=items=>emit({type:'history',sessionId:'A',viewGen:gen,items});
+   const editable=(id,text,rowId)=>emit({type:'conversation_sync',sessionId:'A',editable:{target:{rowId,entityId:id},text},turns:[]});
+   history([...past,{id:'original',role:'user',text:'Original question'}]);
+   editable('original','Original question',3);
+   messages.querySelector('.turn-edit-btn').click();
+   const editor=messages.querySelector('.message.user.editing');
+   editor.querySelector('textarea').value='Revised question';
+   const button=editor.querySelector('[data-uedit="send"]');
+   button.click();button.click();
+   const submissions=sent.filter(msg=>msg.type==='editLast');
+   check(submissions.length===1,'second click sent another edit');
+   editable('earlier','Previous question',1);
+   history(past);
+   check(!messages.querySelector('.user-edit')&&input.value==='','rewind attached pending edit to previous question or composer');
+   if(accepted){
+    history([...past,{id:'replacement',role:'user',text:'Revised question'},{id:'reply',role:'assistant',text:'New reply'}]);
+    emit({...submissions[0],type:'query_rewound'});
+    check(messages.textContent.includes('Previous question')&&messages.textContent.includes('New reply')&&!messages.querySelector('.user-edit')&&input.value==='','late edit acknowledgement damaged the transcript');
+   }else{
+    emit({...submissions[0],type:'query_edit_rejected',message:'Edit failed'});
+    check(input.value==='Revised question','detached failed edit lost its draft');
+   }
+  }
  });
  await test('reasoning and tool-group choices survive both pagination and snapshot updates',()=>{
   reset();const items=[{id:'group-choice-q',role:'user',text:'GROUP_QUESTION'},{id:'group-choice-a',role:'assistant',text:'GROUP_REPLY',steps:[
@@ -553,6 +729,47 @@
   check(sent.some(message=>message.type==='retry')&&input.value==='Keep this draft','reconnect action erased the draft or was not sent');
  });
  await test('setup without usable credentials offers sign-in diagnostics and community recovery',()=>{reset();emit({type:'setup',reason:'No saved credentials',hint:'Original backend hint',picker:[]});const recovery=document.getElementById('setup-recovery');check(document.getElementById('setup-hint').textContent.length>20,'setup has no guidance');check(recovery.querySelector('details pre').textContent.includes('Original backend hint'),'setup lost original hint');recovery.querySelector('[data-act="community"]').click();recovery.querySelector('[data-act="copyDiagnostics"]').click();check(sent.some(message=>message.type==='openCommunity')&&sent.some(message=>message.type==='copyDiagnostics'),'setup recovery actions missing');recovery.querySelector('[data-act="retry"]').click();check(sent.some(message=>message.type==='retry'),'setup cannot reload sign-in');});
+ await test('unavailable plan recovery offers one API key entry with an explicit model choice',()=>{
+  reset();emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  const deepseek={providerId:'deepseek',providerName:'DeepSeek',modelId:'deepseek-flash',label:'deepseek-flash',hasKey:true,access:'api-key'};
+  const custom={providerId:'custom',providerName:'Custom',modelId:'custom-model',label:'custom-model',hasKey:true,access:'api-key'};
+  const disabled={...deepseek,modelId:'disabled-model',disabledReason:'Disabled'};
+  const personal={providerId:'account:bigmodel-individual-coding-plan',providerName:'Personal',modelId:'GLM-5.3',hasKey:true};
+  const picker=[deepseek,custom,disabled,personal];
+  emit({type:'setup',reason:'opaque backend failure',picker,recoveryStage:'create'});
+  check(document.getElementById('setup-title').textContent==='未能创建新会话','API-key recovery lost the creation stage');
+  emit({type:'setup',reason:'ZCode error -32601: Unknown method',picker,recoveryStage:'create'});
+  check(document.getElementById('setup-hint').textContent.includes('回退到之前可用的桌面端版本'),'protocol error during creation hid the compatibility advice');
+  emit({type:'setup',reason:'Original plan check',picker});
+  check(document.querySelector('#setup-recovery button').dataset.act==='retry'&&document.getElementById('setup-title').textContent==='无法完成桌面端登录检查','inconclusive sign-in check must prioritize retry');
+  emit({type:'setup',reason:'Original plan check',planUnavailable:true,picker});
+  check(document.querySelector('#setup-recovery button').dataset.act==='useApiKey','confirmed entitlement failure should prioritize the available key');
+  const setup=document.getElementById('setup'), overlay=document.getElementById('overlay');
+  const useKey=()=>setup.querySelector('[data-act="useApiKey"]');
+  check(setup.querySelector('#setup-title').textContent==='当前套餐不可用','confirmed plan failure was shown as a login error');
+  check(useKey()?.textContent==='使用 API Key'&&!setup.querySelector('#setup-list .overlay-item'),'setup did not provide one generic API key action');
+  check(!sent.some(message=>message.type==='selectModel'),'setup switched providers automatically');
+  useKey().click();
+  check(overlay.classList.contains('open')&&!setup.classList.contains('open'),'API key action did not open the model chooser');
+  const entries=[...overlay.querySelectorAll('button.overlay-item')];
+  check(entries.length===2&&entries.some(item=>item.textContent.includes('deepseek-flash'))&&entries.some(item=>item.textContent.includes('custom-model')),'chooser did not retain the enabled API-key models');
+  check(overlay.textContent.includes('DeepSeek')&&overlay.textContent.includes('Custom'),'API-key providers were not identified');
+  emit({type:'ui_language',language:'en',setting:'en'});
+  check(overlay.querySelector('#overlay-title').textContent==='Use API Key','API-key chooser title did not relocalize');
+  window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
+  check(!overlay.classList.contains('open')&&setup.classList.contains('open')&&document.activeElement===useKey(),'closing the chooser did not return focus to setup');
+  check(setup.querySelector('#setup-title').textContent==='The current plan is unavailable'&&useKey().textContent==='Use API Key','setup did not relocalize while choosing an API key');
+  useKey().click();overlay.querySelector('button[data-item-id="custom/custom-model"]').click();
+  const chosen=sent.filter(message=>message.type==='selectModel');
+  check(chosen.length===1&&chosen[0].providerId==='custom'&&chosen[0].modelId==='custom-model'&&chosen[0].restart===true,'API-key choice did not restart with the explicitly selected model');
+  emit({type:'setup',reason:'Original plan check',planUnavailable:true,picker:[deepseek,disabled]});
+  useKey().click();
+  const single=sent.filter(message=>message.type==='selectModel').at(-1);
+  check(!overlay.classList.contains('open')&&single.providerId==='deepseek'&&single.modelId==='deepseek-flash'&&single.restart===true,'sole API-key model did not restart directly');
+  emit({type:'setup',reason:'Original plan check',planUnavailable:true,picker:[disabled]});
+  check(!useKey()&&setup.querySelector('[data-act="retry"]'),'setup offered an unavailable API-key action or lost retry');
+  setup.querySelector('[data-act="retry"]').click();
+ });
  await test('math renders securely outside code, updates after closure and loads bundled fonts',()=>{reset();emit({type:'assistant_text_delta',partId:'formula-stream',fullText:'Incomplete $x_1'});check(!messages.querySelector('.katex'),'unfinished formula rendered too early');const text=String.raw`Inline $x_1^2$ and \(\frac{1}{2}\).
 
 $$\begin{pmatrix}1&2\\3&4\end{pmatrix}$$
@@ -564,6 +781,24 @@ Cost $3 and $5.
 $\unknownCommand{<script>}$
 
 $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit({type:'assistant_text_delta',partId:'formula-stream',fullText:text});check(messages.querySelectorAll('.katex').length>=4,'expected four formulas or code/currency misclassified');check(messages.querySelector('math')&&messages.querySelector('.katex-html'),'sanitizer damaged math accessibility or visual markup');check(messages.querySelector('code').textContent==='$raw_code$','inline code changed');check(messages.textContent.includes('Cost $3 and $5.'),'prices converted to math');check(!messages.querySelector('img[src^="https:"]')&&!messages.querySelector('script'),'unsafe formula markup survived');check(![...document.fonts].some(face=>face.family.replaceAll('"','')==='KaTeX_Main'),'formula fonts are still bundled');const katex=messages.querySelector('.katex');check(getComputedStyle(katex).fontFamily.includes('KaTeX'),'math stylesheet missing');emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});emit({type:'status',sessionId:'A',status:'completedSuccess'});const hint=messages.querySelector('.math-font-hint');check(hint?.textContent==='美化公式','completed formula reply has no font hint');hint.click();check(sent.some(message=>message.type==='installMathFonts'),'font hint did not request the download');emit({type:'math_fonts',mode:'on',status:'downloading'});check(messages.querySelector('.math-font-hint')?.textContent==='正在下载','download state missing');check(messages.querySelector('.math-font-hint').disabled,'download hint stayed clickable');emit({type:'math_fonts',mode:'on',status:'ready',css:`@font-face{font-family:\"KaTeX_Main\";src:url(\"${mathFontFixture}\") format(\"woff2\");font-weight:400;font-style:normal;font-display:swap}`});check(!messages.querySelector('.math-font-hint'),'font hint stayed after fonts were ready');check(document.getElementById('math-font-faces')?.textContent.includes('KaTeX_Main'),'ready fonts were not applied');emit({type:'math_fonts',mode:'off',status:'disabled',css:''});check(!document.getElementById('math-font-faces'),'disabled formula fonts kept their stylesheet');});
+ await test('formula positioning keeps generated styles but rejects style from reply HTML',()=>{
+  for (const streaming of [true,false]) {
+   reset();
+   const text=String.raw`Inline $\frac{1}{2}$ and $x^2$.
+
+<span id="forged-formula" class="katex" data-zcode-formula="fake" style="position:fixed">Untrusted HTML</span>
+
+$\htmlStyle{position:fixed}{denied}$`;
+   emit({type:'assistant_text_delta',partId:'formula-layout',authoritative:true,streaming,fullText:text});
+   const fraction=messages.querySelector('.mfrac .vlist');
+   const items=[...messages.querySelectorAll('.mfrac .vlist > span')];
+   const offsets=new Set(items.filter(item=>item.style.top).map(item=>item.getBoundingClientRect().top));
+   check(fraction?.style.height&&fraction.getBoundingClientRect().height>0&&offsets.size>=2,'fraction layout lost KaTeX positioning');
+   check(!messages.querySelector('#forged-formula').hasAttribute('style'),'an HTML class or fake slot bypassed the style filter');
+   check(!messages.querySelector('[data-zcode-formula]'),'formula placeholders remained in the reply');
+   check(![...messages.querySelectorAll('[style]')].some(node=>node.style.position==='fixed'),'a formula injected arbitrary styles');
+  }
+ });
  await test('formula font hint stays on the latest formula reply',()=>{reset();emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});emit({type:'math_fonts',mode:'auto',status:'absent'});emit({type:'history',sessionId:'A',viewGen:gen,items:[{id:'font-q1',role:'user',text:'FIRST_FORMULA'},{id:'font-a1',role:'assistant',text:'First $x$.'},{id:'font-q2',role:'user',text:'SECOND_PLAIN'},{id:'font-a2',role:'assistant',text:'No math here.'},{id:'font-q3',role:'user',text:'THIRD_FORMULA'},{id:'font-a3',role:'assistant',text:'Third $y$.'}]});const hints=[...messages.querySelectorAll('.math-font-hint')];check(hints.length===1,'expected one formula font hint');check(hints[0].closest('.reply-meta')?.dataset.copyText?.includes('Third'),'hint was not on the latest formula reply');emit({type:'math_fonts',mode:'off',status:'disabled'});check(!messages.querySelector('.math-font-hint'),'font hint remained after it was turned off');});
  await test('partial history never mounts a floating collapse button above its process',()=>{reset();emit({type:'history',sessionId:'A',viewGen:gen,truncated:true,items:[{id:'partial-work',role:'assistant',text:'PARTIAL_FINAL',steps:[{kind:'reasoning',text:'PARTIAL_WORK'},{kind:'text',text:'PARTIAL_FINAL'}]}]});check(messages.querySelector('.history-more'),'more history button missing');check(!messages.querySelector('.turn-collapse-btn'),'orphan collapse icon appears without question footer');emit({type:'historyOlder',sessionId:'A',viewGen:gen,more:false,items:[{id:'partial-root',role:'user',text:'PARTIAL_QUESTION'}]});check(messages.querySelector('.message.user + .msg-meta .turn-collapse-btn'),'actual question lost collapse action');});
  await test('long task pagination joins process blocks and every fold remains usable',()=>{reset();const row=(id,role,text,n,extra={})=>({id,role,text,rowId:n,logEpoch:'long-epoch',turnId:'long-task',...extra});emit({type:'history',sessionId:'A',viewGen:gen,truncated:true,items:[row('p3','assistant','FINAL_LONG_ANSWER',3,{steps:[{kind:'reasoning',text:'LAST_THOUGHT'},{kind:'text',text:'FINAL_LONG_ANSWER'}]})]});check(!messages.querySelector('.turn-hidden'),'partial task hidden without a question');messages.querySelector('.history-more').click();emit({type:'historyOlder',sessionId:'A',viewGen:gen,more:true,items:[row('p2','assistant','',2,{steps:[{kind:'reasoning',text:'MIDDLE_THOUGHT'}]})]});check(messages.querySelectorAll('.work-fold').length===1,'pagination split one task into duplicate work blocks');messages.querySelector('.history-more').click();emit({type:'historyOlder',sessionId:'A',viewGen:gen,more:false,items:[row('p1','user','LONG_TASK_QUESTION',1)]});const user=messages.querySelector('.message.user');user.nextElementSibling.querySelector('.turn-collapse-btn').click();check(messages.querySelectorAll('.turn-fold-bar').length===1,'stale fold bars survived loading');messages.querySelector('.turn-fold-bar').click();check(!messages.querySelector('.turn-hidden'),'fold cannot reopen after paging');emit({type:'history',sessionId:'A',viewGen:gen,truncated:true,items:[row('p3','assistant','UPDATED_FINAL_ANSWER',3,{steps:[{kind:'reasoning',text:'LAST_THOUGHT'},{kind:'text',text:'UPDATED_FINAL_ANSWER'}]})]});check(messages.textContent.includes('LONG_TASK_QUESTION')&&messages.textContent.includes('MIDDLE_THOUGHT'),'live snapshot erased loaded pages');check(!messages.querySelector('.history-more'),'completed pagination reset by limited snapshot');check(!messages.querySelector('.turn-hidden'),'open task reset after snapshot');emit({type:'history',sessionId:'A',viewGen:gen,truncated:true,items:[{id:'new-epoch-answer',role:'assistant',text:'NEW_EPOCH',rowId:3,logEpoch:'new-epoch',turnId:'new-task'}]});check(!messages.textContent.includes('LONG_TASK_QUESTION'),'new log epoch retained stale loaded pages');});
@@ -576,6 +811,26 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   {id:'multi-insert-two',role:'user',turnId:'multi-insert-task',text:'MULTI_INSERT_TWO',createdAt:91000},
   {id:'multi-final',role:'assistant',turnId:'multi-insert-task',text:'MULTI_FINAL',createdAt:91000,endedAt:121000,workDurationMs:120000,steps:[{kind:'reasoning',text:'MULTI_FINAL_WORK'},{kind:'text',text:'MULTI_FINAL'}]}
  ]});const folds=[...messages.querySelectorAll('.work-fold')];check(folds.length===3,'two visible insertions did not produce exactly three work segments');check(folds.map(f=>Number(f.dataset.durationMs)).join(',')==='30000,60000,30000','segment clocks inherited the task-wide duration');check(folds.map(f=>f.querySelector('.work-fold-label').textContent).join('|')==='已工作 30 秒|已工作 1 分|已工作 30 秒','a continuation hid its independently calculated duration');});
+ await test('background completion starts a second reply below the finished answer during streaming and replay',()=>{
+  reset();
+  const question={id:'download',role:'user',text:'Progress?'};
+  const progress={role:'assistant',turnId:'first',text:'Progress reply',createdAt:5000,workDurationMs:5000,work:{text:'Checking progress'}};
+  const boundary={role:'assistant',turnId:'second',text:'',backgroundTurnStart:true,createdAt:10000};
+  const history=(items,activeSince=0)=>emit({type:'history',sessionId:'A',viewGen:gen,items,activeSince});
+  const answers=()=>[...messages.querySelectorAll(':scope > .message.assistant')].map(node=>node.textContent);
+  history([question,progress]);
+  history([question,progress,{...boundary,running:true}],10000);
+  emit({type:'assistant_reasoning_delta',partId:'verifying',fullText:'Checking result',authoritative:true});
+  emit({type:'tool_call',toolCallId:'verify',toolName:'Read',status:'running'});
+  const footers=()=>[...messages.querySelectorAll(':scope > .reply-meta')].map(node=>[node.dataset.copyText,Number(node.dataset.sentAt)]);
+  check(JSON.stringify(footers())===JSON.stringify([['Progress reply',5000]]),'live follow-up removed or changed the earlier footer');
+  const first=messages.querySelector(':scope > .message.assistant'),tool=document.getElementById('tool-verify');
+  check(first?.textContent.includes('Progress reply')&&!!(first.compareDocumentPosition(tool)&Node.DOCUMENT_POSITION_FOLLOWING),'live work appeared above the finished reply');
+  history([question,progress,boundary,{role:'assistant',turnId:'second',text:'Updated',createdAt:17000,work:{text:'Checking result'},workDurationMs:7000}]);
+  check(JSON.stringify(footers())===JSON.stringify([['Progress reply',5000],['Updated',17000]]),'reply copy text or timestamp crossed the background boundary');
+  check(answers().length===2&&answers()[0].includes('Progress reply')&&answers()[1].includes('Updated'),'history folded the earlier answer into later work');
+  check([...messages.querySelectorAll('.work-fold')].map(f=>f.dataset.durationMs).join(',')==='5000,7000','background turn inherited the previous clock');
+ });
  await test('backend hidden runtime rows across two turn IDs render one workbar for one visible prompt',()=>{reset();emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});emit({type:'history',sessionId:'A',viewGen:gen,items:window.workbarBackendHistory});const users=[...messages.querySelectorAll('.message.user:not(.queued)')];check(users.length===1&&users[0].dataset.rawText==='FIXTURE_QUESTION','hidden backend inputs appeared as visible questions');const folds=[...messages.querySelectorAll('.work-fold')];check(folds.length===1,'adjacent backend turns split one visible task into multiple workbars');check(folds[0].dataset.durationMs==='350000','merged workbar did not sum each backend turn duration exactly once');check(messages.textContent.includes('FIXTURE_THOUGHT_BEFORE')&&messages.textContent.includes('FIXTURE_INTERMEDIATE_REPLY')&&messages.textContent.includes('FIXTURE_THOUGHT_AFTER')&&messages.textContent.includes('FIXTURE_FINAL_REPLY'),'merging backend turns lost assistant output');check(!messages.textContent.includes('FIXTURE_HIDDEN_'),'hidden backend context leaked into transcript');});
  await test('active inserted task has only one running clock and stops all earlier segments',()=>{reset();const items=[{id:'active-root',role:'user',turnId:'active-task',text:'ACTIVE_ROOT'},{id:'active-old',role:'assistant',turnId:'active-task',running:true,createdAt:Date.now()-60000,text:'',steps:[{kind:'reasoning',text:'OLD_ACTIVE_PROCESS'}]},{id:'active-insert',role:'user',turnId:'active-task',text:'ACTIVE_INSERT'},{id:'active-tail',role:'assistant',turnId:'active-task',running:true,createdAt:Date.now()-60000,text:'',steps:[{kind:'reasoning',text:'CURRENT_ACTIVE_PROCESS'}]}];emit({type:'history',sessionId:'A',viewGen:gen,activeSince:Date.now()-60000,items});check(messages.querySelectorAll('.work-fold[data-state="running"]').length===1,'insertion left multiple running clocks');check(messages.querySelector('.work-fold').dataset.continuation==='1','earlier active segment still pretends to run');emit({type:'history',sessionId:'A',viewGen:gen,items:items.map(item=>({...item,running:false,workDurationMs:item.role==='assistant'?65000:undefined,endedAt:Date.now()}))});check(!messages.querySelector('.work-fold[data-state="running"]'),'completed task kept a running segment');check(messages.querySelectorAll('.work-fold[data-duration-ms="65000"]').length===1,'completed active task counted time twice');});
  await test('git cards stay with their original questions across repeated updates',()=>{reset();emit({type:'history',sessionId:'A',viewGen:gen,items:[{id:'git-owner-one',role:'user',text:'FIRST_GIT_TASK'},{id:'git-answer-one',role:'assistant',text:'FIRST_GIT_REPLY'},{id:'git-owner-two',role:'user',text:'SECOND_GIT_TASK'},{id:'git-answer-two',role:'assistant',text:'SECOND_GIT_REPLY'}]});const turn=(id,text,rowId)=>({turnId:id,userText:text,fileChanges:{target:{rowId,entityId:id},summary:{files:1,additions:2,deletions:1},canRewind:true}});for(let i=0;i<3;i++)emit({type:'conversation_sync',sessionId:'A',editable:null,turns:[turn('git-one','FIRST_GIT_TASK',1),turn('git-two','SECOND_GIT_TASK',2)]});const first=messages.querySelector('[data-turn-id="git-one"]');const secondUser=messages.querySelector('[data-jump="git-owner-two"]');check(!!(first.compareDocumentPosition(secondUser)&Node.DOCUMENT_POSITION_FOLLOWING),'first git card migrated to last task');check(messages.querySelectorAll('.git-changes').length===2,'git cards duplicated');});
@@ -843,6 +1098,21 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   const fail=messages.querySelectorAll('.goal-mark')[1];
   check(fail&&fail.classList.contains('failed')&&fail.textContent.includes('目标未达成'),'failed goal marker wrong: '+(fail?.textContent||''));
  });
+ await test('context compaction keeps the previous answer copy button and time',()=>{
+  reset();
+  const earlier=[
+   {id:'prior-q',role:'user',turnId:'prior',text:'A question',createdAt:Date.now()-5000},
+   {id:'prior-a',role:'assistant',turnId:'prior',text:'An answer'},
+  ];
+  emit({type:'history',sessionId:'A',viewGen:gen,activeSince:Date.now(),items:[...earlier,
+   {id:'compact-q',role:'user',turnId:'compact',text:'/compact'},
+   {id:'compact-a',role:'assistant',turnId:'compact',text:'',steps:[{kind:'compact',status:'running',origin:'manual'}]},
+  ]});
+  const footers=messages.querySelectorAll('.reply-meta:not([hidden])');
+  check(footers.length===1&&footers[0].dataset.copyText==='An answer','compression removed the previous answer footer');
+  check(footers[0].querySelector('.msg-copy')&&!footers[0].querySelector('.msg-time').hidden,'previous reply controls missing');
+ });
+
  await test('compact timeline shows compressing then compressed like the desktop',()=>{
   reset();
   emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
@@ -1234,7 +1504,7 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
  await test('switch hold blocks streaming until history',()=>{reset();emit({type:'view_reset',viewGen:++gen});emit({type:'assistant_text_delta',fullText:'不应显示',partId:'old'});check(!messages.textContent.includes('不应显示'),'held stream rendered');emit({type:'session_ready',sessionId:'B',viewGen:gen});emit({type:'history',sessionId:'B',viewGen:gen,items:[]});emit({type:'assistant_text_delta',fullText:'新会话内容',partId:'fresh'});check(messages.textContent.includes('新会话内容'),'stream did not resume');});
  await test('permissions cannot be answered after interruption',()=>{reset();emit({type:'permission_request',requestId:'audit-permission',toolName:'edit',options:[{optionId:'allow_once',kind:'allow_once',name:'Allow'}]});emit({type:'status',sessionId:'A',status:'completedInterrupted'});document.querySelector('#perm-audit-permission button').click();check(!sent.some(m=>m.type==='permissionAnswer'),'resolved permission accepted a second answer');});
  await test('tool status terminal acknowledgement rejects regression',()=>{reset();emit({type:'tool_call',toolCallId:'audit-tool',toolName:'read',status:'completed',outputText:'完整输出'});emit({type:'tool_call',toolCallId:'audit-tool',status:'running'});const tool=document.getElementById('tool-audit-tool');check(tool.dataset.toolStatus==='completed','completed tool regressed');check(tool.textContent.includes('完整输出'),'tool output lost');});
- await test('unsafe Markdown is sanitized',()=>{reset();emit({type:'assistant_text_delta',partId:'safe',authoritative:true,streaming:false,fullText:'<img src=x onerror="window.auditXss=true"><script>window.auditXss=true</script><a href="javascript:alert(1)">bad</a>\n\n```js\nconst x = "<script>";\n```'});check(!messages.querySelector('script,[onerror],[onclick],a[href^="javascript:"]'),'unsafe markup survived');check(messages.querySelector('.code-block code')?.textContent.includes('const x'),'code block lost content');});
+ await test('unsafe Markdown is sanitized',()=>{reset();emit({type:'assistant_text_delta',partId:'safe',authoritative:true,streaming:false,fullText:'<style>body{background:url("javascript:alert(1)")}</style><div style="color:red" onclick="alert(1)"><img src=x onerror="window.auditXss=true"><script>window.auditXss=true</script><a href="javascript:alert(1)">bad</a>\n\n```js\nconst x = "<script>";\n```'});check(!messages.querySelector('script,style,[style],[onerror],[onclick],a[href^="javascript:"]'),'unsafe markup survived');check(messages.querySelector('.code-block code')?.textContent.includes('const x'),'code block lost content');});
  await test('literal backticks do not add Markdown cards or change code across stream and history',()=>{
   for(const text of ['```javascript\nconst fence = "```";\n```','````markdown\n```javascript\nconst x = 1;\n````','~~~javascript\nconst x = "<tag>";','```typescript\nconst example = "**Z.ai Built-in Tool: webReader**";\n```']){
    reset();emit({type:'assistant_text_delta',partId:'literal-fences',fullText:text,authoritative:true});
@@ -1254,7 +1524,7 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   await test(`usage bounds and clear ${language}`,()=>{reset();emit({type:'ui_language',language,setting:language});emit({type:'context_usage',used:0,max:128000,quota:[{label:'5 小时',remainingPercent:100,usedPercent:0},{label:'每周',remainingPercent:-5,usedPercent:105}]});check(document.getElementById('usage-context-percent').textContent==='0%','zero context must be known');check(document.getElementById('usage-weekly').getAttribute('aria-valuenow')==='100','weekly overlimit unbounded');emit({type:'context_usage',used:NaN,max:Infinity,quota:[{label:'每周',remainingPercent:NaN,usedPercent:NaN}]});check([...document.querySelectorAll('.usage-cell-value')].every(n=>n.textContent==='—'),'nonfinite usage displayed');check(!document.getElementById('context-meter').hidden,'quota toggle unavailable while waiting');});
   await test(`usage narrow layout ${language}`,()=>{reset();emit({type:'ui_language',language,setting:language});emit({type:'context_usage',used:99999,max:128000,quota:[{label:'5 小时',remainingPercent:0,usedPercent:100},{label:'每周',remainingPercent:0,usedPercent:100}]});const panel=document.getElementById('usage-panel');if(panel.hidden)document.getElementById('context-meter').click();const rects=[...panel.querySelectorAll('.usage-cell')].map(n=>n.getBoundingClientRect());check(panel.getBoundingClientRect().height<=52,'usage panel taller than compact labels and details');check(rects.every(r=>r.top===rects[0].top),'usage cells wrapped');check(panel.scrollWidth<=panel.clientWidth,'usage overflow');check(document.documentElement.scrollWidth<=document.documentElement.clientWidth,'whole sidebar horizontal overflow');});
   await test(`language preserves composer and session title ${language}`,()=>{reset();type('未发送 Copy 已工作 头发');emit({type:'ui_language',language,setting:language});check(input.value==='未发送 Copy 已工作 头发','draft translated');check(document.getElementById('session-title').value==='自定义会话头发发布','session title translated');});
-  await test(`language refreshes existing Markdown code copy button ${language}`,()=>{reset();emit({type:'ui_language',language:'en',setting:'en'});emit({type:'assistant_text_delta',partId:'code',authoritative:true,streaming:false,fullText:'```js\nconsole.log("hello");\n```'});emit({type:'ui_language',language,setting:language});const label=messages.querySelector('.code-block .copy-btn')?.textContent;check(label===(language==='en'?'Copy':'复制') || language==='zh-TW'&&label==='複製',`copy label is ${label}`);});
+  await test(`language refreshes existing Markdown code copy button ${language}`,()=>{reset();emit({type:'ui_language',language:'en',setting:'en'});emit({type:'assistant_text_delta',partId:'code',authoritative:true,streaming:false,fullText:'```js\nconsole.log("hello");\n```'});emit({type:'ui_language',language,setting:language});const button=messages.querySelector('.code-block .copy-btn');const expected=language==='en'?'Copy':language==='zh-TW'?'複製':'复制';check(!!button?.querySelector('svg')&&button.title===expected&&button.getAttribute('aria-label')===expected,`copy icon/label is missing or stale: title=${button?.title}, aria-label=${button?.getAttribute('aria-label')}`);});
  }
  await test('restored completed history stays idle after shorter replay',()=>{reset();emit({type:'history',sessionId:'A',viewGen:gen,items:[{id:'completed',role:'assistant',text:'已完成的完整正文',running:false,steps:[{kind:'text',partId:'completed-body',text:'已完成的完整正文'}]}]});emit({type:'assistant_text_delta',partId:'completed-body',fullText:'已完成的完整',streaming:false,authoritative:true});check(!sendBtn.classList.contains('stop'),'complete metadata made generation active');});
  await test('retry ignores repeated clicks and other error cards until the retry ends',()=>{
@@ -1391,8 +1661,129 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
  });
  await test('composer actions share size and vertical alignment',()=>{reset();emit({type:'status',sessionId:'A',status:'running'});type('SIZE_TEST');const rects=['insert-now-btn','send-btn','stop-btn','context-meter','model-chip','mode-chip','thought-chip'].map(id=>document.getElementById(id).getBoundingClientRect());check(rects.every(r=>r.height===28),'composer control height differs');check(rects.slice(0,3).every(r=>r.width===28),'action button size differs');check(rects.every(r=>Math.abs(r.top-rects[0].top)<=1),'composer controls are misaligned');});
  await test('context ring and usage bar share warning thresholds and clear stale warnings',()=>{reset();const meter=document.getElementById('context-meter');const ring=meter.querySelector('.context-ring');const five=meter.querySelector('.five-hour-ring');const cell=document.getElementById('usage-context');for(const [used,warm,hot] of [[80,true,false],[95,false,true],[20,false,false]]){emit({type:'context_usage',used,max:100});check(ring.classList.contains('warn')===warm&&cell.classList.contains('warm')===warm,'ring and bar warning disagree');check(ring.classList.contains('hot')===hot&&cell.classList.contains('hot')===hot,'ring and bar critical state disagree');}emit({type:'context_usage',used:50,max:100,quota:[{label:'5 小时',remainingPercent:5,usedPercent:95}]});check(five.classList.contains('hot')&&!ring.classList.contains('hot')&&!ring.classList.contains('warn'),'five-hour ring thresholds diverge');emit({type:'context_usage'});check(!ring.classList.contains('warn')&&!ring.classList.contains('hot'),'unknown context retained warning');check(!five.classList.contains('warn')&&!five.classList.contains('hot'),'stale five-hour warning retained');});
- await test('five-hour ring never borrows the first non-five-hour quota bucket',()=>{reset();const ring=document.querySelector('.five-hour-ring');const tip=document.getElementById('five-hour-ring-tip');emit({type:'context_usage',used:1,max:100,quota:[{label:'每周',remainingPercent:5,usedPercent:95},{label:'DeepSeek',remainingAmount:2,currency:'CNY'}]});check(tip.hidden,'ring appeared without a five-hour percentage bucket');check(!ring.classList.contains('hot')&&!ring.classList.contains('warn'),'non-five-hour quota colored the ring');emit({type:'context_usage',used:1,max:100,quota:[{label:'每周',remainingPercent:100,usedPercent:0},{label:'5 小时',remainingPercent:5,usedPercent:95}]});check(!tip.hidden&&ring.classList.contains('hot'),'ring did not use the explicit five-hour bucket');});
+ await test('terminal output and diagnostics append to the current draft without sending',()=>{
+  reset();
+  type('Explain this failure');
+  const input=document.getElementById('input');
+  const terminal='Terminal selection\n````text\noutput with ```\n````';
+  const diagnostic='VS Code problems\n```text\nsrc/app.ts:2:3 [Error ts 2322] Type mismatch\n```';
+  emit({type:'addContextText',text:terminal});
+  emit({type:'addContextText',text:diagnostic});
+  const expected=['Explain this failure',terminal,diagnostic].join('\n\n');
+  check(input.value===expected&&input.selectionStart===expected.length,'context was not appended intact');
+  check(!window.sent.some(message=>message.type==='send'),'context insertion sent the draft');
+  check(JSON.stringify(window.savedState.composerDrafts).includes('Type mismatch'),'context was not persisted with the draft');
+ });
+ await test('Start Plan ring follows the confirmed family, model and active quota periods',()=>{
+  reset();
+  const select=(modelId,providerId='account:bigmodel-start-plan')=>emit({type:'models',current:{providerId,modelId},available:[]});
+  const tip=document.getElementById('five-hour-ring-tip'), count=tip.querySelector('text');
+  for(const version of ['5.3','5.4']){
+   const full='GLM-'+version, flash=full+'-Flash';
+   const bucket=(id,label,pct,range={})=>({label,remainingPercent:pct,startBucket:{family:'bigmodel',models:[id.toLowerCase()],clockOffset:0,...range}});
+   const day=bucket(flash,'Daily',8), other=bucket(full,'Standard',60), night=bucket(flash,'Night',85);
+   select(flash);
+   emit({type:'context_usage',quota:[other,day,night]});
+   check(!tip.hidden&&count.textContent==='2'&&tip.title.includes('Night')&&tip.title.includes('Daily')&&!tip.title.includes('Standard'),'overlapping buckets should show both Flash balances');
+   select(full);
+   check(!tip.hidden&&!count.textContent&&tip.title.includes('Standard')&&!tip.title.includes('Daily'),'model switch retained Flash balances');
+   select(flash,'builtin:bigmodel-start-plan');
+   emit({type:'context_usage',quota:[day,bucket(flash,'Upcoming',80,{startsAt:Date.now()+60000}),bucket(flash,'Expired',12,{endsAt:Date.now()-1})]});
+   check(!count.textContent&&tip.title.includes('Daily')&&!tip.title.includes('Upcoming')&&tip.querySelector('svg').classList.contains('hot'),'single current bucket did not drive percentage ring');
+   select(flash,'account:zai-start-plan');
+   check(tip.hidden,'another family inherited the cached daily quota');
+  }
+ });
+ await test('five-hour ring never borrows the first non-five-hour quota bucket',()=>{reset();emit({type:'models',current:{providerId:'account:bigmodel-team-coding-plan',modelId:'GLM-5.3'},available:[]});const ring=document.querySelector('.five-hour-ring');const tip=document.getElementById('five-hour-ring-tip');emit({type:'context_usage',used:1,max:100,quota:[{label:'每周',remainingPercent:5,usedPercent:95},{label:'DeepSeek',remainingAmount:2,currency:'CNY'}]});check(tip.hidden,'ring appeared without a five-hour percentage bucket');check(!ring.classList.contains('hot')&&!ring.classList.contains('warn'),'non-five-hour quota colored the ring');emit({type:'context_usage',used:1,max:100,quota:[{label:'每周',remainingPercent:100,usedPercent:0},{label:'5 小时',remainingPercent:5,usedPercent:95}]});check(!tip.hidden&&ring.classList.contains('hot'),'ring did not use the explicit five-hour bucket');});
  await test('toolbar keyboard focus remains inside its clipping container',()=>{reset();emit({type:'models',current:{providerId:'vendor',modelId:'GLM-5.3'}});const root=document.documentElement;const names=['--vscode-foreground','--vscode-textLink-foreground'];const prev=names.map(n=>root.style.getPropertyValue(n));try{root.style.setProperty(names[0],'#333333');root.style.setProperty(names[1],'#006ab1');const model=document.getElementById('model-chip');model.focus();const style=getComputedStyle(model);check(model.matches(':focus-visible')&&style.outlineStyle!=='none','keyboard focus indicator missing');const rect=model.getBoundingClientRect();const parent=model.parentElement.getBoundingClientRect();const spread=parseFloat(style.outlineWidth)+parseFloat(style.outlineOffset);check(rect.top-spread>=parent.top-.1&&rect.bottom+spread<=parent.bottom+.1,'toolbar clips keyboard focus outline');}finally{names.forEach((n,i)=>prev[i]?root.style.setProperty(n,prev[i]):root.style.removeProperty(n));}});
+ await test('model picker keeps keyboard focus on the same model when its catalog refreshes',()=>{
+  reset();
+  const model=modelId=>({providerId:'vendor',modelId,label:modelId,hasKey:true});
+  const available=['first','middle','last'].map(model);
+  const update=(items,needsSelection)=>emit({type:'models',available:items,needsSelection});
+  const down=()=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+  update(available,true);
+  check(document.activeElement.dataset.itemId==='vendor/first','auto open did not focus a model');
+  down();
+  check(document.activeElement.dataset.itemId==='vendor/middle','arrow navigation did not advance');
+  update([model('added'),...available],true);
+  check(document.activeElement.dataset.itemId==='vendor/middle','refresh lost focus identity');
+  down();
+  check(document.activeElement.dataset.itemId==='vendor/last','keyboard stopped working after refresh');
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ });
+ await test('an unconfirmed send keeps the question without offering a retry or interrupting real output',()=>{
+  const verify=(sessionId,running)=>{
+   reset(sessionId);type('CHECK_THE_QUESTION');sendBtn.click();
+   const request=sent.find(m=>m.type==='send');
+   if(running)emit({type:'status',sessionId,status:'running'});
+   emit({type:'send_unconfirmed',sessionId,commandId:request.commandId,running,message:'Awaiting confirmation'});
+   check(messages.querySelector('.message.user').textContent.includes('CHECK_THE_QUESTION'),'original question lost');
+   check(!input.value&&!messages.querySelector('.message.error, [data-act="retryLast"]'),'uncertain send treated as a rejection');
+   check(document.getElementById('stop-btn').hidden===!running,'timeout changed the wrong generation state');
+  };
+  verify('waiting-for-send',false);
+  verify('already-running',true);
+  emit({type:'status',sessionId:'already-running',status:'completedSuccess'});
+ });
+ await test('only a matching transcript command clears an unconfirmed send',()=>{
+  const sessionId='confirm-from-history',panel=document.getElementById('unconfirmed-sends');
+  reset(sessionId);type('MAY_HAVE_BEEN_SENT');sendBtn.click();
+  const request=sent.find(message=>message.type==='send');
+  const outcome={type:'send_unconfirmed',sessionId,commandId:request.commandId,running:false,message:'Acknowledgement missing'};
+  emit(outcome);check(!panel.hidden,'missing acknowledgement lost the draft');
+  const historicalQuestion={id:'historical-confirmed',role:'user',text:request.text,sourceCommandId:'another-command'};
+  emit({type:'history',sessionId,viewGen:gen,items:[historicalQuestion]});
+  check(!panel.hidden,'identical text cleared the wrong draft');
+  emit({type:'history',sessionId,viewGen:gen,items:[{...historicalQuestion,id:'the-confirmed-command',sourceCommandId:request.commandId}]});
+  check(panel.hidden&&!input.value,'confirmed message remained recoverable');
+  emit(outcome);check(panel.hidden,'a late timeout resurrected an already confirmed send');
+ });
+ await test('an unconfirmed queue submission preserves the draft until the server lists it',()=>{
+  const sessionId='confirm-from-queue',panel=document.getElementById('unconfirmed-sends');
+  reset(sessionId);emit({type:'status',sessionId,status:'running'});type('MAY_BE_QUEUED');sendBtn.click();
+  const request=sent.find(message=>message.type==='insert');
+  check(Object.values(savedState.submittedDrafts).some(draft=>draft.text===request.text),'queued input not persisted before admission');
+  emit({type:'send_unconfirmed',sessionId,commandId:request.queueItemId,insertion:true,running:true});
+  check(!panel.hidden&&!input.value&&!document.querySelector('#queue-zone .message.queued'),'uncertain queue card still claims it is pending');
+  check(!document.getElementById('stop-btn').hidden,'queue timeout stopped the active turn');
+  emit({type:'queue_sync',sessionId,items:[{queueItemId:'server-queue-id',text:request.text,sourceCommandId:request.queueItemId}]});
+  check(panel.hidden&&document.querySelector('#queue-zone .message.queued')?.textContent.includes(request.text),'late admission not reflected');
+ });
+ await test('file references stop at the host limit and the message stays intact',()=>{
+  const sessionId='reference-limit';reset(sessionId);type('DRAFT_AT_REFERENCE_LIMIT');
+  for(let i=0;i<=100;i++){
+   const file=`ref-${i}.ts`,chip={path:`/test/${file}`,relPath:file};
+   emit({type:i%2===0?'addChip':'file_added',sessionId,chip});
+  }
+  check(document.getElementById('toast').textContent.includes('100'),'the limit was not explained');
+  check(input.value==='DRAFT_AT_REFERENCE_LIMIT','adding a reference lost the draft');
+  sendBtn.click();const request=sent.find(message=>message.type==='send');
+  check(request?.chips.length===100&&request.text==='DRAFT_AT_REFERENCE_LIMIT','the outgoing request does not match the host limit');
+  emit({type:'send_admitted',sessionId,commandId:request.commandId});
+ });
+ await test('the shared send validator keeps a draft with an oversized file selection',()=>{
+  const sessionId='oversized-selection',text='KEEP_DRAFT_FOR_SMALLER_SELECTION';
+  reset(sessionId);emit({type:'ui_language',language:'en',setting:'en'});type(text);
+  emit({type:'addChip',chip:{path:'/test/large.txt',relPath:'large.txt',selectionStart:1,selectionEnd:2,selectedText:'x'.repeat(16*1024*1024+1)}});
+  sendBtn.click();
+  check(!sent.some(message=>message.type==='send')&&input.value===text,'invalid draft was consumed or sent');
+  check(document.getElementById('toast').textContent.includes('Shorten the selection'),'missing guidance to shrink the selection');
+  check(document.getElementById('stop-btn').hidden,'a rejected draft started a spinner');
+  document.querySelector('#attachments .ctx-chip button').click();sendBtn.click();
+  const request=sent.find(message=>message.type==='send');check(request?.text===text,'edited draft cannot be sent');
+  emit({type:'send_admitted',sessionId,commandId:request.commandId});
+ });
+ await test('a disconnect preserves the unconfirmed draft and offers reconnection without resending',()=>{
+  const sessionId='exit-before-ack',panel=document.getElementById('unconfirmed-sends');
+  reset(sessionId);type('VERIFY_BEFORE_SENDING_AGAIN');sendBtn.click();
+  const request=sent.find(message=>message.type==='send');
+  emit({type:'status',sessionId,status:'exited'});
+  emit({type:'send_unconfirmed',sessionId,commandId:request.commandId,running:false});
+  check(!panel.hidden&&!input.value&&sendBtn.disabled,'disconnect lost or automatically restored the draft');
+  check(!messages.querySelector('[data-act="retryLast"]'),'disconnected error card still offers an automatic resend');
+  check(messages.querySelector('[data-act="retry"]'),'disconnected error card has no reconnect action');
+ });
  await test('process grouping preserves tool identity, boundaries, errors and language',()=>{reset();const tool=(id,name,status='completed')=>emit({type:'tool_call',toolCallId:id,toolName:name,status,inputText:JSON.stringify({command:'git commit -m '+id}),outputText:'OUTPUT_'+id});tool('one','shell');tool('two','shell');let group=messages.querySelector('.process-group');check(group&&group.textContent.includes('2'),'consecutive terminal calls not grouped');check(document.getElementById('tool-one')&&document.getElementById('tool-two'),'tool identity lost');group.click();check(!document.getElementById('tool-two').classList.contains('group-hidden'),'cannot inspect grouped tool');tool('two','shell','error');group=messages.querySelector('.process-group');check(group.getAttribute('aria-expanded')==='true','group expansion lost after update');check(group.querySelector('.tool-status.error'),'group error hidden');emit({type:'assistant_reasoning_delta',partId:'boundary',authoritative:true,fullText:'THOUGHT'});tool('three','shell');check(messages.querySelectorAll('.process-group').length===1,'group crossed reasoning boundary');emit({type:'ui_language',language:'en',setting:'en'});check(group.textContent.includes('Terminal'),'group label did not switch language');check(document.getElementById('tool-one').dataset.toolName==='shell','raw tool name changed');check(document.getElementById('tool-two').textContent.includes('OUTPUT_two'),'details lost');});
  await test('web-reader and MCP tool results render readable summaries live and from history',()=>{
   reset();
@@ -1431,7 +1822,7 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   check(Math.abs(gap-expected)<=1,`embedded reader gap ${gap}px differs from the existing timeline spacing ${expected}px`);
   check(getComputedStyle(body).gap==='10px','original work timeline spacing changed');
  });
- await test('truncated inline web-reader expands downward without moving its header',async()=>{
+ await test('truncated inline web-reader reveals expanded details while keeping its header visible',async()=>{
   reset();
   const embedded='The page is available.**🌐 Z.ai Built-in Tool: webReader**\n```json\n{"url":"https://example.test/news/"}\n```\n**Output:**\n**webReader_result_summary:** [{"text":{"title":"Example News","description":"Sample news page.","url":"https://example.test/news/","content":"---\\n\\n![Image 1: Sample illustration “';
   const trailing='\n'+ ' '.repeat(48) + '后续结论';
@@ -1468,8 +1859,8 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   check(body&&getComputedStyle(body).display!=='none'&&body.getBoundingClientRect().height>0,'recovered web-reader summary is not visible after click');
   await new Promise(resolve=>setTimeout(resolve,80));
   check(!scrollbar.hidden&&thumb.getBoundingClientRect().height<thumbBefore,`news reader expansion did not update scrollbar size before scrolling: ${thumbBefore} -> ${thumb.getBoundingClientRect().height}, view=${workViewport.clientHeight}, size=${workViewport.scrollHeight}, style=${thumb.style.height}`);
-  check(Math.abs(workViewport.scrollTop-scrollBefore)<=1,'expanding the news reader changed the internal scroll position');
-  check(Math.abs(head.getBoundingClientRect().top-headerBefore)<=1,'news reader expanded upward instead of retaining its header position');
+  check(head.getBoundingClientRect().top>=workViewport.getBoundingClientRect().top-1,'news reader expansion hid its header');
+  check(reader.querySelector('.tool-body').getBoundingClientRect().top<workViewport.getBoundingClientRect().bottom-10,'news reader details remained hidden');
   reader.querySelector('.tool-io.out').scrollIntoView({block:'nearest'});
   const outputRect=reader.querySelector('.tool-io.out').getBoundingClientRect(), viewport=workViewport.getBoundingClientRect();
   check(outputRect.bottom>viewport.top&&outputRect.top<viewport.bottom,'reader result cannot be reached by scrolling');
@@ -1482,7 +1873,7 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   check(output.includes('Example News')&&output.includes('https://example.test/news/')&&output.includes('Sample news page.'),'truncated summary fields were lost after toggling the reader');
   check(!output.includes('webReader_result_summary')&&!output.includes('"title"'),'expanded reader kept the broken JSON wrapper');
  });
- await test('expanding a terminal result keeps its header position stable',async()=>{
+ await test('expanding a bottom terminal result reveals details and retains a visible header',async()=>{
   reset();
   emit({type:'history',sessionId:'A',viewGen:gen,items:[{id:'terminal-result',role:'assistant',text:'',steps:[
    {kind:'reasoning',text:'Earlier tool output fills the work viewport.\n'.repeat(36)},
@@ -1498,7 +1889,8 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   check(tool.classList.contains('collapsed'),'terminal result was not collapsed before opening');
   head.click();
   await new Promise(resolve=>setTimeout(resolve,80));
-  check(Math.abs(viewport.scrollTop-scrollBefore)<=1&&Math.abs(head.getBoundingClientRect().top-headerBefore)<=1,'terminal expansion shifted its header upward');
+  check(head.getBoundingClientRect().top>=viewport.getBoundingClientRect().top-1,'terminal expansion hid its header');
+  check(tool.querySelector('.tool-body').getBoundingClientRect().top<viewport.getBoundingClientRect().bottom-10,'terminal details were not revealed');
   const output=tool.querySelector('.tool-io.out');
   output.scrollIntoView({block:'nearest'});
   const rect=output.getBoundingClientRect(),view=viewport.getBoundingClientRect();
@@ -2241,6 +2633,117 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   [...document.querySelectorAll('#overlay-list .overlay-item')].find(el=>el.textContent.includes('另一会话')).click();
   check(sent.some(message=>message.type==='switchSession'&&message.sessionId==='B'),'another session did not switch');
  });
+ await test('a refused list switch keeps the title, transcript and next send in the source chat',()=>{
+  reset('A');
+  emit({type:'history',sessionId:'A',viewGen:gen,items:[{id:'original',role:'user',text:'SOURCE_HISTORY'}]});
+  document.getElementById('btn-sessions').click();
+  const rows=[{sessionId:'A',title:'Source'},{sessionId:'B',title:'Target'}];
+  emit({type:'sessions',currentId:'A',sessions:rows});
+  document.querySelector('#overlay-list [data-item-id="B"]').click();
+  check(sent.some(m=>m.type==='switchSession'&&m.sessionId==='B'),'target was not requested');
+  emit({type:'toast',text:'请先取消归档再打开'});
+  emit({type:'sessions',currentId:'B',sessions:rows});
+  check(document.getElementById('session-title').value==='Source'&&messages.textContent.includes('SOURCE_HISTORY'),'refused switch changed the visible chat');
+  type('SEND_TO_SOURCE');sendBtn.click();
+  check(sent.findLast(m=>m.type==='send')?.sessionId==='A','send was not scoped to the visible chat');
+  emit({type:'session_ready',sessionId:'B',viewGen:++gen,title:'Target'});
+  check(document.getElementById('session-title').value==='Target','confirmed switch did not update the title');
+ });
+ await test('selecting the original chat during a pending switch requests a return',()=>{
+  reset('A');
+  const rows=[{sessionId:'A',title:'Source'},{sessionId:'B',title:'Target'}];
+  const choose=id=>{
+   document.getElementById('btn-sessions').click();
+   emit({type:'sessions',currentId:'A',sessions:rows});
+   document.querySelector('#overlay-list [data-item-id="'+id+'"]').click();
+  };
+  choose('B');
+  emit({type:'view_reset',targetSessionId:'B',viewGen:++gen});
+  choose('A');
+  check(sent.filter(m=>m.type==='switchSession').map(m=>m.sessionId).join(',')==='B,A','the last selection was ignored');
+ });
+ await test('overlapping switches keep typing with each selected destination',()=>{
+  reset('switch-first');type('EXISTING_FIRST');
+  reset('switch-source');type('SOURCE_DRAFT');
+  emit({type:'view_reset',targetSessionId:'switch-first',viewGen:++gen});
+  type('FOR_FIRST');
+  emit({type:'view_reset',targetSessionId:'switch-last',viewGen:++gen});
+  check(input.value==='','first destination draft followed the second switch');
+  type('FOR_LAST');
+  input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  check(!sent.some(m=>m.type==='send'),'sent before the destination was ready');
+  emit({type:'session_ready',kind:'resumed',sessionId:'switch-last',viewGen:gen});
+  emit({type:'history',sessionId:'switch-last',viewGen:gen,items:[]});
+  sendBtn.click();
+  const sends=sent.filter(m=>m.type==='send');
+  check(sends.length===1&&sends[0].text==='FOR_LAST'&&sends[0].sessionId==='switch-last','sent draft to wrong chat');
+  emit({type:'view_reset',targetSessionId:'switch-first',viewGen:++gen});
+  emit({type:'session_ready',kind:'resumed',sessionId:'switch-first',viewGen:gen});
+  check(input.value==='EXISTING_FIRST\n\nFOR_FIRST'&&savedState.composerDrafts['switch-source'].text==='SOURCE_DRAFT','returning to the first destination lost a draft');
+ });
+ await test('a failed create keeps its draft through retry or a visit to the original chat',()=>{
+  for(const reopen of [false,true]){
+   const source='create-source-'+reopen, target='create-retry-'+reopen;
+   reset(source);type('OLD_DRAFT');
+   emit({type:'view_reset',clear:true,viewGen:++gen});type('NEW_DRAFT');
+   emit({type:'session_error',message:'session/create timed out',failedCreate:true,viewGen:gen});
+   check(input.value==='NEW_DRAFT'&&sendBtn.disabled,'failed create merged drafts or enabled send');
+   input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+   check(!sent.some(m=>m.type==='send'||m.type==='insert'),'failed create sent input');
+   type('EDITED_NEW_DRAFT');
+   if(reopen){
+    emit({type:'view_reset',viewGen:++gen});
+    emit({type:'session_ready',kind:'resumed',sessionId:source,viewGen:gen});
+    emit({type:'history',sessionId:source,viewGen:gen,items:[]});
+    check(input.value==='OLD_DRAFT'&&!sendBtn.disabled,'reopened chat received the new draft');
+   }
+   document.getElementById('btn-new').click();
+   check(sent.some(m=>m.type==='newSession'),'new chat retry unavailable');
+   emit({type:'view_reset',clear:true,viewGen:++gen});
+   check(input.value==='EDITED_NEW_DRAFT','retry lost edits made after failure');
+   emit({type:'session_ready',kind:'created',sessionId:target,viewGen:gen});
+   sendBtn.click();
+   const sends=sent.filter(m=>m.type==='send');
+   check(sends.length===1&&sends[0].sessionId===target&&sends[0].text==='EDITED_NEW_DRAFT','retry sent the wrong draft or used the wrong chat');
+   check(savedState.composerDrafts[source]?.text==='OLD_DRAFT','retry modified the source draft');
+  }
+ });
+ await test('a failed resume preserves both drafts and allows the source chat to be reopened',()=>{
+  reset('failed-source');type('SOURCE_DRAFT');
+  emit({type:'view_reset',viewGen:++gen});
+  type('TYPED_DURING_RESUME');
+  emit({type:'session_error',message:'resume unavailable',failedSwitchTo:'failed-target',viewGen:gen});
+  check(sendBtn.disabled&&input.value==='SOURCE_DRAFT','failed switch enabled sends or replaced the source draft');
+  check(messages.textContent.includes('resume unavailable'),'missing resume failure');
+  document.getElementById('btn-sessions').click();
+  emit({type:'sessions',sessions:[{sessionId:'failed-source',title:'Source'}]});
+  document.querySelector('#overlay-list [data-item-id="failed-source"]').click();
+  check(sent.some(m=>m.type==='switchSession'&&m.sessionId==='failed-source'),'source retry was swallowed');
+  emit({type:'view_reset',viewGen:++gen});
+  emit({type:'session_ready',sessionId:'failed-target',viewGen:gen,title:'Target'});
+  emit({type:'stream_release'});
+  check(input.value==='TYPED_DURING_RESUME'&&!sendBtn.disabled,'target lost its draft on retry');
+ });
+ await test('model selection waits for the new chat and sends its session and generation',()=>{
+  reset('model-source');
+  const chip=document.getElementById('model-chip'), pop=document.getElementById('popover');
+  const current={providerId:'current',modelId:'model-1'};
+  const other={providerId:'other',modelId:'model-2',label:'model-2',hasKey:true};
+  emit({type:'models',current,available:[other]});
+  chip.click();
+  const oldChoice=pop.querySelector('[data-item-id="other/model-2"]');
+  check(oldChoice&&pop.classList.contains('open'),'source menu never opened');
+  emit({type:'view_reset',targetSessionId:'model-target',viewGen:++gen});
+  oldChoice.click();chip.click();
+  check(chip.disabled&&!pop.classList.contains('open'),'model picker was available during the switch');
+  check(!sent.some(m=>m.type==='selectModel'),'model changed during the switch');
+  emit({type:'session_ready',kind:'resumed',sessionId:'model-target',viewGen:gen});
+  emit({type:'history',sessionId:'model-target',viewGen:gen,items:[]});
+  chip.click();
+  pop.querySelector('[data-item-id="other/model-2"]').click();
+  const selection=sent.find(m=>m.type==='selectModel');
+  check(selection?.sessionId==='model-target'&&selection.viewGen===gen&&selection.modelId==='model-2','model pick did not address the open chat');
+ });
  await test('model, permission and reasoning menus open beside their buttons', () => {
   const before = document.body.style.width;
   try {
@@ -2307,6 +2810,152 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   check(!savedState.composerDrafts['A']?.chips.length,'submitted reference remains in persisted draft');
   emit({type:'send_rejected',commandId:message.commandId,sessionId:'A',message:'rejected'});
   check(document.querySelector('#attachments').textContent.includes('main.ts'),'rejected send lost reference');
+ });
+
+ await test('Chinese quoted emphasis renders bold in streamed and restored answers',async()=>{
+  reset();const text='我的建议是**“规则升级 + 一个只读校验器”为主，机制只加一个可选项**——然后验证。';
+  emit({type:'assistant_text_delta',partId:'quoted-strong',authoritative:true,fullText:text});
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  check(messages.querySelector('.assistant strong')?.textContent==='“规则升级 + 一个只读校验器”为主，机制只加一个可选项','streamed bold missing');
+  emit({type:'history',sessionId:'A',items:[{id:'bold-answer',role:'assistant',text}]});
+  check(messages.querySelector('.assistant strong')?.textContent==='“规则升级 + 一个只读校验器”为主，机制只加一个可选项','restored bold missing');
+ });
+
+ await test('empty composer browses current session text history without replacing typed drafts',()=>{
+  reset();
+  emit({type:'history',sessionId:'A',items:[{id:'h1',role:'user',text:'First question'},{id:'h2',role:'user',text:'Second question'}]});
+  const arrow=key=>input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+  input.value='';input.setSelectionRange(0,0);arrow('ArrowUp');check(input.value==='Second question','latest prompt missing');
+  check(input.selectionStart===input.value.length && input.selectionEnd===input.value.length,'recalled prompt caret is not at the end');
+  arrow('ArrowDown');check(input.value==='','single-line history required an extra Down');
+  arrow('ArrowUp');arrow('ArrowUp');check(input.value==='First question','older prompt missing');
+  arrow('ArrowDown');check(input.value==='Second question','newer prompt missing');
+  arrow('ArrowDown');check(input.value==='','original empty draft missing');
+  input.value='my draft';input.setSelectionRange(0,0);arrow('ArrowUp');check(input.value==='my draft','typed draft overwritten');
+  input.value='';input.setSelectionRange(0,0);arrow('ArrowUp');input.value+=' edited';input.dispatchEvent(new Event('input',{bubbles:true}));
+  input.setSelectionRange(0,0);arrow('ArrowUp');check(input.value==='Second question edited','editing did not leave history');
+ });
+
+ await test('expanding a bottom shell reveals command details without hiding its header',async()=>{
+  reset();
+  emit({type:'assistant_reasoning_delta',partId:'scroll-thought',authoritative:true,fullText:Array.from({length:80},(_,i)=>'Thought '+i).join('\n')});
+  emit({type:'tool_call',toolCallId:'bottom-shell',toolName:'Bash',status:'running',inputText:JSON.stringify({command:Array.from({length:12},(_,i)=>'echo command_'+i).join('\n')})});
+  const card=messages.querySelector('.tool-call'),work=card.closest('.work-fold-body');
+  work.scrollTop=work.scrollHeight;messages.scrollTop=messages.scrollHeight;
+  card.querySelector('.tool-head').click();
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  const head=card.querySelector('.tool-head').getBoundingClientRect(),body=card.querySelector('.tool-body').getBoundingClientRect();
+  const visibleBottom=Math.min(work.getBoundingClientRect().bottom,messages.getBoundingClientRect().bottom,document.querySelector('.composer-card').getBoundingClientRect().top);
+  check(body.top<visibleBottom-10,'expanded command stayed below viewport');
+  check(head.top>=work.getBoundingClientRect().top-2,'expansion hid the clicked header');
+ });
+
+ await test('expanding a bottom tool group reveals its latest tool',async()=>{
+  for(const [toolName,parameters] of [['Bash',{command:'echo grouped'}],['Read',{file_path:'/workspace/a.ts'}]]){
+   for(const count of [2,18]){
+    reset();
+    emit({type:'assistant_reasoning_delta',partId:'group-thought',authoritative:true,fullText:'Earlier reasoning\n'.repeat(80)});
+    for(let i=0;i<count;i++)emit({type:'tool_call',toolCallId:'group-'+i,toolName,status:'running',inputText:JSON.stringify(parameters)});
+    const group=messages.querySelector('.process-group'),work=group.closest('.work-fold-body');
+    work.scrollTop=work.scrollHeight;messages.scrollTop=messages.scrollHeight;
+    group.click();
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    const latest=work.querySelectorAll('.group-detail')[count-1].querySelector('.tool-head').getBoundingClientRect();
+    const bottom=Math.min(work.getBoundingClientRect().bottom,messages.getBoundingClientRect().bottom,document.querySelector('.composer-card').getBoundingClientRect().top);
+    check(latest.bottom<=bottom+1&&latest.top>=work.getBoundingClientRect().top-1,toolName+' group left its latest tool clipped');
+   }
+  }
+ });
+
+ await test('file tools show authoritative diff counts and preserve their patch through late updates',()=>{
+  reset();emit({type:'history',sessionId:'A',items:[{id:'diff-q',role:'user',text:'Edit file'}]});
+  const edit={type:'tool_call',toolCallId:'edit-native',toolName:'Edit'};
+  const fallback={kind:'edit',path:'a.ts',before:'old',after:'new',added:1,removed:1};
+  emit({...edit,status:'running',fileChange:fallback});
+  const card=document.getElementById('tool-edit-native');
+  check(!card.querySelector('.tool-file-stat'),'running edit shows unconfirmed counts');
+  emit({...edit,status:'completed',fileChange:{kind:'edit',path:'/workspace/a.ts',added:8,removed:2,
+    diffPreview:'@@ -1,1 +1,1 @@\n-old\n+<code>new</code>',diffTruncated:true}});
+  const head=card.querySelector('.tool-head');
+  check(head.querySelector('.git-add').textContent==='+8'&&head.querySelector('.git-del').textContent==='-2','header ignored native counts');
+  head.click();
+  check(card.querySelector('.tool-diff').textContent.includes('<code>new</code>')&&!card.querySelector('.tool-diff code'),'patch preview is missing or treated as markup');
+  emit({...edit,status:'completed',fileChange:fallback});
+  check(!card.classList.contains('collapsed')&&head.querySelector('.git-add').textContent==='+8','late fallback replaced the authoritative patch');
+  card.querySelector('[data-diff]').click();
+  check(sent.filter(m=>m.type==='openDiff'&&m.fileChange.path==='/workspace/a.ts').length===1,'diff action was absent or duplicated');
+  emit({type:'tool_call',toolCallId:'diff-bash',toolName:'Bash',status:'completed',inputText:'{"command":"git diff"}',outputText:'+output'});
+  const bash=document.getElementById('tool-diff-bash');
+  check(!bash.querySelector('.tool-file-stat')&&bash.querySelector('.tool-io.out').textContent.includes('+output'),'Bash output was mistaken for edit stats');
+ });
+
+ await test('only completed edits contribute local file changes',()=>{
+  reset();emit({type:'history',sessionId:'A',items:[{id:'edit-q',role:'user',text:'Edit file'}]});
+  const edit={type:'tool_call',toolCallId:'failed-edit',toolName:'Edit',inputText:JSON.stringify({file_path:'/workspace/a.ts',old_string:'old',new_string:'new'}),fileChange:{path:'/workspace/a.ts',before:'old',after:'new',added:1,removed:1,kind:'edit'}};
+  emit({...edit,status:'running'});check(!messages.querySelector('.git-changes'),'pending edit counted');
+  emit({...edit,status:'error'});check(!messages.querySelector('.git-changes'),'failed edit counted');
+  emit({...edit,toolCallId:'good-edit',status:'running'});
+  emit({type:'tool_call',toolCallId:'good-edit',status:'completed',outputText:'success'});check(messages.querySelector('.git-changes'),'completed edit omitted when result omitted input');
+ });
+ await test('the local Git summary counts each edit once and yields to the server net diff',()=>{
+  reset();
+  emit({type:'history',sessionId:'A',items:[{id:'git-multi',role:'user',text:'Edit the same file twice'}]});
+  const edit=(id,before,after,path='sample.txt')=>emit({type:'tool_call',toolCallId:id,toolName:'Edit',status:'completed',
+    fileChange:{kind:'edit',path,before,after,added:1,removed:1}});
+  const stats=()=>messages.querySelector('.git-head .git-stat')?.textContent.trim();
+  edit('first','a','b');
+  edit('second','c','d','./sample.txt');
+  edit('second','c','d');
+  check(messages.querySelectorAll('.git-changes').length===1&&stats()==='+2 -2','same-file edits took the last result or counted a repeated result twice');
+  messages.querySelector('.git-head').click();
+  check(messages.querySelectorAll('.git-file').length===1&&!messages.querySelector('[data-git-review]'),'separate snippets offered a fabricated combined diff');
+  emit({type:'conversation_sync',sessionId:'A',editable:null,turns:[{turnId:'git-multi-turn',userText:'Edit the same file twice',
+    fileChanges:{target:{rowId:2,entityId:'git-target'},summary:{files:1,additions:1,deletions:0},canRewind:true}}]});
+  check(!messages.querySelector('.git-changes[data-local="1"]')&&stats()==='+1 -0','server summary did not replace the provisional tally');
+ });
+
+ await test('Git files follow target changes and ignore earlier asynchronous responses',()=>{
+  reset();emit({type:'history',sessionId:'A',items:[{id:'git-q',role:'user',text:'Change files'}]});
+  const turn={turnId:'git-request-turn',userText:'Change files',fileChanges:{target:{rowId:2,entityId:'target-old'},summary:{files:1,additions:1,deletions:0},canRewind:true}};
+  emit({type:'conversation_sync',sessionId:'A',editable:null,turns:[turn]});
+  messages.querySelector('.git-head').click();const old=sent.filter(m=>m.type==='loadFileChanges').at(-1);
+  emit({type:'conversation_sync',sessionId:'A',editable:null,turns:[{...turn,fileChanges:{...turn.fileChanges,target:{rowId:3,entityId:'target-new'}}}]});
+  const current=sent.filter(m=>m.type==='loadFileChanges').at(-1);check(current.requestId!==old.requestId,'target change reused old list request');
+  emit({type:'file_changes',turnId:turn.turnId,requestId:current.requestId,files:[{path:'new.ts',additions:1,deletions:0,patches:[]}]});
+  emit({type:'file_changes',turnId:turn.turnId,requestId:old.requestId,files:[{path:'old.ts',additions:1,deletions:0,patches:[]}]});
+  check(messages.querySelector('.git-body').textContent.includes('new.ts')&&!messages.querySelector('.git-body').textContent.includes('old.ts'),'late request replaced current files');
+ });
+
+ await test('tool progress preserves the hovered command preview and its tooltip',async()=>{
+  reset();
+  const event={type:'tool_call',toolCallId:'hover-shell',toolName:'Bash',status:'running',inputText:JSON.stringify({command:'echo hello'})};
+  emit(event);
+  const preview=messages.querySelector('.tool-preview'),tip=document.getElementById('tooltip');
+  preview.dispatchEvent(new FocusEvent('focusin',{bubbles:true}));
+  await new Promise(resolve=>setTimeout(resolve,30));
+  check(tip.classList.contains('show')&&preview.title==='','custom tooltip did not take over');
+  emit({...event,outputText:'new progress'});
+  check(messages.querySelector('.tool-preview')===preview,'progress replaced the hover target');
+  check(tip.classList.contains('show')&&tip.textContent==='echo hello'&&preview.title==='','progress disturbed the tooltip');
+ });
+
+ await test('running shell keeps its click target across progress and preserves expansion',()=>{
+  reset();
+  const update={type:'tool_call',toolCallId:'click-shell',toolName:'Bash',status:'running',inputText:JSON.stringify({command:'sleep 1; echo done'})};
+  emit(update);
+  const card=messages.querySelector('.tool-call'),head=card.querySelector('.tool-head');
+  head.dispatchEvent(new MouseEvent('mousedown',{bubbles:true}));
+  emit({type:'tool_call',toolCallId:'click-shell',toolName:'Bash',status:'running',inputText:'',outputText:'working'});
+  check(card.querySelector('.tool-head')===head,'progress replaced the pressed button');
+  head.click();check(!card.classList.contains('collapsed'),'running command did not expand');
+  emit({...update,outputText:'still working'});
+  check(!card.classList.contains('collapsed'),'progress lost expansion');
+  check(card.querySelector('.tool-body').textContent.includes('sleep 1; echo done'),'command absent while running');
+  head.click();check(card.classList.contains('collapsed'),'running command did not collapse');
+  emit({type:'tool_call',toolCallId:'click-shell',status:'completed',inputText:'',outputText:'done'});
+  check(card.querySelector('.tool-body').textContent.includes('sleep 1; echo done'),'completion lost original command');
+  check(card.classList.contains('collapsed'),'completion lost explicit collapse');
+  head.click();check(!card.classList.contains('collapsed'),'completed command did not expand');
  });
 
  await test('image-analysis card is compact and hides signed URL queries without changing raw parameters',()=>{
@@ -2728,6 +3377,35 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   messages.dispatchEvent(new WheelEvent('wheel',{deltaY:-300,bubbles:true}));messages.scrollTop=Math.max(0,messages.scrollTop-300);messages.dispatchEvent(new Event('scroll'));const answer=messages.querySelector(':scope > .message.assistant'),top=answer.getBoundingClientRect().top;
   emit({type:'status',sessionId:'A',status:'completedSuccess'});check(Math.abs(answer.getBoundingClientRect().top-top)<2,'completion took over manual reading');
  });
+ for (const statusFirst of [false,true]) await test(`completion preserves the paragraph being read when ${statusFirst ? 'status' : 'final history'} arrives first`,async()=>{
+  reset();type('READING_WHILE_STREAMING');sendBtn.click();
+  const thought='Thinking through the request.\n'.repeat(40);
+  const reply=Array.from({length:45},(_,i)=>`Reading paragraph ${i}.`).join('\n\n');
+  emit({type:'assistant_reasoning_delta',partId:'reading-thought',fullText:thought});
+  emit({type:'assistant_text_delta',partId:'reading-answer',fullText:reply});
+  await new Promise(resolve=>setTimeout(resolve,80));
+  const paragraph=()=>messages.querySelectorAll(':scope > .message.assistant .md > p')[15];
+  const top=messages.getBoundingClientRect().top+140;
+  messages.dispatchEvent(new WheelEvent('wheel',{deltaY:-300,bubbles:true}));
+  messages.scrollTop+=paragraph().getBoundingClientRect().top-top;
+  await new Promise(resolve=>setTimeout(resolve,40));
+  check(messages.querySelector('.work-fold.open'),'live thinking fold was not expanded');
+  const before=paragraph().getBoundingClientRect().top;
+  check(Math.abs(before-top)<2,'fixture paragraph is outside the reading viewport');
+  if (statusFirst) emit({type:'status',sessionId:'A',status:'completedSuccess'});
+  emit({type:'history',sessionId:'A',viewGen:gen,renderSource:'transcript-sync',items:[
+   {id:'reading-question',role:'user',text:'READING_WHILE_STREAMING'},
+   {id:'reading-final',role:'assistant',text:reply,steps:[
+    {kind:'reasoning',partId:'reading-thought',text:thought},
+    {kind:'text',partId:statusFirst ? undefined : 'reading-answer',text:reply},
+   ]},
+  ]});
+  if (!statusFirst) emit({type:'status',sessionId:'A',status:'completedSuccess'});
+  await new Promise(resolve=>setTimeout(resolve,80));
+  check(!messages.querySelector('.work-fold.open'),'completed thinking fold stayed expanded');
+  const after=paragraph().getBoundingClientRect().top;
+  check(Math.abs(after-before)<2,`final transcript moved the paragraph from ${before} to ${after}`);
+ });
  await test('short replies and interrupted long replies do not jump to the beginning',async()=>{
   reset();type('SHORT_REPLY');sendBtn.click();emit({type:'assistant_text_delta',partId:'short-answer',fullText:'A short answer.'});
   await new Promise(resolve=>setTimeout(resolve,80));const top=messages.scrollTop;
@@ -2771,6 +3449,18 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   emit({type:'history_load_failed',sessionId:'A',viewGen:gen,requestId:through.requestId,jumpId:'unloaded-review',message:'JUMP_RETRY'});
   clickJump();check(sent.filter(m=>m.type==='loadThrough').length===2,'failed jump cannot retry');
  });
+ await test('editing a queued message keeps keyboard focus across queue and transcript updates',()=>{
+  reset();emit({type:'status',sessionId:'A',status:'running'});
+  const items=[{queueItemId:'focus-queue',text:'Edit me'}];
+  emit({type:'queue_sync',sessionId:'A',items});
+  const card=document.querySelector('[data-queue-id="focus-queue"]');
+  card.querySelector('[data-qact="edit"]').click();
+  const editor=card.querySelector('textarea');editor.setSelectionRange(2,4);
+  emit({type:'queue_sync',sessionId:'A',items:[...items,{queueItemId:'other',text:'Another'}]});
+  check(document.activeElement===editor,'queue refresh interrupted typing');
+  emit({type:'history',sessionId:'A',viewGen:gen,items:[{id:'q',role:'user',text:'Current question'}],queue:items});
+  check(document.activeElement===editor&&editor.selectionStart===2&&editor.selectionEnd===4,'transcript refresh interrupted editing');
+ });
  await test('failed queue edits retain text and selection through refresh and allow one retry',()=>{
   reset();emit({type:'status',sessionId:'A',status:'running'});
   const items=[{queueItemId:'retry-queue',text:'ORIGINAL_TEXT'}];emit({type:'queue_sync',sessionId:'A',items});
@@ -2803,6 +3493,23 @@ $\includegraphics{https://example.invalid/leak}$`+'\n\nCode: `$raw_code$`';emit(
   check(document.getElementById('thought-chip').getAttribute('aria-label').includes('Low')||document.getElementById('thought-chip').getAttribute('aria-label').includes('低'),'reasoning rollback did not restore the confirmed choice');
   document.getElementById('plan-indicator').click();const request=sent.filter(item=>item.type==='setMode').at(-1);check(request?.mode==='build'&&request.sessionId==='A'&&request.viewGen===gen,'leaving plan used an unconfirmed permission or lost ownership');
  });
+await test('startup allows a file reference before sending is enabled',async()=>{
+ reset('startup-source');
+ emit({type:'status',status:'connecting',phase:'restoring'});
+ const input=document.getElementById('input');
+ const button=document.getElementById('send-btn');
+ input.focus();type('Review @startup');
+ input.setSelectionRange(input.value.length,input.value.length);
+ input.dispatchEvent(new Event('input'));
+ await new Promise(resolve=>setTimeout(resolve,150));
+ const request=sent.filter(message=>message.type==='searchWorkspaceFiles').at(-1);
+ check(request?.text==='startup'&&button.disabled,'startup did not let the user search with sending disabled');
+ emit({type:'workspace_files',requestId:request.requestId,sessionId:request.sessionId,files:[{relPath:'startup.ts',path:'/test/startup.ts'}]});
+ document.querySelector('#file-mentions [role="option"]').click();
+ check(document.querySelector('#attachments').textContent.includes('startup.ts')&&button.disabled,'startup did not retain the selected file');
+ emit({type:'session_ready',sessionId:'startup-source',viewGen:gen});
+ check(!button.disabled&&input.value.startsWith('Review')&&document.querySelector('#attachments').textContent.includes('startup.ts'),'ready lost the draft reference');
+});
 await test('startup status separates service startup from restoring the last chat',async()=>{
  reset();emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
  const label=document.getElementById('conn-label');
@@ -2879,6 +3586,99 @@ await test('reply selections survive VS Code clipboard command focus recovery',(
  check(document.activeElement===input&&input.value.slice(input.selectionStart,input.selectionEnd)==='Composer','transcript focus interfered with input selection');
  getSelection().removeAllRanges();
 });
+ await test('an open work fold keeps its inner reading position across a running history refresh',async()=>{
+  reset();
+  const text=Array.from({length:100},(_,i)=>`Reasoning line ${i}`).join('\n');
+  const start=Date.now();
+  const history=t=>emit({type:'history',sessionId:'A',viewGen:gen,activeSince:start,renderSource:'transcript-sync',items:[
+   {id:'reason-q',role:'user',text:'Question'},{id:'reason-a',role:'assistant',text:'',running:true,steps:[{kind:'reasoning',partId:'reason-p',text:t}]}
+  ]});
+  history(text);await new Promise(resolve=>setTimeout(resolve,60));
+  const body=()=>messages.querySelector('.work-fold-body');
+  body().scrollTop=130;
+  const before=body().scrollTop;
+  check(before===130&&body().scrollHeight>body().clientHeight+200,'fixture reasoning did not overflow');
+  history(text+'\nNew reasoning');
+  const after=body().scrollTop;
+  check(Math.abs(before-after)<=1,`inner scroll reset from ${before} to ${after}`);
+  body().scrollTop=body().scrollHeight;
+  history(text+'\nMore reasoning');
+  check(body().scrollHeight-body().scrollTop-body().clientHeight<=1,'a following reader lost the latest thought');
+ });
+ await test('history sync keeps the text selected for copy',()=>{
+  reset();
+  const items=[{id:'select-q',role:'user',text:'Question'},{id:'select-a',role:'assistant',text:'Select this paragraph.',steps:[{kind:'text',partId:'select-p',text:'Select this paragraph.'}]}];
+  const sync=rows=>emit({type:'history',sessionId:'A',viewGen:gen,renderSource:'transcript-sync',items:rows});
+  sync(items);messages.focus();
+  const paragraph=messages.querySelector('.message.assistant .md p');
+  const selection=getSelection();selection.setBaseAndExtent(paragraph.firstChild, paragraph.textContent.length, paragraph.firstChild, 0);
+  check(selection.toString()==='Select this paragraph.','fixture selection missing');
+  sync([items[0],{...items[1],endedAt:Date.now()}]);
+  const actual=selection.toString(), anchorOffset=selection.anchorOffset, focusOffset=selection.focusOffset;
+  selection.removeAllRanges();
+  check(actual==='Select this paragraph.'&&anchorOffset>focusOffset,`selection after refresh: ${JSON.stringify(actual)}`);
+ });
+ await test('reply updates keep selected text while appended text arrives',()=>{
+  reset();type('COPY_DURING_REPLY');sendBtn.click();
+  const update=fullText=>emit({type:'assistant_text_delta',partId:'copy-during-reply',fullText});
+  update('Copy this first paragraph.');
+  const paragraph=messages.querySelector('.message.assistant .md p');
+  const selection=getSelection();
+  const range=document.createRange();
+  range.selectNodeContents(paragraph);
+  selection.removeAllRanges();selection.addRange(range);
+  update('Copy this first paragraph.\n\nNew text at the end.');
+  const streamingText=selection.toString();
+  emit({type:'status',sessionId:'A',status:'completedSuccess'});
+  const settledText=selection.toString();
+  selection.removeAllRanges();
+  check(streamingText==='Copy this first paragraph.'&&settledText===streamingText,'streaming or completion cleared the selection');
+ });
+ await test('a background activity update keeps a manually scrolled session list in place',async()=>{
+  reset();
+  document.getElementById('btn-sessions').click();
+  emit({type:'sessions',includeArchived:false,currentId:'A',sessions:[{sessionId:'A',title:'Current chat'},...Array.from({length:50},(_,i)=>({sessionId:`ux-session-${i}`,title:`Conversation ${i}`}))]});
+  const list=document.getElementById('overlay-list');
+  list.scrollTop=900;await new Promise(resolve=>setTimeout(resolve,30));
+  const before=list.scrollTop;
+  check(before>400,'fixture list did not scroll');
+  const listTop=list.getBoundingClientRect().top;
+  const row=[...list.querySelectorAll('.overlay-item')].find(el=>el.getBoundingClientRect().bottom>listTop);
+  const rowTop=row.getBoundingClientRect().top;
+  emit({type:'session_activity',sessionId:'ux-session-45',running:true});
+  const after=list.querySelector(`[data-item-id="${row.dataset.itemId}"]`).getBoundingClientRect().top;
+  window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
+  check(Math.abs(after-rowTop)<=1,`list row moved from ${rowTop} to ${after}`);
+ });
+ for (const statusFirst of [false,true]) await test(`reading the question above a collapsing fold stays in place with ${statusFirst ? 'status' : 'history'} first`,async()=>{
+  reset();
+  const past=[{id:'ux-p-q',role:'user',text:'Previous question'},{id:'ux-p-a',role:'assistant',text:'Previous reply.\n\n'.repeat(30)}];
+  const thought='First line about the current question.\nSecond line about its details.';
+  const reply='Current reply paragraph.\n\n'.repeat(40);
+  const question={id:'ux-current-q',role:'user',text:'Read this question above the thinking fold'};
+  const items=[...past,question,{id:'ux-current-a',role:'assistant',text:reply,steps:[
+   {kind:'reasoning',partId:'ux-reason',text:thought},{kind:'text',partId:'ux-answer',text:reply}
+  ]}];
+  const history=running=>emit({type:'history',sessionId:'A',viewGen:gen,renderSource:'transcript-sync',activeSince:running ? Date.now() : 0,
+   items:[...items.slice(0,-1),{...items.at(-1),running}]});
+  history(true);await new Promise(resolve=>setTimeout(resolve,60));
+  const current=()=>messages.querySelector('[data-jump="ux-current-q"]');
+  const headerBottom=document.getElementById('topbar').getBoundingClientRect().bottom;
+  messages.dispatchEvent(new WheelEvent('wheel',{deltaY:-180,bubbles:true}));
+  messages.scrollTop+=current().getBoundingClientRect().top-headerBottom-14;
+  await new Promise(resolve=>setTimeout(resolve,50));
+  const before=current().getBoundingClientRect().top;
+  const anchor=messages.querySelector(':scope > .message.assistant[data-part-id="ux-answer"]');
+  const fold=messages.querySelector('.work-fold.open');
+  const bottom=messages.getBoundingClientRect().bottom-Number.parseFloat(getComputedStyle(document.body).getPropertyValue('--z-messages-scroll-bottom'));
+  check(Math.abs(before-headerBottom-14)<2&&fold&&anchor.getBoundingClientRect().top<bottom,`fixture targets: question=${before}, answer=${anchor?.getBoundingClientRect().top}, bottom=${bottom}, fold height=${fold?.getBoundingClientRect().height}`);
+  if (statusFirst) emit({type:'status',sessionId:'A',status:'completedSuccess'});
+  history(false);
+  if (!statusFirst) emit({type:'status',sessionId:'A',status:'completedSuccess'});
+  const after=current().getBoundingClientRect().top;
+  check(!messages.querySelector('.work-fold.open'),'completed work did not collapse');
+  check(Math.abs(after-before)<=1,`question moved from ${before} to ${after}`);
+ });
  await new Promise(r=>setTimeout(r,30));
  clearInterval(window.auditFrameKeepAlive);
  const pre=document.createElement('pre');pre.id='audit-results';pre.textContent=JSON.stringify({tests,errors:window.browserErrors || []});document.body.appendChild(pre);if(tests.some(t=>!t.pass)) document.body.setAttribute('data-smoke','failed');

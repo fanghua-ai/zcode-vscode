@@ -1,6 +1,6 @@
 # ZCode Chat
 
-[中文](#中文) · [English](#english) · [更新日志 / Changelog](CHANGELOG.md) · [许可证 / License](LICENSE) · [第三方声明 / Third-party notices](THIRD-PARTY-NOTICES.txt) · [源码 / Source](https://github.com/fanghua-ai/zcode-vscode) · [问题反馈 / Issues](https://github.com/fanghua-ai/zcode-vscode/issues)
+[中文](#中文) · [English](#english) · [更新日志 / Changelog](https://github.com/fanghua-ai/zcode-vscode/blob/main/CHANGELOG.md) · [许可证 / License](https://github.com/fanghua-ai/zcode-vscode/blob/main/LICENSE) · [第三方声明 / Third-party notices](https://github.com/fanghua-ai/zcode-vscode/blob/main/THIRD-PARTY-NOTICES.txt) · [源码 / Source](https://github.com/fanghua-ai/zcode-vscode) · [问题反馈 / Issues](https://github.com/fanghua-ai/zcode-vscode/issues)
 
 ## 中文
 
@@ -29,7 +29,7 @@
 | 输入区 | 编写问题；`@` 引用工作区文件或会话，`/` 搜索命令、技能和子智能体。 |
 | 左下角 | 切换模型、权限和推理强度；紧凑模式用盾牌图标表示权限，并可收起控件。 |
 | 右下角 | 双环显示上下文和额度概况；发送、立即插入与停止按钮随运行状态切换。 |
-| 下方额度栏 | 展开后查看上下文、5 小时与每周额度的比例和详情；第三方 API 可通过 `zcode.quotaAdapters` 映射显示。 |
+| 下方额度栏 | 展开后查看上下文和当前套餐的额度详情。第三方 API 可通过 `zcode.quotaAdapters` 映射显示。 |
 
 新版 Coding Plan 使用的短期项目 Token 只保留在内存中，并在请求时检查刷新。为兼容桌面 CLI，扩展会把手动配置或旧版套餐的供应商 API Key 同步到 `~/.zcode/cli/config.json`。Linux/macOS 上该目录限制为 `0700`、文件为 `0600`；Windows 使用用户目录的访问控制。不要分享此配置文件。
 
@@ -41,9 +41,9 @@
 
 ### 适配范围
 
-**Linux** 已测试，目前使用基本正常；**Windows** 已由作者实际测试，但仍发现过会话互不可见的适配问题；**macOS ARM64 和 Intel** 已通过 GitHub CI 的类型检查、完整单元测试、构建和打包检查，以及 VS Code 最低支持版 1.106.0 与当前稳定版中的 SQLite 扩展宿主回归。macOS 的真实账号登录、端到端聊天和界面体验仍待验证。[完整验证记录](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917427) · [SQLite 宿主验证记录](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917462)
+**Linux** 已测试，目前使用基本正常；**Windows** 已由作者实际测试，但仍发现过会话互不可见的适配问题；**macOS ARM64 和 Intel** 已通过 GitHub CI 的类型检查、完整单元测试、构建和打包检查，以及 VS Code 最低支持版 1.106.0 与当前稳定版中的 SQLite 扩展宿主回归。macOS 的真实账号登录、端到端聊天和界面体验仍待验证。[完整验证记录](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917427) · [SQLite 宿主验证记录](https://github.com/fanghua-ai/zcode-vscode/actions/runs/41789711444)
 
-本版本支持 **ZCode 桌面端 3.12.3–3.16.3**。已验证 3.12.3、3.14.4 和 3.16.3；3.14.4 已完成真实会话切换与停止回归，3.16.2 起适配了会话列表协议变化。更早或更新的桌面版本不在支持范围内。
+常规兼容范围为 **ZCode 桌面端 3.12.3–3.19.1**。已验证 3.12.3、3.14.4 和 3.16.3；3.14.4 已完成真实会话切换与停止回归，3.16.2 起适配了会话列表协议变化。另已在 Windows 上验证 **3.17.1** 的 BigModel 免费 Start Plan 登录、模型选择和发送消息；3.17.2 的 Coding Plan 登录协议已与官方开源源码对照，尚未用真实账号验证。在 Linux 上，3.18.2 已用真实 BigModel 团队套餐验证登录与发送，3.19 系列已用真实团队套餐验证登录与会话恢复。3.19 的个人套餐和 Start Plan 关联账号场景有自动化覆盖。
 
 2.0.2 进一步适配桌面端 **3.16.2** 的 Coding Plan 鉴权和自定义 API 配置。3.16.2 已通过隔离配置下的真实运行时会话切换、停止和附件回归；Z.AI 个人套餐仍需真实账号验证；macOS 的 CI 验证不包含桌面端真实账号聊天。
 
@@ -58,7 +58,7 @@
 | # | 条件 | 如何确认 |
 |---|------|----------|
 | 1 | VS Code **1.106 或更高**，已安装本扩展并 **Reload Window** | 帮助 → 关于 |
-| 2 | 已安装 **ZCode 桌面端 3.12.3–3.16.3**，且能找到 `zcode.cjs` | 见下方[探测路径](#zcodecjs-探测顺序) |
+| 2 | 已安装 **ZCode 桌面端 3.12.3–3.19.1**，且能找到 `zcode.cjs` | 见下方[探测路径](#zcodecjs-探测顺序) |
 | 3 | 桌面端 **已经登录过** | 存在 `~/.zcode/v2/setting.json` 和 `~/.zcode/v2/credentials.json` |
 | 4 | 当前桌面选择里有 **还能用的模型凭据**（个人或团队项目，且有额度） | 桌面端能正常开一个新对话 |
 
@@ -68,7 +68,7 @@
 
 市场有两条更新通道：
 
-- **稳定版**使用偶数次版本号，当前是 **2.0.2**。直接安装会留在稳定版，不会自动升到预览版。
+- **稳定版**使用偶数次版本号，当前是 **2.2.9**。直接安装会留在稳定版，不会自动升到预览版。
 - **预览版**使用奇数次版本号。只有在扩展页面选择 **Install Pre-Release Version**，或执行 `code --install-extension fanghua.zcode-desktop-chat --pre-release` 的用户才会安装预览版，并继续接收更高的预览版。之后若发布更高版本号的稳定版，预览版会被该稳定版替换。
 
 也可以手动安装 VSIX。文件名是 `zcode-desktop-chat-<版本>.vsix`，请选择与要安装的稳定版或预览版一致的文件：
@@ -83,7 +83,7 @@ code --install-extension zcode-desktop-chat-<版本>.vsix --force
 
 界面语言默认跟随 VS Code，支持简体中文、繁体中文和 English，其他语言回退到 English。右上角 **设置（齿轮） → 界面语言** 可手动选择；修改即时生效，不重启会话，也不会翻译聊天内容。设置项为 `zcode.language`，选择“跟随 VS Code”可恢复自动模式。
 
-输入框右上沿的导航控件用于展开或收起问题导航；右下角上下文小环旁的小箭头控制下方额度面板。额度面板以一行三个等宽区域显示上下文、5 小时和每周额度的已用比例与进度条，悬停各项可查看精确数值、剩余额度和重置时间。展开状态会保存；未收到数据时显示等待提示。
+输入框右上沿的导航控件用于展开或收起问题导航；右下角上下文小环旁的小箭头控制下方额度面板。Coding Plan 的额度圆圈显示五小时用量，展开可查看每周额度。Start Plan 的额度圆圈跟随当前模型。该模型只有一份有效额度时显示已用比例，有多份时圈内数字表示有效额度的份数，悬停可分别查看余额。展开状态会保存；未收到数据时显示等待提示。
 
 1. 打开右侧边栏的 ZCode 图标，或在命令面板执行 **ZCode: Open Chat**。如需快捷键，可在 VS Code 的键盘快捷方式中自行绑定。
 2. 输入框右上角显示「已连接」后即可发送。`Enter` 发送，`Shift+Enter` 换行。
@@ -112,7 +112,12 @@ code --install-extension zcode-desktop-chat-<版本>.vsix --force
 
 在输入框输入 `@` 可搜索当前会话工作区的文件和会话，文件排在前面、会话排在后面；继续输入文件名、路径或会话标题筛选。用上下键选择、Enter／Tab 添加引用，Escape 关闭。文件引用显示在输入框上方；会话引用显示为独立标签，并随草稿和发送失败恢复保留。文件搜索包括 `.vscode` 等隐藏配置文件，跳过 `.git`、依赖和构建目录；支持模糊匹配并优先显示最近打开的文件；输入查询后直接在整个工作区进行定向搜索，不再依赖最初列出的文件。最多展示 40 条文件结果，同一查询缓存约 15 秒；每种搜索模式最多取 5,000 个候选，空查询列出最多 1,000 个文件。失败时可点击重试或按 Enter。含空格的文件名可用 `@"文件 名"` 搜索。技能和子智能体不在此 @ 菜单中；请用 / 搜索。
 
-从 VS Code 文件树拖入文件也可加入引用。跨工作区文件使用相对实际会话根目录的路径；未保存的文件会携带当前内容，过大的未保存文件请选中所需片段。
+在 VS Code 文件树选中一个或多个文件，右键选择 **ZCode: 把文件加入对话**。跨工作区文件使用相对实际会话根目录的路径；未保存的文件会携带当前内容，过大的未保存文件请选中所需片段。
+
+- 在集成终端选中文字，右键选择 **ZCode: 把终端选区加入对话**。
+- 在「问题」面板标题栏打开「…」，选择 **ZCode: 把问题加入对话**，再勾选要引用的诊断。
+
+两项都会添加到草稿，由你确认后发送。等待连接或恢复会话时，也可以先写草稿、用 `@` 加入普通文件引用。
 
 智能体修改文件后，可在对应工具卡片中打开文件或查看 diff。
 
@@ -139,7 +144,7 @@ code --install-extension zcode-desktop-chat-<版本>.vsix --force
 | `zcode.binaryPath` | 空（自动探测） | `zcode.cjs` 的绝对路径 |
 | `zcode.nodePath` | 空（VS Code 运行时） | 可选 Node.js 路径，仅在默认运行时无法启动时配置 |
 | `zcode.language` | `auto` | 跟随 VS Code，也可选择简体中文、繁体中文或英文 |
-| `zcode.workspacePath` | 空（当前窗口第一个文件夹） | 发给智能体的工作区根目录 |
+| `zcode.workspacePath` | 空（当前窗口第一个文件夹） | 发给智能体的工作区根目录。可信工作区可以指定任一已打开文件夹或其子目录。若要使用工作区以外的目录，请打开该目录，或在用户设置中填写对应的绝对路径。 |
 | `zcode.model` | 空（跟桌面默认） | 覆盖项，格式 `providerId/modelId` |
 | `zcode.allowedDesktopPlugins` | `[]` | 用户级允许列表，工作区不能覆盖。支持 documents、pdf、presentations、spreadsheets、browser-use、computer-use、zcode-site；允许不强制启用桌面端已关闭的插件。浏览器和电脑控制共用 REPL。修改后重启会话 |
 | `zcode.showSuppressedPluginSkills` | `true` | 上述插件关闭时，仍在 `/` 菜单列出文档、PDF、演示文稿、表格和浏览器技能。选中后不发送该技能，可以允许对应插件；选择会记住并重启当前会话 |
@@ -231,7 +236,7 @@ macOS 可再查 `/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs`。Win
 | `Provider … has no usable API key` | 选中的供应商在当前登录里没有密钥 | 桌面端切回有密钥的项目，或换模型 |
 | `ZCode startup failed` / `ZCode process exited` | 子进程立刻退出 | 日志 stderr；确认 `binaryPath` 指向 `.cjs`，`cmd` 是 VS Code 的运行时 |
 | `无法定位 CLI ZCode Built-in Provider Config` | 桌面更新后 app-server 找不到内置模型配置 | 确认桌面已打开过一次；扩展会带上 `ZCODE_BUILTIN_PROVIDER_*` 环境变量。若仍失败，检查 `/opt/ZCode/resources/config/provider/zcode-builtin.json`（macOS 在 `ZCode.app/Contents/Resources/config/provider/`） |
-| `Unrecognized key` / `Method not found` / `-32602` | 桌面端升级后 app-server 协议发生变化 | 确认桌面端在 3.12.3–3.16.3 内，并安装匹配的扩展版本后重新连接 |
+| `Unrecognized key` / `Method not found` / `-32602` | 桌面端升级后 app-server 协议发生变化 | 先检查扩展更新并重试。如果问题在升级桌面端后出现且仍持续，可考虑暂时回退到之前可用的桌面端版本 |
 | `余额不足` / 类似额度错误 | 当前桌面选择的套餐没额度 | 桌面端换有额度的项目，再「重新读取登录」 |
 | `当前 VS Code 运行环境不支持原生 SQLite` | 扩展宿主缺少所需的 `node:sqlite` 模块 | 更新 VS Code 后重试；数据库读取和写入都需要原生 SQLite |
 | 历史里归档会话跑到「活动」 | 读不了桌面的 `tasks-index.sqlite`（少见） | 看日志里 sqlite / archive；VS Code 过旧时能力会降级，一般仍能聊 |
@@ -294,7 +299,7 @@ If the image does not appear, the connection to GitHub is usually unavailable. R
 | Prompt area | Write a question; `@` references workspace files or conversations, and `/` searches commands, skills, and subagents. |
 | Bottom left | Switch model, permission mode, and reasoning effort. Compact mode shows permission as a shield icon and can collapse the controls. |
 | Bottom right | Two rings summarize context and quota; send, insert-now, and stop controls vary with the running state. |
-| Quota strip | Expand for context, five-hour, and weekly quota details; map third-party API readings with `zcode.quotaAdapters`. |
+| Quota strip | Expand for context and current plan quota details. Map third-party API readings with `zcode.quotaAdapters`. |
 
 Short-lived project tokens used by newer Coding Plans stay in memory and are checked for refresh at request time. For desktop CLI compatibility, manually configured or legacy plan API keys are synchronized to `~/.zcode/cli/config.json`. On Linux and macOS, the directory is restricted to `0700` and the file to `0600`; Windows uses the user directory’s access controls. Do not share this configuration file.
 
@@ -306,9 +311,9 @@ For development and contributions, see [CONTRIBUTING.md](CONTRIBUTING.md). This 
 
 ### Compatibility
 
-**Linux** has been tested and is currently working well. **Windows** has been tested by the author, but session visibility issues have still been found. **macOS ARM64 and Intel** have passed type checks, the full unit suite, builds and package checks in GitHub CI, plus SQLite regression tests inside real VS Code extension hosts on the minimum supported version 1.106.0 and the current stable version. Real-account sign-in, end-to-end chat and the UI experience on macOS still need verification. [Full verification](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917427) · [SQLite host verification](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917462)
+**Linux** has been tested and is currently working well. **Windows** has been tested by the author, but session visibility issues have still been found. **macOS ARM64 and Intel** have passed type checks, the full unit suite, builds and package checks in GitHub CI, plus SQLite regression tests inside real VS Code extension hosts on the minimum supported version 1.106.0 and the current stable version. Real-account sign-in, end-to-end chat and the UI experience on macOS still need verification. [Full verification](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917427) · [SQLite host verification](https://github.com/fanghua-ai/zcode-vscode/actions/runs/41789711444)
 
-This version supports **ZCode desktop 3.12.3-3.16.3**. Versions 3.12.3, 3.14.4, and 3.16.3 have been verified; 3.14.4 completed real session-switching and stop-behavior checks, and the session-list protocol change starting in 3.16.2 is handled. Earlier or newer desktop versions are outside the supported range.
+The general compatibility range is **ZCode desktop 3.12.3–3.19.1**. Versions 3.12.3, 3.14.4, and 3.16.3 have been verified. Session switching and stopping were tested on 3.14.4, and the extension handles the session-list protocol change introduced in 3.16.2. Sign-in, model selection, and messaging with a free BigModel Start Plan were also verified on **3.17.1** on Windows. Coding Plan sign-in for 3.17.2 has been checked against the official open-source code but not yet with a real account. On Linux, sign-in and messaging were verified on 3.18.2 with a real BigModel Team Plan, and sign-in and chat restoration were verified on the 3.19 series with a real team plan. Automated tests cover linked accounts with Individual Coding Plan and Start Plan on 3.19.
 
 Version 2.0.2 also adapts Coding Plan authentication and custom API configuration for desktop **3.16.2**. Its actual runtime has passed session-switching, stop, and attachment regressions with isolated fixtures. Z.AI personal plans still need real-account validation; macOS CI does not cover real-account desktop chat.
 
@@ -323,7 +328,7 @@ Before starting a chat, check the following:
 | # | Requirement | How to check |
 |---|-------------|--------------|
 | 1 | VS Code **1.106 or newer**, with this extension installed and the window reloaded | Help → About |
-| 2 | **ZCode desktop 3.12.3-3.16.3**, with `zcode.cjs` found | See [discovery order](#zcodecjs-discovery-order) below |
+| 2 | **ZCode desktop 3.12.3–3.19.1**, with `zcode.cjs` found | See [discovery order](#zcodecjs-discovery-order) below |
 | 3 | You have **signed in to the desktop app at least once** | `~/.zcode/v2/setting.json` and `~/.zcode/v2/credentials.json` exist |
 | 4 | The current desktop selection has **usable model credentials** (an individual or team project that still has quota) | The desktop app can start a new chat |
 
@@ -333,7 +338,7 @@ Search for **ZCode Chat** by **fanghua** in the VS Code Extensions Marketplace, 
 
 The Marketplace has two update channels:
 
-- **Stable** releases use an even minor version. The current stable release is **2.0.2**. A normal install stays on stable and is not upgraded to a preview.
+- **Stable** releases use an even minor version. The current stable release is **2.2.9**. A normal install stays on stable and is not upgraded to a preview.
 - **Preview** releases use an odd minor version. Only users who choose **Install Pre-Release Version** on the extension page, or run `code --install-extension fanghua.zcode-desktop-chat --pre-release`, receive a preview and later higher previews. A later stable release with a higher version replaces the preview.
 
 You can also install a VSIX manually. Its name is `zcode-desktop-chat-<version>.vsix`; choose the file for the stable or preview release you want:
@@ -367,7 +372,12 @@ Editor context menu:
 - **把选区加入对话** — pin the selection
 - **把当前文件加入对话** — pin the file
 
-Files dragged from the VS Code file tree can also be referenced. Paths are relative to the actual session workspace, including other workspace roots. Unsaved files include the current editor content; select the needed passage if an unsaved file is too large.
+Select one or more files in VS Code Explorer, then choose **ZCode: Add to Chat** from the context menu. Paths are relative to the actual session workspace, including other workspace roots. Unsaved files include the current editor content; select the needed passage if an unsaved file is too large.
+
+- Select text in the integrated terminal, then choose **ZCode: Add Terminal Selection to Chat** from the context menu.
+- Open the **…** menu in the Problems panel header, choose **ZCode: Add Problems to Chat**, and select the diagnostics to include.
+
+Both actions add content to the draft for you to review and send. While connecting or restoring a chat, you can draft a question and use `@` to add regular file references.
 
 After the agent changes a file, the tool card can open the file or show a diff.
 
@@ -387,7 +397,7 @@ The model picker merges models available to the active backend session with shor
 
 The interface follows the VS Code display language by default (Simplified Chinese, Traditional Chinese, or English; other languages fall back to English). Use **Settings (gear) → Interface language** to override it. Changes apply immediately without restarting a chat or translating its content. Set `zcode.language` to `auto` to follow VS Code again.
 
-The small top-right control above the composer toggles question navigation. Click the context ring and the chevron beside it at the bottom right to toggle the quota panel. The panel uses one compact row of three equal-width progress indicators for context, five-hour quota, and weekly quota. All three display the percentage used; hover over an indicator for exact counts, remaining quota, and reset times. Its expansion state is saved; a waiting message appears until data arrives.
+The small top-right control above the composer toggles question navigation. Click the context ring and the chevron beside it at the bottom right to toggle the quota panel. For Coding Plan, the quota ring shows five-hour usage, and the expanded panel includes the weekly quota. For Start Plan, the ring follows the current model. It shows the percentage used for a single active allowance, or the number of active allowances when there are several. Hover to see each balance. Its expansion state is saved; a waiting message appears until data arrives.
 
 Chat settings provide individual controls for Word, PDF, presentations, spreadsheets, browser, computer use, and Sites. All are suppressed by default. Allowing one still follows desktop preferences. Changes restart the current chat; finish any running reply first.
 
@@ -396,7 +406,7 @@ Chat settings provide individual controls for Word, PDF, presentations, spreadsh
 | `zcode.binaryPath` | Empty (auto-detect) | Absolute path to `zcode.cjs` |
 | `zcode.nodePath` | Empty (VS Code runtime) | Optional Node.js path if the default runtime cannot start the server |
 | `zcode.language` | `auto` | Follow VS Code, or choose Simplified Chinese, Traditional Chinese, or English |
-| `zcode.workspacePath` | Empty (first folder in the window) | Workspace root sent to the agent |
+| `zcode.workspacePath` | Empty (first folder in the window) | Workspace root sent to the agent. A trusted workspace can select any open folder or one of its subdirectories. To use a directory outside the workspace, open it in VS Code or enter its absolute path in User Settings. |
 | `zcode.model` | Empty (desktop default) | Override as `providerId/modelId` |
 | `zcode.allowedDesktopPlugins` | `[]` | User-only allowlist: documents, pdf, presentations, spreadsheets, browser-use, computer-use, zcode-site. Allowing does not force-enable plugins disabled by the desktop. Browser and computer use share the REPL. Changes restart the chat |
 | `zcode.showSuppressedPluginSkills` | `true` | While those plugins are off, still list the document, PDF, presentation, spreadsheet, and browser skills in `/`. Choosing one does not send it. Allowing its plugin is remembered, restarts the chat, and still follows desktop preferences |
@@ -487,7 +497,7 @@ Error cards provide recovery steps and direct actions for models, connections an
 | `Provider … has no usable API key` | The selected provider has no key in the current sign-in | Switch back to a project that has a key, or change the model |
 | `ZCode startup failed` / `ZCode process exited` | The child process exited immediately | Read stderr in the log; confirm `binaryPath` points at the `.cjs` file and `cmd` is the VS Code runtime |
 | `无法定位 CLI ZCode Built-in Provider Config` | After a desktop update, app-server cannot find the built-in model config | Open the desktop app once; the extension sets `ZCODE_BUILTIN_PROVIDER_*`. If it still fails, check `/opt/ZCode/resources/config/provider/zcode-builtin.json` (on macOS, `ZCode.app/Contents/Resources/config/provider/`) |
-| `Unrecognized key` / `Method not found` / `-32602` | A desktop update changed the app-server protocol | Use desktop 3.12.3-3.16.3, install the matching extension, and reconnect |
+| `Unrecognized key` / `Method not found` / `-32602` | A desktop update changed the app-server protocol | Check for an extension update and reconnect. If the problem began after a desktop upgrade and persists, consider temporarily returning to the desktop version that worked |
 | `余额不足` or a similar quota error | The plan selected in the desktop app has no quota | Switch to a project that has quota, then “重新读取登录” |
 | `当前 VS Code 运行环境不支持原生 SQLite` | This VS Code runtime does not support native SQLite | Update VS Code and retry |
 | An archived session shows under “活动” (Active) in history | The desktop `tasks-index.sqlite` could not be read (uncommon) | Check sqlite / archive in the log; a very old VS Code degrades this, and chat usually still works |

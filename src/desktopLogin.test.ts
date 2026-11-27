@@ -6,6 +6,7 @@ import {
   localLoginCanOverlapSpawn,
   mergePickerModels,
   readPlanSelection,
+  desktopFamilyFingerprint,
   resolvePickerModels,
   sameDesktopLogin,
 } from "./desktop";
@@ -295,11 +296,9 @@ for (const family of ["bigmodel", "zai"] as const) {
       providerFamilyDomain: family,
       modelProviderFamilyModes: { [family]: "oauth" },
     };
-    assert.deepEqual(readPlanSelection(base), {
-      family,
-      kind: "individual-coding-plan",
-      providerId: `builtin:${family}-coding-plan`,
-    });
+    assert.equal(readPlanSelection(base), null, "missing selection is not proof of a personal subscription");
+    assert.equal(readPlanSelection({ ...base, providerFamilyConnectionSelections: { [family]: { kind: "individual-coding-plan" } } })?.kind,
+      "individual-coding-plan");
     assert.deepEqual(readPlanSelection({
       ...base,
       providerFamilyConnectionSelections: {
@@ -337,6 +336,18 @@ test("spawn overlaps the plan exchange only when an access token is already stor
   }), false);
 });
 
+test("Start Plan can start in parallel with a valid desktop JWT alone", () => {
+  const settings = {
+    ...teamSettings,
+    providerFamilyConnectionSelections: { bigmodel: { kind: "start-plan" as const } },
+  };
+  const credentials = { "oauth:active_provider": "bigmodel", zcodejwttoken: "TEST-JWT" };
+  assert.equal(localLoginCanOverlapSpawn({ settings, credentials }), true);
+  assert.equal(localLoginCanOverlapSpawn({ settings, credentials, preferredProviderId: "account:bigmodel-start-plan" }), true);
+  assert.equal(localLoginCanOverlapSpawn({ settings, credentials: { ...credentials, "oauth:active_provider": "zai" } }), false);
+  assert.equal(localLoginCanOverlapSpawn({ settings: teamSettings, credentials }), false);
+});
+
 test("desktop inventory keeps its last verified state during failed reads and recovers on the next save", async () => {
   const fs = require("node:fs") as typeof import("node:fs");
   const os = require("node:os") as typeof import("node:os");
@@ -372,4 +383,12 @@ test("desktop inventory keeps its last verified state during failed reads and re
     os.homedir = () => path.join(home,"other");
     assert.equal((await readPickerResolution()).providerInventoryAuthoritative,false);
   } finally {os.homedir=original;fs.rmSync(home,{recursive:true,force:true});}
+});
+
+test("desktop selection changes with the plan, team project and legacy selected key", () => {
+  const fingerprint = (selection: {kind: string; projectId?: string}) =>
+    desktopFamilyFingerprint({ providerFamilyDomain: "bigmodel", providerFamilyConnectionSelections: { bigmodel: selection } });
+  assert.equal(new Set([fingerprint({kind:"start-plan"}), fingerprint({kind:"individual-coding-plan"}),
+    fingerprint({kind:"team-coding-plan",projectId:"A"}), fingerprint({kind:"team-coding-plan",projectId:"B"})]).size, 4);
+  assert.notEqual(desktopFamilyFingerprint(teamSettings), desktopFamilyFingerprint({...teamSettings, modelProviderFamilySelectedKeys:{bigmodel:"legacy-key"}}));
 });

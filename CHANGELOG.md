@@ -1,5 +1,247 @@
 # 更新日志 / Changelog
 
+## 2.3.0 — 2026-11-27
+
+### 中文
+- 输入框上方可展开当前会话的任务清单和后台活动，查看进度或停止支持取消的后台任务。
+- 文件编辑工具卡片显示实际的增删行数，并可展开查看工具返回的补丁。
+- 修复同一轮多次编辑同一文件时临时汇总漏计。
+
+### English
+- Expand the task list and background activity above the composer to check progress or stop cancellable background tasks.
+- File-editing tool cards show the actual line counts and the patch returned by the tool.
+- Count repeated edits to the same file in the provisional summary.
+
+## 2.2.9 — 2026-11-23
+
+### 中文
+- 启动时会话列表读取失败后，恢复上次会话前会跳过重复查询，减少超时等待。
+- 个人 Coding Plan 在同次启动恢复会话时复用已确认的订阅资格，减少一次重复查询。
+- Start Plan 登录验证可与服务启动并行，同次启动会复用刚验证过的额度响应，减少重复请求。
+- 等待连接或恢复会话时，可先用 `@` 添加普通文件引用；从编辑器、终端和「问题」面板加入的内容也会立即进入草稿。
+- 可把终端选中的输出和「问题」面板里的诊断加入对话草稿。
+- Start Plan 的额度圆圈随当前模型切换；同一模型有多份有效额度时显示份数，悬停可分别查看。
+- 登录设置遇到问题时优先提供重新读取登录；确认套餐不可用时，优先提供已配置的 API Key。
+- 新建和恢复会话失败时提示对应操作。遇到协议或凭据格式不兼容，会提示检查扩展更新；若最近升级过桌面端，可考虑暂时回退。
+
+### English
+- If the startup session list fails to load, recovery can reopen the previous chat without a second list request.
+- Individual Coding Plan reuses confirmed subscription eligibility when restoring a chat during the same startup.
+- Start Plan validation can overlap service startup, and the initial quota response can be reused during the same startup.
+- Add file references with `@` while connecting or restoring a chat. Context added from the editor, terminal, and Problems panel appears in the draft during startup.
+- Add selected terminal output and diagnostics from the Problems panel to the chat draft.
+- The Start Plan quota ring follows the selected model. When several allowances apply, it shows their count with individual balances on hover.
+- Sign-in recovery prioritizes reloading desktop credentials. When the plan is confirmed unavailable, a configured API key is offered first.
+- Chat creation and restore errors identify the failed operation. Protocol or credential format errors suggest checking for an extension update and, if the desktop app was recently upgraded, temporarily returning to a working desktop version.
+
+## 2.2.8 — 2026-11-20
+
+### 中文
+- 修复 ZCode 3.19 关联账号的 BigModel 个人和团队 Coding Plan 登录；国内登录及符合条件的关联账号也可正确读取 Start Plan。
+- 从 2.2.6 升级会包含下方 2.2.7 的全部改进。2.2.7 已从扩展市场撤回。
+
+### English
+- Fix BigModel individual and team Coding Plan sign-in for linked accounts in ZCode 3.19, and recognize Start Plan for domestic logins and eligible linked accounts.
+- Upgrading from 2.2.6 includes the improvements listed under 2.2.7, which was withdrawn from the Marketplace.
+
+## 2.2.7 — 2026-11-20
+
+### 中文
+- 后台任务完成触发后续回复时，两段回复按时间分别显示，各自保留思考过程、用时、复制按钮和回复时间。
+- 编辑并重发最后一条提问时，会话刷新会保留上一条提问的原文，已发送的编辑不会重新出现在输入框。
+- 展开思考过程中的终端或查阅工具组时，最新一条命令或查阅记录会自动进入视野。
+- 编辑排队消息时，后台刷新队列或会话记录会保留输入焦点和选区。
+- 在桌面端切换套餐或团队项目后，扩展会重新读取选择；自定义 API Key 提供商名称中的套餐字样不再干扰认证。
+- 刷新会话列表时保留历史会话自己的模型和状态；桌面端正在写索引时，扩展不会逐条阻塞等待。归档或恢复已不存在的会话会提示失败。
+- 切换会话失败时显示原因并保留草稿，可重新选择原会话。目标已归档或删除时，标题和发送目标仍属于原对话。
+- 新建会话失败后可继续编辑草稿，重试成功后即可发送。返回原对话时会恢复它自己的草稿。
+- 连续切换会话时，等待期间输入的草稿会留在对应的对话里。重载窗口后，草稿中选好的 `/goal` 等命令也会保留。
+- 切换会话途中可以点回原对话，重载面板会继续等待切换完成。重载后，`/` 菜单也会恢复会话命令。
+- 手动阅读提问或回复时，思考过程自动折叠后会保留阅读位置。会话同步时保留思考区的滚动位置和已经选中的正文，后台刷新会话列表时保留正在查看的位置。
+- 会话加载完成后才可切换模型，避免把模型改到另一条对话。
+- 修复本机还没有 ZCode 会话记录时，首条消息可能因缺少会话记录而发送失败的问题。
+- 切换模型失败时，等待切换完成的消息会回到草稿，可确认模型后再发送。
+- 如果其他窗口在删除确认期间恢复了会话，扩展会保留该会话。
+- 编辑历史消息时，添加超限或格式无效的图片会显示具体原因。
+- 微调 VS Code 辅助侧栏的 ZCode 图标，让小尺寸下的轮廓更清晰。
+- 发送或排队后尚未收到回执时，即使连接中断也会保留原消息。新版协议可在会话记录确认接收后自动清除未确认提示。
+- 修复多次重启请求可能同时启动多个 ZCode 后端的问题。启动期间点击新建会话，连接就绪后会执行新建操作。
+- 文件或会话引用达到数量上限，或文件选区过大时，提示调整并保留输入内容。
+- 修复旧版桌面端的个人 Coding Plan 密钥被拒绝后，无法尝试重新换证的问题。
+- 当前套餐不可用时，隐藏不可用的套餐模型。若已配置 API Key，可从提示页直接选用对应模型开始新会话。
+
+### English
+- Follow-up replies triggered by background task completion keep their own work timeline, copy button, and reply timestamp.
+- Resending an edited question keeps the previous question intact when history refreshes, and keeps a successful edit out of the composer draft.
+- Expanding a terminal or file exploration group brings its latest entry into view.
+- Keep keyboard focus and the selection in a queued message while the queue or transcript refreshes.
+- Reload the desktop selection after plan or team project changes, and recognize API-key providers whose IDs contain plan names.
+- Keep each conversation’s own model and status when refreshing the list, and avoid blocking on each row while the desktop index is busy. Report missing sessions on archive or restore.
+- Show the reason for a failed session switch, preserve drafts, and let you reopen the original chat. Choosing an archived or deleted chat keeps the original title and send target.
+- Keep the new chat draft editable if creation fails and enable sending when the retry succeeds. Reopening the original chat restores its own draft.
+- Keep text typed during rapid chat switches with its intended conversation, and preserve slash commands such as `/goal` in drafts across window reloads.
+- Let users return to the original chat during a switch. Keep the loading state for unfinished switches and restore slash command suggestions when the panel reloads.
+- Keep the question or reply in place when the thinking section collapses. Preserve the reading position inside the thinking section and selected reply text during a transcript refresh, and keep the session list in place during background updates.
+- Enable model switching once the selected chat loads, so the choice applies to the intended chat.
+- Fix a first-message failure when the local ZCode session database has no existing conversations.
+- Return any message waiting on a failed model switch to the draft so users can confirm the model before trying again.
+- Keep a chat if another window restores it while deletion is awaiting confirmation.
+- Show attachment errors when adding an oversized or invalid image to a previous message.
+- Refine the ZCode icon in the VS Code Secondary Side Bar for a cleaner outline at small sizes.
+- Keep the original message if its send or queue acknowledgement is missing, including after a disconnect. On the newer protocol, clear the warning when the conversation confirms receipt.
+- Prevent overlapping restart requests from launching multiple ZCode backends at once. Honor new chat requests made during startup once the connection is ready.
+- Preserve the draft and show a warning when there are too many references or a file selection is too large.
+- Retry credential exchange when an older desktop version's stored personal Coding Plan key is rejected.
+- Hide unavailable plan models when the current plan cannot be used. Start a new chat with a configured API-key model directly from the recovery screen.
+
+## 2.2.6 — 2026-11-17
+
+### 中文
+- 改善会话切换、新建、编辑和发送失败时的反馈，避免界面卡在等待状态。
+- 旧版协议未能确认发送结果时，可回到原会话手动恢复消息和附件。
+- 改善窄侧栏布局、键盘导航和屏幕阅读器提示。
+- 修复 VS Code 辅助侧栏仅显示图标时，ZCode 图标变成方块的问题。
+- 限制额度适配器的凭据使用范围，并过滤模型回复中的自定义样式。
+- 保留可信工作区内的有效路径设置。项目指定的路径超出已打开文件夹时，提示确认目标目录。空窗口未设置路径时，提示先打开文件夹。
+
+### English
+- Improve feedback when switching, creating, editing, or sending in a conversation fails.
+- Restore a message and its attachments from the original conversation when a legacy send cannot be confirmed.
+- Improve the narrow sidebar layout, keyboard navigation, and screen reader announcements.
+- Fix the ZCode icon appearing as a square when the VS Code Secondary Side Bar shows icons.
+- Limit how quota adapters use credentials and filter custom styles from model replies.
+- Keep valid workspace paths inside trusted workspaces. Ask users to confirm paths outside the open folders, or to open a folder when no path is set.
+
+## 2.2.5 — 2026-11-15
+
+### 中文
+- 修复 ZCode 3.18.2 的 BigModel 和 Z.AI API Key 模式可能因沿用旧供应商 ID，导致模型无法选择或消息无法发送的问题。
+
+### English
+- Fix model selection and sending in ZCode 3.18.2 when BigModel or Z.AI API Key mode uses an outdated provider ID.
+
+## 2.2.4 — 2026-11-13
+
+### 中文
+- 修复升级到 ZCode 3.18.2 后可能无法登录或切换模型的问题。支持从系统钥匙串读取新版凭据，并在凭据格式不支持或钥匙串无法读取时显示对应的处理提示。
+- 修复 Start Plan 模型列表刷新后排队切换可能阻止发送的问题，并在菜单中正确高亮当前模型。
+- 修复会话同步期间收到结束通知或再次丢帧时，回复可能停在半截的问题。
+- 修复新会话偶尔采用后端临时套餐模型、忽略本地已配置 API 模型的问题。
+- 修复会话历史更新时，迟到的分页可能把旧消息混入新记录的问题。
+- 切换或退出 ZCode 账号时，Start Plan 重新读取当前登录，并丢弃迟到的旧凭据和模型列表。
+- 在 Agent 工具下查看子智能体的任务提示、思考过程、状态和工具调用；完成的子智能体从本地记录读取详情，展开后不会因 Agent 进度更新而收起。
+- 子智能体详情按会话顺序交错显示思考过程和工具调用。
+- 子智能体运行时持续更新思考、工具和任务状态；并发子智能体各自归属到对应卡片，思考内容不再显示重复标签。
+- 子智能体工具事件从主会话实时流中识别并归入对应 Agent 卡片，不再先显示为外层工具后再移动。
+- 子智能体回复实时按普通 Markdown 正文渲染，不再额外显示“结果”标签。
+- 回复与子智能体回复中的代码块统一使用回复区的复制图标；子智能体代码块的复制操作也会正确绑定。
+
+### English
+- Fix sign-in and model switching issues after upgrading to ZCode 3.18.2. Read the new credentials from the system keychain and show specific guidance when the credential format is unsupported or the keychain cannot be read.
+- Apply queued Start Plan model switches after the picker refreshes and keep the current model highlighted.
+- Recover the full reply if a turn ends or another frame is missed during conversation recovery.
+- Honor the configured API model when a new chat initially reports a temporary plan model.
+- Discard outdated history pages after the chat history is replaced.
+- Refresh Start Plan sign-in and discard late credentials and model lists after switching or signing out of a ZCode account.
+- Show subagent prompts, thinking, status, and tool calls under Agent entries. Read completed child details from local session records, keep expanded details open during Agent progress updates, and retain summary and status when no transcript is available.
+- Preserve the child transcript order so reasoning and tool calls appear interleaved.
+- Stream child reasoning and tool status updates into the matching agent card, including when multiple subagents run concurrently.
+- Route mirrored child tool events directly to their Agent card so they do not briefly appear in the parent timeline.
+- Render child replies as live Markdown without an extra result label.
+- Use the same copy icon in reply and subagent code blocks, and bind copy actions in subagent replies.
+
+## 2.2.3 — 2026-11-09
+
+### 中文
+- 修复新建或切换会话时，Start Plan 模型选择器可能隐藏套餐可用模型的问题。
+
+### English
+- Keep eligible Start Plan models visible when creating or switching chats.
+
+## 2.2.2 — 2026-11-09
+
+### 中文
+- 支持在 VS Code 文件树中选中一个或多个文件，右键加入对话。
+- Start Plan 模型菜单保留已验证的可用模型，隐藏同账号残留的个人套餐选项，并使用后端注册的提供方切换模型；所选模型已不可用时恢复原模型并提示重新选择，不再在之后每次发送时重复失败。
+- 无法读取桌面端版本时，Coding Plan 登录优先尝试短期项目凭据。缺少换证凭据、服务暂时不可用或明确不支持发放短期凭据时，个人套餐仍可使用已有的旧版密钥。macOS 也支持从应用信息读取桌面端版本。
+- 刷新 Coding Plan 凭据时遇到网络中断、限流或服务端暂时故障，继续使用尚未过期的凭据，几秒后重试。
+- 兼容范围更新为 ZCode 桌面端 3.12.3–3.17.2。
+
+### English
+- Add one or more selected files to chat from the VS Code Explorer context menu.
+- Keep verified Start Plan models in the picker, hide stale personal-plan entries for the same account, and switch models through the registered provider. If the chosen model is no longer available, the previous model is restored with a prompt to pick again, instead of every later send failing.
+- When the desktop version cannot be read, Coding Plan sign-in prefers a short-lived project token. Personal plans can still use an existing legacy key if there is no credential to exchange or token issuance is temporarily unavailable or unsupported. On macOS, the extension can also read the desktop version from the app bundle.
+- Keep using an unexpired Coding Plan credential when a refresh hits a network drop, rate limit, or temporary server error, and retry a few seconds later.
+- Update the supported range to ZCode desktop 3.12.3–3.17.2.
+
+## 2.2.1 — 2026-11-07
+
+### 中文
+- 修复 Z.ai 套餐登录时重复兑换桌面端已取得的业务凭据，避免因此无法恢复会话。
+- 个人 Coding Plan 的订阅查询暂时失败时，保留已取得的认证凭据，避免误切到 Start Plan。
+- 在设置中提供「复制日志」，复制近期日志时自动脱敏。
+- 复制诊断信息时保留近期的套餐登录阶段、服务端错误码和模型失败分类，方便反馈启动或发送问题。
+- 修复仅有 Start Plan 的账号登录与套餐选择，使用对应的凭据、模型和额度，并正确恢复模型名称大小写不同的已有会话；套餐不可用时不再自动切换到付费 API。
+- 压缩上下文期间保留已完成回复的复制按钮和时间。
+- 修复工具运行时进度更新导致命令悬停提示闪动的问题。
+- 展开底部的终端或查阅工具分组时，自动露出组内第一项。
+- 文件变更卡片不再计入尚未成功的工具编辑；保留完成事件省略的编辑参数，刷新重新展开的文件列表，并避免迟到请求覆盖新列表。
+- 调整运行中旋转图标的明暗顺序，使亮色线条沿旋转方向领着拖尾。
+- 展开底部工具卡片时自动显示详情开头，并保留标题可见，避免内容被输入区遮挡。
+- 修复中文紧接带引号的加粗内容时，星号原样显示的问题。
+- 空输入框支持用上下方向键回看当前会话已加载的历史消息文字；输入新内容后退出回看，不自动重新附加历史附件。
+- 补接模型流中的工具原始参数，避免 Bash 等工具只显示输出、不显示执行命令。
+- 修复工具执行中进度更新替换点击目标、导致展开或折叠操作失效的问题；保留手动展开状态。
+- 修复插件市场介绍页中的更新日志、许可证和第三方声明链接无法打开的问题。
+
+### English
+- Reuse the Z.ai business credential from the desktop app to prevent a duplicate exchange from blocking session restoration.
+- Keep resolved personal Coding Plan credentials when the subscription check is inconclusive, avoiding an unintended switch to Start Plan.
+- Add Copy Log in settings with automatic redaction of recent logs.
+- Include recent plan sign-in stages, service error codes, and model failure categories in copied diagnostics.
+- Fix sign-in and plan selection for Start Plan-only accounts with the matching credentials, models, and quota; restore sessions across model-name casing differences and avoid automatically falling back to a metered API when a plan is unavailable.
+- Keep copy buttons and timestamps on completed replies during context compaction.
+- Keep tool command hover tips stable during progress updates.
+- Reveal the first tool when expanding a terminal or exploration group near the bottom.
+- Count local tool edits only after completion, retain omitted edit details, refresh reopened file lists, and ignore outdated file-list responses.
+- Correct the working spinner fade so its bright ray leads the trailing segments.
+- Reveal details when expanding tools near the bottom, keeping their headers visible above the composer.
+- Render quoted bold phrases immediately following Chinese text correctly.
+- Browse loaded message text in the current conversation with Up/Down from an empty composer; typing exits history browsing without reattaching historical files.
+- Read original tool arguments from model-stream events so Bash and other tools retain their input alongside output.
+- Keep tool headers stable during progress updates so expand/collapse clicks work while tools run and manual expansion is preserved.
+- Fix changelog, license, and third-party notice links on the Marketplace overview page.
+
+## 2.2.0 — 2026-11-04
+
+本版本汇总并正式发布 2.1.0–2.1.7 预览版中经过验证的改进。以下为相较上一稳定版 2.0.2 的主要变化；与 2.1.7 预览版相比没有新增功能。
+
+This stable release brings together the improvements validated in previews 2.1.0–2.1.7. The highlights below describe changes since stable version 2.0.2. There are no new features compared with preview 2.1.7.
+
+### 中文
+- **默认行为变化：**扩展内默认关闭 Word、PDF、演示文稿、表格、浏览器、电脑控制和 Sites 插件，以减少后台服务和内存占用。需要相关能力时，可在聊天设置中分别允许；允许后仍遵循桌面端原有开关。修改会重启当前会话，不改变桌面端保存的插件开关。
+- `/` 菜单支持命令、技能和子智能体；技能与子智能体以标签显示，支持同时选择多个。计划模式随草稿保存，在发送时应用。
+- 优化启动和会话恢复，减少重复认证、模型查询与历史渲染开销。
+- 改善插件与桌面端的会话互见、项目归属和归档同步，兼容旧会话及 Windows 路径差异。
+- 会话列表支持加载更早的记录，并改善搜索、引用和刷新失败后的重试。
+- 修复连续复制、图片分析结果显示、问答卡片定位及跨平台图标和文字对齐问题。
+- 改善流式回复渲染，减少长回复及代码内容更新时的卡顿。
+- 修复会话切换和重启后的权限、计划模式及草稿恢复，避免附件遗漏和重复发送。
+- 增加协议不兼容、连接失败和模型不可用时的提示与恢复操作。
+- 使用 VS Code 内置 SQLite，移除 WASM 回退库；公式字体按需下载，减小安装包体积。
+
+### English
+- **Default behavior change:** Word, PDF, presentation, spreadsheet, browser, computer-use, and Sites plugins are suppressed in the extension by default to reduce background services and memory use. Allow them individually in chat settings when needed; desktop preferences still apply. Changes restart the current chat without changing saved desktop plugin switches.
+- Select commands, skills, and subagents from the `/` menu. Skills and subagents appear as tags, with multiple selections supported. Plan mode stays with the draft and takes effect on submission.
+- Improve startup and session restoration by reducing repeated authentication, model queries, and history-rendering work.
+- Improve session visibility, project association, and archive synchronization between the extension and desktop app, including older sessions and Windows path variations.
+- Load older sessions and improve search, conversation references, and retry after refresh failures.
+- Fix repeated copying, image-analysis output rendering, question-card navigation, and cross-platform icon and text alignment.
+- Improve streaming rendering to reduce stalls during long replies and code updates.
+- Restore permissions, Plan mode, and drafts across session switches and restarts, and prevent missing attachments and duplicate submissions.
+- Provide clearer guidance and recovery actions for protocol incompatibility, connection failures, and unavailable models.
+- Use VS Code's built-in SQLite and remove the WASM fallback. Download math fonts on demand to reduce package size.
+
 ## 2.1.7 — 2026-11-03
 
 ### 中文

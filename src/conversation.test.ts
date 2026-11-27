@@ -402,3 +402,25 @@ test("queue updates obey the same snapshot, sequence and subscription rules as t
   assert.deepEqual(replica.queue, []);
   assert.equal(replica.receive(remove), "ignored");
 });
+
+test("conversation activity restores from a snapshot and applies session-scoped partial changes", () => {
+  const replica = new ConversationReplica(topic, "new");
+  const first = snapshot(1, "thinking");
+  const plan = { items: [{ content: "Review", status: "inProgress" }] };
+  const work = { workId: "build", title: "Build", status: "running", startedAt: 100, cancellable: true };
+  assert.equal(replica.receive({
+    ...first,
+    payload: { ...first.payload, snapshot: { ...first.payload.snapshot, plan,
+      backgroundWorks: [work, { ...work, workId: "done", status: "resultPending" }] } },
+  }), "applied");
+  assert.deepEqual(replica.activity.tasks, plan.items);
+  assert.deepEqual(replica.activity.running, [{ workId: "build", title: "Build", startedAt: 100, cancellable: true }]);
+  const clear = { topic, subscriptionId: "new", fromSeq: 1, toSeq: 2,
+    payload: { kind: "deltas", deltas: [{ op: "state.updated", patch: { backgroundWorks: [] } }] } };
+  assert.equal(replica.receive({ ...clear, topic: "conversation/B" }), "ignored");
+  assert.equal(replica.activity.running.length, 1);
+  assert.equal(replica.receive(clear), "applied");
+  assert.deepEqual(replica.activity, { tasks: plan.items, running: [] });
+  assert.equal(replica.receive(snapshot(3, "reloaded")), "applied");
+  assert.deepEqual(replica.activity, { tasks: [], running: [] });
+});

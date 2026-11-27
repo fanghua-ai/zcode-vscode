@@ -1,3 +1,4 @@
+import { lucideIcon } from "./lucideIcons";
 import { DESKTOP_PLUGIN_CHOICES } from "./desktopPluginChoices";
 import { translate, type UiLanguage, type LanguageSetting } from "./i18n";
 import * as vscode from "vscode";
@@ -90,7 +91,7 @@ export function getWebviewHtml(
   #settings-menu {
     font-size: 12px; line-height: 16px;
     position: absolute; top: calc(100% + 4px); right: 0; z-index: 100;
-    width: 280px; max-height: min(72vh, 440px); padding: 6px; border-radius: 10px;
+    width: min(280px, calc(100vw - 8px)); max-height: min(72vh, 440px); padding: 6px; border-radius: 10px;
     display: flex; flex-direction: column; gap: 6px;
     background: color-mix(in srgb, var(--vscode-menu-background, var(--vscode-editor-background)) 62%, transparent);
     border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
@@ -337,6 +338,8 @@ export function getWebviewHtml(
   }
   body.vscode-light .empty-mark svg { opacity: .36; }
   .empty-title { position: relative; font-size: 15px; line-height: 1.5; font-weight: 500; text-wrap: balance; }
+  .empty-status { margin: 8px 0 0; color: var(--z-muted); font-size: 12px; line-height: 1.45; }
+  .empty-action { margin-top: 10px; }
 
   .message { max-width: 100%; line-height: 1.55; }
   /* Desktop-parity tail spinner: alone at the transcript's bottom-left. */
@@ -486,15 +489,17 @@ export function getWebviewHtml(
   .turn-edit-btn,
   .question-fold-btn {
     position: static;
-    width: 22px;
-    height: 28px;
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
     border: 0;
     border-radius: 5px;
     background: transparent;
   }
   .msg-meta.outside { gap: 4px; }
   .msg-meta.outside .msg-copy { width: 22px; height: 22px; }
-  .msg-meta.outside .question-fold-btn { width: 22px; height: 22px; }
+  .msg-meta.outside .question-fold-btn { width: 24px; height: 24px; min-width: 24px; min-height: 24px; }
   .msg-meta.outside .turn-chevron,
   .msg-meta.outside .msg-copy { border-radius: 4px; color: inherit; }
   .msg-meta.outside .turn-chevron:hover,
@@ -728,6 +733,25 @@ export function getWebviewHtml(
   .tool-preview { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .tool-body { padding-left: 24px; }
   .tool-status { flex-shrink: 0; }
+  .subagent-list { margin: 6px 0 4px; padding-left: 10px; border-left: 1px solid var(--vscode-panel-border, #444); }
+  .subagent-activity { margin: 4px 0; }
+  .subagent-head { width: 100%; color: var(--z-muted); }
+  .subagent-head:hover { color: var(--vscode-foreground); }
+  .subagent-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .subagent-status { margin-left: auto; flex: 0 0 auto; font-size: 11px; }
+  .subagent-status.running { color: var(--z-accent); }
+  .subagent-status.failed, .subagent-status.cancelled { color: var(--z-danger-text); }
+  .subagent-body { margin: 2px 0 8px 20px; padding: 4px 8px; border-left: 1px solid var(--vscode-panel-border, #444); }
+  .subagent-body[hidden] { display: none; }
+  .subagent-label { margin-top: 6px; color: var(--z-muted); font-size: 11px; font-weight: 600; }
+  .subagent-prompt-text, .subagent-thinking-text, .subagent-summary-text { margin-top: 3px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .subagent-prompt-text { max-height: 180px; overflow: auto; }
+  .subagent-thinking-text, .subagent-reasoning .subagent-timeline-text { max-height: 360px; overflow: auto; }
+  .subagent-answer { line-height: 1.65; overflow-wrap: anywhere; }
+  .subagent-timeline-entry { margin: 6px 0; }
+  .subagent-notice { margin-top: 6px; color: var(--z-muted); }
+  .subagent-tools { margin-top: 6px; }
+  .subagent-tool { margin: 4px 0 !important; }
   .tool-status.completed, .tool-status.success { display: none; }
   .process-head { display: flex; align-items: center; gap: 8px; min-height: 24px; background: none; border: 0; padding: 0; text-align: left; font: inherit; font-size: 12px; line-height: 18px; color: var(--z-muted); cursor: pointer; }
   /* Share the label's line-box center across platform fonts and display scales. */
@@ -769,6 +793,8 @@ export function getWebviewHtml(
     word-break: break-all;
   }
   .file-meta { opacity: .7; margin: 4px 0; }
+  .tool-head .tool-file-stat { flex: 0 0 auto; white-space: nowrap; }
+  .tool-diff { margin-bottom: 0; overflow-wrap: anywhere; }
   .file-actions { display: flex; gap: 6px; margin-top: 4px; }
   .file-actions button {
     background: transparent;
@@ -853,7 +879,13 @@ export function getWebviewHtml(
     flex-shrink: 0;
     padding-top: 2px;
     cursor: default;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
   }
+  #conn-status.actionable { cursor: pointer; border-radius: 4px; }
+  #conn-status.actionable:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
   #conn-label {
     font-size: 11px;
     color: var(--z-muted);
@@ -1069,7 +1101,8 @@ export function getWebviewHtml(
   #question-rail-track::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; }
   .q-dot {
     flex: 0 0 auto;
-    min-width: 18px;
+    min-width: 24px;
+    min-height: 24px;
     width: auto;
     align-self: stretch;
     position: relative;
@@ -1332,7 +1365,8 @@ export function getWebviewHtml(
     font-size: 11px;
     font-weight: 650;
   }
-  .toolbar-btn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(255,255,255,.08)); color: var(--vscode-foreground); }
+  .toolbar-btn:enabled:hover { background: var(--vscode-toolbar-hoverBackground, rgba(255,255,255,.08)); color: var(--vscode-foreground); }
+  #model-chip:disabled { cursor: default; }
   .toolbar-btn svg { color: var(--z-muted); }
   .context-meter {
     display: inline-flex;
@@ -1373,6 +1407,63 @@ export function getWebviewHtml(
   .five-hour-ring.hot { color: var(--vscode-charts-red, #f48771); }
   #image-drafts:empty { display:none; }
   #image-drafts, .user-images { display:flex; gap:6px; }
+  #composer > #composer-activity {
+    position: relative;
+    z-index: 3;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 5px;
+    margin: 0 2px 6px;
+    pointer-events: none;
+  }
+  #composer > #composer-activity:has(#composer-activity-panel:not([hidden])) { z-index: 5; }
+  #composer-activity button, #composer-activity-panel { pointer-events: auto; }
+  #composer-activity button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border: 1px solid var(--vscode-editorWidget-border, var(--composer-border));
+    border-radius: 99px;
+    background: var(--vscode-editorWidget-background);
+    color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  #composer-activity button:hover, #composer-activity button[aria-expanded="true"] {
+    background: var(--vscode-toolbar-hoverBackground);
+  }
+  #composer-activity button:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
+  #composer-activity button:disabled { opacity: .65; cursor: default; }
+  .activity-count, .activity-meta { color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; }
+  #composer-activity-panel {
+    position: absolute;
+    bottom: calc(100% + 5px);
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(calc(100% - 60px), 360px);
+    box-sizing: border-box;
+    max-height: min(35vh, 260px);
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 4px 8px;
+    background: var(--vscode-editorWidget-background);
+    color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
+    border: 1px solid var(--vscode-editorWidget-border, var(--composer-border));
+    border-radius: 9px;
+    box-shadow: var(--z-floating-shadow);
+  }
+  #composer > #composer-activity[hidden], #composer-activity [hidden] { display: none; }
+  .activity-list { list-style: none; margin: 0; padding: 0; }
+  .activity-entry { display: flex; align-items: baseline; gap: 7px; padding: 4px 2px; overflow-wrap: anywhere; }
+  .activity-entry + .activity-entry { border-top: 1px solid var(--composer-border); }
+  .activity-entry > span[aria-hidden] { flex: 0 0 12px; text-align: center; }
+  .activity-entry[data-status="completed"] > span[aria-hidden] { color: var(--vscode-testing-iconPassed, var(--vscode-foreground)); }
+  .activity-entry[data-status="completed"] .activity-text { text-decoration: line-through; color: var(--vscode-descriptionForeground); }
+  .activity-work { min-width: 0; flex: 1; }
+  .activity-meta { font-size: 11px; margin-top: 2px; }
   /* Same join as the question rail, but painted behind the composer so the
      input and the dot-toggle stay clickable where they overlap. */
   #goal-zone {
@@ -1452,6 +1543,16 @@ export function getWebviewHtml(
   #goal-actions button:disabled { opacity:.4; cursor:default; }
   #goal-actions button:disabled:hover { background:transparent; color:var(--z-muted); }
   #image-drafts { overflow-x:auto; padding:6px 10px 2px; }
+  #unconfirmed-sends { margin:2px 10px 6px; font-size:11px; color:var(--z-muted); }
+  #unconfirmed-sends summary { cursor:pointer; }
+  #unconfirmed-sends-list { max-height:140px; overflow-y:auto; }
+  .unconfirmed-send { padding:4px 0; display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
+  .unconfirmed-preview { flex:1 1 72px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .unconfirmed-send button {
+    padding:3px 6px; border:0; border-radius:4px; cursor:pointer;
+    color:var(--vscode-button-secondaryForeground); background:var(--vscode-button-secondaryBackground);
+  }
+  .unconfirmed-send button:hover { background:var(--vscode-button-secondaryHoverBackground); }
   .user-images { flex-wrap:wrap; margin-bottom:6px; }
   #attach-files { display:grid; place-items:center; flex:0 0 24px; width:24px; height:24px; padding:0; margin-top:-1px; }
   .image-chip { position:relative; display:flex; flex:0 0 auto; width:64px; height:64px; padding:0; border:1px solid var(--vscode-panel-border); border-radius:9px; overflow:hidden; color:var(--z-muted); background:var(--vscode-editor-background); }
@@ -1953,6 +2054,10 @@ export function getWebviewHtml(
     z-index: 300;
   }
   #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
   #tooltip {
     position: fixed; z-index: 120; max-width: 300px; padding: 6px 10px;
     background: var(--vscode-editorWidget-background);
@@ -2026,7 +2131,7 @@ export function getWebviewHtml(
     <button type="button" class="icon-btn" id="btn-settings" title="${t("设置")}" aria-label="${t("设置")}" aria-haspopup="dialog" aria-expanded="false">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" /><circle cx="12" cy="12" r="3" /></svg>
     </button>
-    <div id="settings-menu" role="dialog" aria-label="${t("设置")}" hidden>
+    <div id="settings-menu" role="dialog" aria-modal="true" aria-label="${t("设置")}" hidden>
         <div class="settings-section">${t("新会话默认值")}</div>
         <div class="settings-select-group">
           <label class="settings-select-label" for="default-session-model">${t("模型")}</label>
@@ -2066,13 +2171,16 @@ export function getWebviewHtml(
             <option value="en">English</option>
           </select>
         </div>
-        <button type="button" class="settings-action" id="copy-diagnostics">${t("复制诊断信息")}</button>
+        <button type="button" class="settings-action" id="copy-diagnostics" aria-describedby="diagnostics-export-help">${t("复制诊断信息")}</button>
+        <div class="settings-help" id="diagnostics-export-help">${t("复制或导出诊断信息时会自动脱敏；完成后请自行再检查一遍。")}</div>
+        <button type="button" class="settings-action" id="copy-log" aria-describedby="log-export-help">${t("复制日志")}</button>
+        <div class="settings-help" id="log-export-help">${t("复制本次窗口运行的近期日志并自动脱敏，分享前请再检查一遍。")}</div>
         <div class="settings-section">${t("问题跳转")}</div>
         <label class="settings-switch"><span>${t("显示问题跳转按钮")}</span><span class="switch"><input type="checkbox" id="show-question-jump" data-chrome="showQuestionJump"${chrome.showQuestionJump ? " checked" : ""}><i></i></span></label>
         <div class="settings-section">${t("额度")}</div>
         <label class="settings-switch"><span>${t("允许展开额度窗口")}</span><span class="switch"><input type="checkbox" id="show-usage-chevron" data-chrome="showUsageChevron"${chrome.showUsageChevron ? " checked" : ""}><i></i></span></label>
         <label class="settings-switch"><span>${t("显示上下文圆圈")}</span><span class="switch"><input type="checkbox" id="show-context-ring" data-chrome="showContextRing"${chrome.showContextRing ? " checked" : ""}><i></i></span></label>
-        <label class="settings-switch"><span>${t("显示 5 小时限额圆圈")}</span><span class="switch"><input type="checkbox" id="show-five-hour-ring" data-chrome="showFiveHourRing"${chrome.showFiveHourRing ? " checked" : ""}><i></i></span></label>
+        <label class="settings-switch"><span>${t("显示当前套餐额度圆圈")}</span><span class="switch"><input type="checkbox" id="show-five-hour-ring" data-chrome="showFiveHourRing"${chrome.showFiveHourRing ? " checked" : ""}><i></i></span></label>
         <div class="settings-section">${t("输入区")}</div>
         <label class="settings-switch"><span>${t("显示连接状态")}</span><span class="switch"><input type="checkbox" id="show-connection-status" data-chrome="showConnectionStatus"${chrome.showConnectionStatus ? " checked" : ""}><i></i></span></label>
         <label class="settings-switch"><span>${t("权限和推理显示为图标")}</span><span class="switch"><input type="checkbox" id="session-controls-icons" data-chrome="sessionControlsIcons"${chrome.sessionControlsIcons ? " checked" : ""}><i></i></span></label>
@@ -2080,9 +2188,18 @@ export function getWebviewHtml(
     </div>
   </div>
   <!-- Keep transcript selection focused when VS Code forwards clipboard commands. -->
-  <div id="messages" tabindex="-1"></div>
+  <div id="messages" tabindex="-1" role="log" aria-relevant="additions"></div>
   <div id="messages-scrollbar" hidden aria-hidden="true"><div id="messages-thumb"></div></div>
   <div id="composer">
+    <div id="composer-activity" hidden>
+      <button type="button" id="activity-tasks" hidden aria-expanded="false" aria-controls="composer-activity-panel">
+        ${lucideIcon("clipboardList", {size: 13})}<span></span><span class="activity-count"></span>
+      </button>
+      <button type="button" id="activity-running" hidden aria-expanded="false" aria-controls="composer-activity-panel">
+        ${lucideIcon("squareTerminal", {size: 13})}<span></span><span class="activity-count"></span>
+      </button>
+      <div id="composer-activity-panel" role="region" hidden></div>
+    </div>
     <div id="goal-zone">
       <div id="queue-zone" hidden aria-label="${t("排队中，当前回复结束后发送")}"></div>
       <div id="goal-strip" hidden>
@@ -2124,6 +2241,10 @@ export function getWebviewHtml(
         </div>
       </div>
       <div id="image-drafts"></div>
+      <details id="unconfirmed-sends" hidden>
+        <summary>${t("发送未确认")}</summary>
+        <div id="unconfirmed-sends-list"></div>
+      </details>
       <div id="input-area">
         <textarea id="input" rows="1" placeholder="${t("向 ZCode 提问，@ 添加上下文，/ 选择命令或能力")}"></textarea>
       </div>
@@ -2137,7 +2258,7 @@ export function getWebviewHtml(
           <button type="button" id="active-command" class="toolbar-btn active-command" hidden></button>
           <div id="selected-skills" hidden></div>
         </div>
-        <button type="button" id="context-meter" class="context-meter" title="${t("上下文窗口")}" aria-label="${t("上下文窗口")}" aria-controls="usage-panel" aria-expanded="false"><span class="usage-ring" id="context-ring-tip"><svg class="context-ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="context-track" cx="10" cy="10" r="7"></circle><circle class="context-value" cx="10" cy="10" r="7"></circle></svg></span><span class="usage-ring" id="five-hour-ring-tip"><svg class="five-hour-ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="context-track" cx="10" cy="10" r="7"></circle><circle class="five-hour-value" cx="10" cy="10" r="7"></circle></svg></span><svg class="usage-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="m2.5 4.5 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <button type="button" id="context-meter" class="context-meter" title="${t("上下文窗口")}" aria-label="${t("上下文窗口")}" aria-controls="usage-panel" aria-expanded="false"><span class="usage-ring" id="context-ring-tip"><svg class="context-ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="context-track" cx="10" cy="10" r="7"></circle><circle class="context-value" cx="10" cy="10" r="7"></circle></svg></span><span class="usage-ring" id="five-hour-ring-tip"><svg class="five-hour-ring" viewBox="0 0 20 20" aria-hidden="true"><circle class="context-track" cx="10" cy="10" r="7"></circle><circle class="five-hour-value" cx="10" cy="10" r="7"></circle><text x="10" y="10" text-anchor="middle" dominant-baseline="central" fill="currentColor" font-size="11"></text></svg></span><svg class="usage-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="m2.5 4.5 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
         <button type="button" id="insert-now-btn" class="send" title="${t("立即发送（打断当前回复）")}" aria-label="${t("立即发送")}"></button>
         <button type="button" id="send-btn" class="send" title="${t("连接中")}" aria-label="${t("连接中")}" disabled></button>
         <button type="button" id="stop-btn" class="send stop" hidden title="${t("停止")}" aria-label="${t("停止")}"></button>
@@ -2186,7 +2307,8 @@ export function getWebviewHtml(
     </div>
   </div>
 
-  <div id="toast"></div>
+  <div id="toast" aria-live="polite"></div>
+  <div id="live-summary" class="sr-only" aria-live="polite"></div>
   <div id="tooltip" role="tooltip"></div>
   <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>

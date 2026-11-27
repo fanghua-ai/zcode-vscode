@@ -2,7 +2,7 @@ name: SQLite host compatibility
 
 on:
   push:
-    branches: [main, 'codex/test-sqlite-*']
+    branches: [main, preview, 'codex/test-sqlite-*']
   pull_request:
     paths:
       - 'src/taskIndex.ts'
@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-14, macos-15-intel]
+        os: [ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
         vscode: ['1.106.0', stable]
     steps:
       - uses: actions/checkout@v4

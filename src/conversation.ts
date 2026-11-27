@@ -24,11 +24,18 @@ export interface ConvRow {
   endedAt?: number;
   activeMs?: number;
   toolCallId?: string;
+  parentToolCallId?: string;
+  childSessionId?: string;
+  agentId?: string;
+  subagentType?: string;
+  summaryText?: string;
+  backgrounded?: boolean;
   toolName?: string;
   status?: string;
   inputText?: string;
   input?: unknown;
-  output?: { text?: string };
+  output?: { text?: string; display?: unknown };
+  display?: unknown;
   turnId?: string;
   entityId?: string;
   text?: string;
@@ -134,11 +141,19 @@ export function slimRow(raw: unknown): ConvRow | null {
     endedAt: typeof row.endedAt === "number" ? row.endedAt : undefined,
     activeMs: typeof row.activeMs === "number" ? row.activeMs : undefined,
     toolCallId: typeof row.toolCallId === "string" ? row.toolCallId : undefined,
+    parentToolCallId: typeof row.parentToolCallId === "string" ? row.parentToolCallId : undefined,
+    childSessionId: typeof row.childSessionId === "string" ? row.childSessionId : undefined,
+    agentId: typeof row.agentId === "string" ? row.agentId : undefined,
+    subagentType: typeof row.agentType === "string" ? row.agentType
+      : typeof row.subagentType === "string" ? row.subagentType : undefined,
+    summaryText: typeof row.summaryText === "string" ? row.summaryText : undefined,
+    backgrounded: row.backgrounded === true ? true : undefined,
     toolName: typeof row.toolName === "string" ? row.toolName : undefined,
     status: typeof row.status === "string" ? row.status : undefined,
     inputText: typeof row.inputText === "string" ? row.inputText : undefined,
     input: row.input,
-    output: row.output && typeof row.output === "object" ? row.output as { text?: string } : undefined,
+    output: row.output && typeof row.output === "object" ? row.output as ConvRow["output"] : undefined,
+    ...(row.display !== undefined ? { display: row.display } : {}),
     turnId: typeof row.turnId === "string" ? row.turnId : undefined,
     entityId: typeof row.entityId === "string" ? row.entityId : undefined,
     text:
@@ -635,10 +650,38 @@ export interface ConversationControl {
   canStop?: boolean;
   sessionEnded?: boolean;
   activeWorks?: Array<{ kind?: string; foregroundExecutionId?: string }>;
-  lastError?: { message?: string } | null;
+  lastError?: { message?: string; code?: string; source?: string; recoverable?: boolean } | null;
 }
 
 /** Apply a logical frame exactly once. Sequence bounds describe an atomic batch,
+ * not individual strings; an overlapping batch cannot be safely sliced. */
+export interface ConversationActivity {
+  tasks: { content: string; status: "pending" | "inProgress" | "completed" }[];
+  running: { workId: string; title: string; startedAt?: number; cancellable: boolean }[];
+}
+
+function readActivityPlan(raw: unknown): ConversationActivity["tasks"] {
+  const items = (raw as { items?: unknown } | null)?.items;
+  if (!Array.isArray(items)) return [];
+  return items.flatMap(item => {
+    if (typeof item?.content !== "string" || !item.content.trim()) return [];
+    const status = item.status === "inProgress" || item.status === "completed" ? item.status : "pending";
+    return [{ content: item.content, status }];
+  });
+}
+
+function readBackgroundActivity(raw: unknown): ConversationActivity["running"] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(work => {
+    if (work?.status !== "running" || typeof work.workId !== "string" || !work.workId ||
+        typeof work.title !== "string") return [];
+    return [{ workId: work.workId, title: work.title || work.workId,
+      startedAt: Number.isFinite(work.startedAt) && work.startedAt > 0 ? work.startedAt : undefined,
+      cancellable: work.cancellable === true }];
+  });
+}
+
+/** Stateful receiver for the conversation topic. Sequence overlaps are batches,
  * not individual strings; an overlapping batch cannot be safely sliced. */
 export class ConversationReplica {
   rows: ConvRow[] = [];
@@ -649,12 +692,13 @@ export class ConversationReplica {
   control: ConversationControl | undefined;
   queue: ConversationQueueItem[] | undefined;
   goal: GoalState | null = null;
+  activity: ConversationActivity = { tasks: [], running: [] };
 
   constructor(readonly topic: string, readonly subscriptionId: string) {}
 
   receive(raw: unknown): "applied" | "ignored" | "resync" {
     const frame = raw as { topic?: string; subscriptionId?: string; fromSeq?: number; toSeq?: number;
-      payload?: { kind?: string; snapshot?: { logEpoch?: string; seq?: number; control?: ConversationControl; queue?: unknown; goal?: unknown; rows?: { window?: unknown[] } }; deltas?: Array<{ op?: string; rowId?: number; patch?: { control?: ConversationControl; queue?: unknown; goal?: unknown } }> } };
+      payload?: { kind?: string; snapshot?: { logEpoch?: string; seq?: number; control?: ConversationControl; queue?: unknown; goal?: unknown; plan?: unknown; backgroundWorks?: unknown; rows?: { window?: unknown[] } }; deltas?: Array<{ op?: string; rowId?: number; patch?: { control?: ConversationControl; queue?: unknown; goal?: unknown; plan?: unknown; backgroundWorks?: unknown } }> } };
     if (frame?.topic !== this.topic || frame.subscriptionId !== this.subscriptionId) return "ignored";
     const { fromSeq, toSeq, payload } = frame;
     if (!Number.isSafeInteger(fromSeq) || !Number.isSafeInteger(toSeq) || fromSeq! < 0 || toSeq! < fromSeq!) return this.gap();
@@ -671,6 +715,7 @@ export class ConversationReplica {
       this.control = snapshot.control;
       this.queue = readQueue(snapshot.queue);
       this.goal = normalizeGoal(snapshot.goal);
+      this.activity = { tasks: readActivityPlan(snapshot.plan), running: readBackgroundActivity(snapshot.backgroundWorks) };
       return "applied";
     }
     if (payload?.kind !== "deltas" || !Array.isArray(payload.deltas)) return this.gap();
@@ -691,7 +736,16 @@ export class ConversationReplica {
     for (const op of payload.deltas) {
       if (op.op === "state.updated" && op.patch?.control) this.control = op.patch.control;
       if (op.op === "state.updated" && op.patch?.queue !== undefined) this.queue = readQueue(op.patch.queue);
-      if (op.op === "state.updated" && op.patch?.goal !== undefined) this.goal = normalizeGoal(op.patch.goal, this.goal);
+      if (op.op === "state.updated" && op.patch) {
+        if (op.patch.goal !== undefined) this.goal = normalizeGoal(op.patch.goal, this.goal);
+        const { plan, backgroundWorks } = op.patch;
+        if (plan !== undefined || backgroundWorks !== undefined) {
+          this.activity = {
+            tasks: plan === undefined ? this.activity.tasks : readActivityPlan(plan),
+            running: backgroundWorks === undefined ? this.activity.running : readBackgroundActivity(backgroundWorks),
+          };
+        }
+      }
     }
     return "applied";
   }
