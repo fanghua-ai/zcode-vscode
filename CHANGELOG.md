@@ -1,5 +1,23 @@
 # 更新日志 / Changelog
 
+## 2.3.1 — 2026-12-07
+
+### 中文
+- 修复问题跳转悬浮预览被后台活动胶囊或面板遮挡的问题；问题跳转点支持键盘触发，取消拖拽后不会残留状态。
+- 修复窄窗口和矮窗口下界面重叠：展开设置菜单时不再被消息区遮挡，待处理请求提示与消息底部留白统一避让后台活动、排队消息和目标条；按 `Esc` 可直接关闭活动浮窗且不抢占输入焦点。
+- 改善输入区补全体验：`@` 搜索期间不再误显“无匹配”提示，无匹配结果时可直接按 `Enter` 发送或按 `Tab` 关闭；`/` 菜单支持点击分组标题与拖动滚动条而不误关，光标移出命令后自动收起。
+- 修复长问题编辑重发后折叠按钮缺失与跳转预览未更新、排队消息在历史刷新时位置跳动、立即发送被拒后残留气泡工具栏，以及切换会话或点击页面时自定义提示条残留的问题。
+- 修复 ZCode 后端异常退出后继续操作无法自动重启恢复，以及重载面板复用活跃会话时后台活动、队列、目标状态与待处理请求未完整恢复的问题；改善大消息分片接收、并发 401 刷新及工具文本输出展示。
+- 从命令面板隐藏仅用于资源管理器右键菜单的“添加文件到 ZCode”内部命令。
+
+### English
+- Keep the question-jump hover preview above background activity capsules and panels, support keyboard activation on question dots, and clear drag state cleanly when cancelled.
+- Prevent overlays from clipping in narrow or short sidebars: keep the settings menu above the transcript, reserve bottom space above activity capsules, queued messages, and the goal strip, and close the activity panel with `Esc` without stealing composer focus.
+- Improve composer completions: avoid flashing the empty state while `@` search is still running, allow `Enter` to send or `Tab` to dismiss when nothing matches, keep `/` menus open while clicking headings or dragging the scrollbar, and close them when the cursor leaves the command.
+- Restore the collapse toggle and refresh the jump preview after editing a long question, keep pending queued cards inside the queue zone across history redraws, clean up rejected immediate-send footers, and hide stale tooltips on click, blur, or session clear.
+- Automatically restart the ZCode backend on user actions after an unexpected exit, replay live activity, queue, goal, usage, and pending prompts when a reloaded webview reattaches, and improve fragmented message decoding, concurrent 401 token refreshes, and structured tool text output.
+- Hide Explorer context-menu-only "Add files to ZCode" entries from the Command Palette.
+
 ## 2.3.0 — 2026-11-27
 
 ### 中文

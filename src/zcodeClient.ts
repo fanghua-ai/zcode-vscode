@@ -487,6 +487,7 @@ export class ZCodeClient {
   private readonly pendingSessionRestores = new Set<string>();
   private sessionGeneration = 0;
   private disposed = false;
+  private processExited = false;
 
   /** A returned response belongs to this attachment, including A → B → A switches. */
   private sessionScope(): () => boolean {
@@ -781,10 +782,14 @@ export class ZCodeClient {
     return !this.acceptLive;
   }
 
+  get isAlive(): boolean {
+    return !this.disposed && !this.processExited && (!this.proc || childIsRunning(this.proc));
+  }
+
   get sessionAttached(): boolean {
     // A resumed session can be read before its conversation subscription
     // finishes. Retry stays available until both steps succeed.
-    return !!this.sessionId && this.sessionReadable && !!this.sessionAttachment;
+    return !this.processExited && !!this.sessionId && this.sessionReadable && !!this.sessionAttachment;
   }
 
   get attachedNewSessionId(): string | null {
@@ -845,6 +850,7 @@ export class ZCodeClient {
     logInfo("Starting app-server", { cmd, args, cwd: workspacePath, appVersion: env.ZCODE_APP_VERSION ?? null });
 
     this.startupError = null;
+    this.processExited = false;
     this.serverReady = false;
     this.stderrLines = [];
     this.spawnedAt = Date.now();
@@ -869,6 +875,7 @@ export class ZCodeClient {
     });
     proc.on("exit", (code, signal) => {
       logWarn("app-server exited", { code, signal });
+      this.processExited = true;
       this.opts.onEvent({
         type: "status",
         data: { status: "exited", code, signal },
@@ -886,6 +893,16 @@ export class ZCodeClient {
         );
         return;
       }
+      this.sessionReadable = false;
+      this.sessionAttachment = undefined;
+      this.releaseStopWait();
+      this.resetResyncRetry();
+      if (this.quotaTimer) {
+        clearInterval(this.quotaTimer);
+        this.quotaTimer = null;
+      }
+      this.snapshotWaitReject?.(new Error("ZCode process exited"));
+      this.denyPendingInteractions("ZCode process exited");
       this.failPending(new Error("ZCode process exited"));
     });
 
@@ -1390,6 +1407,24 @@ export class ZCodeClient {
       this.publishActivity();
       this.publishProjectionStatus(true);
     }
+    this.replayPendingInteractions();
+  }
+
+  replayLiveState(): void {
+    if (!this.acceptLive || this.disposed || this.processExited) return;
+    if (this.replica?.seq !== null && this.replica?.topic === `conversation/${this.sessionId}`) {
+      this.reconcileProjectionActivity();
+      this.conversationViewKey = "";
+      this.goalViewKey = "";
+      this.publishedActivity = undefined;
+      this.projectionStatusKey = "";
+      this.publishConversation();
+      this.publishQueue();
+      this.publishGoal();
+      this.publishActivity();
+      this.publishProjectionStatus(true);
+    }
+    this.publishUsage();
     this.replayPendingInteractions();
   }
 
@@ -2705,11 +2740,13 @@ export class ZCodeClient {
   }
 
   async stopBackgroundActivity(workId: string): Promise<void> {
+    const isCurrent = this.sessionScope();
     const work = this.conversationActivity()?.running.find(item => item.workId === workId);
     if (!work?.cancellable) return;
     const reply = await this.v4Cas("cancelBackgroundWork", { workId });
+    if (!isCurrent()) return;
     if (backgroundWorkAlreadyEnded(reply) && this.conversationActivity()?.running.some(item => item.workId === workId)) {
-      void this.resyncConversation();
+      void this.resyncConversation(true);
     }
   }
 
@@ -2734,6 +2771,7 @@ export class ZCodeClient {
     const wait = this.expectSnapshot();
     void wait.catch(() => undefined);
     try {
+      this.wireDecoder.reset();
       await this.sendRequest("v4/conversation/resync", {
         topic: replica.topic, subscriptionId: replica.subscriptionId, connectionId: "zcode-vscode",
         base: replica.seq === null ? null : { logEpoch: replica.logEpoch, seq: replica.seq }, forceSnapshot: true,
@@ -5183,6 +5221,9 @@ function normalizeToolRow(row: ZCodeRow): {
       ? toolRow.error
       : toolRow.error?.message ?? "";
   const toolName = toolRow.toolName ?? "tool";
+  const outputObjText = toolRow.output && typeof toolRow.output === "object"
+    ? (toolRow.output as { text?: unknown }).text
+    : undefined;
   return {
     toolCallId: toolRow.toolCallId,
     rowId: row.rowId,
@@ -5190,7 +5231,7 @@ function normalizeToolRow(row: ZCodeRow): {
     status: mapToolStatus(toolRow.status),
     inputText: toolRow.inputText || stringifyMaybe(toolRow.input),
     outputText:
-      stringifyMaybe(toolRow.output) ||
+      (typeof outputObjText === "string" ? outputObjText : stringifyMaybe(toolRow.output)) ||
       toolRow.outputText ||
       errorText,
     fileChange:

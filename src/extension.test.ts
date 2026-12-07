@@ -2498,3 +2498,49 @@ test("directory watch retries and dispose does not close an already closed watch
   started.dispose();
   assert.equal(failed, true);
 });
+
+test("showChromeSettings waits until the webview signals ready before posting", async () => {
+  const f = fixture();
+  const state = f.state as typeof f.state & {
+    view: unknown;
+    contextViewReady: boolean;
+    startZCode: () => Promise<void>;
+  };
+  state.view = { webview: { postMessage: (msg: { type: string }) => f.posted.push(msg) } };
+  state.client = null as unknown as typeof state.client;
+  state.contextViewReady = false;
+  state.startZCode = async () => {};
+  f.provider.showChromeSettings("language");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.posted.some(m => m.type === "openSettings"), false);
+  await f.state.onWebviewMessage({ type: "ready" });
+  assert.deepEqual(f.posted.find(m => m.type === "openSettings"), { type: "openSettings", focus: "language" });
+});
+
+test("pushSessionState replays live state on forceHistory and recovers dead clients", async () => {
+  const f = fixture();
+  let replayed = 0;
+  Object.assign(f.state.client, {
+    viewChanging: false,
+    isAlive: true,
+    loadHistory: async () => ({ items: [], truncated: false }),
+    endViewChange: () => {},
+    replayLiveState: () => { replayed++; },
+    emitSessionControls: async () => {},
+    listSessionsPage: async () => ({ sessions: [], hasMore: false }),
+  });
+  await f.state.pushSessionState({ forceHistory: true });
+  assert.equal(replayed, 1);
+
+  const restarts: Array<Record<string, unknown>> = [];
+  (f.state as typeof f.state & { startZCode: (opts?: Record<string, unknown>) => Promise<void> }).startZCode = async (opts = {}) => {
+    restarts.push(opts);
+  };
+  Object.assign(f.state.client, { isAlive: false, sessionAttached: false });
+  await f.provider.newSession();
+  await (f.provider as unknown as { switchSession: (id: string) => Promise<void> }).switchSession("B");
+  assert.deepEqual(restarts, [
+    { createNew: true, resetClient: true },
+    { resumeSessionId: "B", resetClient: true },
+  ]);
+});

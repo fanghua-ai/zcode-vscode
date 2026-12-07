@@ -1134,17 +1134,17 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         this.pushDesktopPlugins();
         this.pushNewSessionDefaults();
         void this.syncMathFonts();
-        this.flushOpenSettings();
         const pendingStartup = this.starting;
-        if (pendingStartup || !this.client) {
+        if (pendingStartup || !this.liveClient) {
           // Local context can reach the composer while login or resume is pending.
           this.postStartupPhase();
           this.contextViewReady = true;
           this.flushContextChips();
-          await (pendingStartup ?? this.startZCode());
+          this.flushOpenSettings();
+          await (pendingStartup ?? this.startZCode({ resetClient: !!this.client }));
         }
         if (epoch !== this.webviewEpoch) break;
-        if (this.client && this.pushedEpoch !== epoch) {
+        if (this.liveClient && this.pushedEpoch !== epoch) {
           const reset = this.currentViewReset;
           const failure = this.failedViewChange?.viewGen === this.switchTicket ? this.failedViewChange : undefined;
           if (reset?.viewGen === this.switchTicket && (this.client?.viewChanging || failure)) {
@@ -1161,6 +1161,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         this.pushEditorContext();
         this.contextViewReady = true;
         this.flushContextChips();
+        this.flushOpenSettings();
         break;
       }
       case "fileReferenceDetails": {
@@ -1237,7 +1238,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         let planModeApplied = false;
         if (sessionId && sessionId === this.client?.currentSessionId) this.sendTiming.start(sessionId, timingId, msg.sentAt);
         try {
-          if (!this.client) await this.startZCode();
+          if (!this.liveClient) await this.startZCode({ resetClient: !!this.client });
           const client = this.client;
           sessionId ||= client?.currentSessionId;
           const isCurrent = this.viewScope();
@@ -1355,8 +1356,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         let sessionId = msg.sessionId || client?.currentSessionId;
         if (!msg.text && !attachments.length) break;
         try {
-          if (!client) {
-            await this.startZCode();
+          if (!this.liveClient) {
+            await this.startZCode({ resetClient: !!this.client });
             client = this.client;
             sessionId ||= client?.currentSessionId;
           }
@@ -1613,11 +1614,11 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     // A user action must still run after the shared startup promise settles.
     while (this.starting) await this.starting.catch(() => undefined);
     if (this.disposed) return;
-    if (!this.client || (waitingForStartup && !this.client.sessionAttached)) {
+    const client = this.liveClient;
+    if (!client || (waitingForStartup && !client.sessionAttached)) {
       await this.startZCode({ createNew: true, resetClient: !!this.client });
       return;
     }
-    const client = this.client;
     const ticket = ++this.switchTicket;
     await client.prepareViewChange();
     let recoveryLogin: ResolveResult | undefined;
@@ -2046,6 +2047,12 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   async quickSwitchSession(): Promise<void> {
+    if (!this.liveClient) {
+      while (this.starting) await this.starting.catch(() => undefined);
+      if (this.disposed) return;
+      if (!this.liveClient) await this.startZCode({ resetClient: !!this.client });
+      if (!this.liveClient) return;
+    }
     await this.refreshSessions(false, undefined, true);
     for (;;) {
       const active = this.sessionListViews.active;
@@ -2073,6 +2080,12 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   async quickSelectModel(): Promise<void> {
+    if (!this.liveClient) {
+      while (this.starting) await this.starting.catch(() => undefined);
+      if (this.disposed) return;
+      if (!this.liveClient) await this.startZCode({ resetClient: !!this.client });
+      if (!this.liveClient) return;
+    }
     if (this.client?.viewChanging) return;
     const items = this.modelChoices();
     if (items.length === 0) {
@@ -2214,12 +2227,12 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       this.post({ type: "toast", text: t("请先取消归档再打开") });
       return;
     }
-    if (!this.client || (waitingForStartup && !this.client.sessionAttached)) {
+    const client = this.liveClient;
+    if (!client || (waitingForStartup && !client.sessionAttached)) {
       await this.startZCode({ resumeSessionId: sessionId, resetClient: !!this.client });
       return;
     }
-    if (this.client.currentSessionId === sessionId && this.client.sessionAttached && !this.client.viewChanging) return;
-    const client = this.client;
+    if (client.currentSessionId === sessionId && client.sessionAttached && !client.viewChanging) return;
     const timing = new StartupTiming("switch", true);
     this.timing = timing;
     client.setTiming(timing);
@@ -2325,7 +2338,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     const model = this.startPlanSelection({ providerId, modelId });
     providerId = model.providerId;
     modelId = model.modelId;
-    const recoverWithKey = restart || (!this.client && this.recoveringAccountPlan
+    const recoverWithKey = restart || (!this.liveClient && this.recoveringAccountPlan
       && this.picker.some(choice => choice.access === "api-key" && samePickerModel(choice, model)));
     if (!recoverWithKey && this.disabledModelKeys.has(`${providerId}\0${modelId}`)) {
       await this.pushModels();
@@ -2340,9 +2353,11 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       void this.refreshDesktopModels();
       return false;
     }
-    if (recoverWithKey || !this.client) {
+    const client = this.liveClient;
+    if (recoverWithKey || !client) {
       await this.startZCode({
         force: true,
+        ...(!client && this.client ? { resetClient: true } : {}),
         // The recovery picker opens a chat with the chosen model without
         // resuming a conversation still bound to the unavailable plan.
         createNew: recoverWithKey,
@@ -2353,7 +2368,6 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       return true;
     }
 
-    const client = this.client;
     const sessionId = client.currentSessionId;
     const ticket = this.switchTicket;
     const isCurrent = () => client === this.client && sessionId === client.currentSessionId && ticket === this.switchTicket;
@@ -2985,7 +2999,9 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       if (!isCurrent()) return;
       this.postHistory(history, ticket);
     }
+    const wasLive = !client.viewChanging;
     client.endViewChange();
+    if (wasLive && opts?.forceHistory) client.replayLiveState?.();
     const indexStarted = Date.now();
     this.indexCurrentSession();
     this.timing?.add("currentTaskIndex", Date.now() - indexStarted);
@@ -3524,6 +3540,10 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     this.runningPoll.unref?.();
   }
 
+  private get liveClient(): ZCodeClient | null {
+    return this.client && this.client.isAlive !== false ? this.client : null;
+  }
+
   private pendingOpenSettings: string | null = null;
 
   showChromeSettings(focus?: string): void {
@@ -3576,7 +3596,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   private flushOpenSettings(): void {
-    if (this.pendingOpenSettings === null || !this.view) return;
+    if (this.pendingOpenSettings === null || !this.view || !this.contextViewReady) return;
     const focus = this.pendingOpenSettings;
     this.pendingOpenSettings = null;
     this.post({ type: "openSettings", ...(focus ? { focus } : {}) });

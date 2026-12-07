@@ -278,8 +278,14 @@ function takeFragment(
   const bytes = decodeBase64(b64);
   if (!bytes) return null;
   let slot = pending.get(id);
-  if (!slot || slot.expected !== count) {
-    if (pending.size >= 32) return null;
+  if (!slot) {
+    if (pending.size >= 32) {
+      const oldest = pending.keys().next().value;
+      if (oldest !== undefined) pending.delete(oldest);
+    }
+    slot = { expected: count, chunks: new Array(count), got: 0, bytes: 0 };
+    pending.set(id, slot);
+  } else if (slot.expected !== count) {
     slot = { expected: count, chunks: new Array(count), got: 0, bytes: 0 };
     pending.set(id, slot);
   }

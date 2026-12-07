@@ -166,6 +166,14 @@ export function conversationActivityControls(
     stopSettled(workId: string): void {
       if (pendingStops.delete(workId)) render();
     },
+    close(restoreFocus = true): boolean {
+      if (!open) return false;
+      const trigger = buttons[open];
+      open = undefined;
+      render(false);
+      if (restoreFocus) trigger.focus({ preventScroll: true });
+      return true;
+    },
     render,
   };
 }

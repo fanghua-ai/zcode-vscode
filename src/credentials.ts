@@ -775,7 +775,14 @@ const legacyPlanKeys = new Map<string, CachedPlanToken>();
 export function invalidatePlanAuth(apiKey: string): void {
   for (const cache of [planTokens, legacyPlanKeys]) {
     for (const [scope, entry] of cache) {
-      if (entry.value?.apiKey === apiKey) cache.delete(scope);
+      if (entry.value?.apiKey !== apiKey) continue;
+      if (entry.pending) {
+        entry.value = undefined;
+        entry.refreshAt = undefined;
+        entry.expiresAt = undefined;
+      } else {
+        cache.delete(scope);
+      }
     }
   }
 }

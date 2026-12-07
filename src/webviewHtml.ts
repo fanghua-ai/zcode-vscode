@@ -169,7 +169,7 @@ export function getWebviewHtml(
   html[data-show-five-hour-ring="false"] .five-hour-ring { display: none !important; }
   html[data-show-context-ring="false"][data-show-five-hour-ring="false"][data-show-usage-chevron="false"] #context-meter { display: none !important; }
   html[data-show-connection-status="false"] #conn-status { display: none !important; }
-  #pending-action { position: absolute; right: 12px; top: -34px; max-width: calc(100% - 60px); padding: 5px 10px; font: inherit; font-size: 12px; border-radius: 8px; border: 1px solid var(--vscode-widget-border); background: var(--vscode-editorWidget-background, var(--vscode-editor-background)); color: var(--z-accent); box-shadow: var(--z-floating-shadow); cursor: pointer; }
+  #pending-action { position: absolute; right: 12px; top: -8px; transform: translateY(-100%); z-index: 4; max-width: calc(100% - 60px); padding: 5px 10px; font: inherit; font-size: 12px; border-radius: 8px; border: 1px solid var(--vscode-widget-border); background: var(--vscode-editorWidget-background, var(--vscode-editor-background)); color: var(--z-accent); box-shadow: var(--z-floating-shadow); cursor: pointer; }
   #pending-action[hidden] { display: none; }
   .perm-card:focus, .ask-card:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
   #language-label { margin: 0; font-size: 12px; line-height: 16px; color: var(--vscode-foreground); }
@@ -195,6 +195,7 @@ export function getWebviewHtml(
     border-radius: 0;
     box-shadow: none;
   }
+  #topbar:has(#settings-menu:not([hidden])) { z-index: 25; }
   /* Opaque strip above the title card — no transcript peeking past the top edge. */
   #topbar::before {
     content: "";
@@ -1174,11 +1175,10 @@ export function getWebviewHtml(
     background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
   }
   .message.user.editing + .msg-meta .question-fold-btn { display: none; }
-  #question-preview {
+  #composer > #question-preview {
     position: absolute;
-    bottom: calc(100% + 4px);
     width: max-content;
-    max-width: min(260px, 100%);
+    max-width: min(260px, calc(100% - 20px));
     padding: 6px 8px;
     border-radius: 8px;
     background: var(--vscode-editorWidget-background, var(--vscode-input-background));
@@ -1192,7 +1192,7 @@ export function getWebviewHtml(
     pointer-events: none;
     z-index: 7;
   }
-  #question-preview[hidden] { display: none; }
+  #composer > #question-preview[hidden] { display: none; }
   .question-preview-time {
     color: var(--vscode-descriptionForeground, var(--z-muted));
     font-size: 11px;
@@ -2218,10 +2218,10 @@ export function getWebviewHtml(
     <button type="button" id="pending-action" hidden aria-live="polite">${t("查看待处理请求")}</button>
     <button type="button" id="jump-latest" title="${t("回到底部")}" aria-label="${t("回到底部")}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v16m-6-6 6 6 6-6"/></svg></button>
     <div id="question-rail" hidden>
-      <div id="question-preview" hidden><div class="question-preview-time" hidden></div><div class="question-preview-body"></div></div>
       <div class="question-rail-scroll"><div id="question-rail-track"></div></div>
       <button type="button" id="collapse-all-turns" title="${t("折叠所有对话")}" aria-label="${t("折叠所有对话")}"><svg width="12" height="10" viewBox="0 0 12 10" fill="none" aria-hidden="true"><path d="M1 1.5h10M1 5h10M1 8.5h10" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
     </div>
+    <div id="question-preview" hidden><div class="question-preview-time" hidden></div><div class="question-preview-body"></div></div>
     <div id="popover"><div id="popover-list"></div></div>
     <div class="composer-card">
       <div class="composer-toggles">

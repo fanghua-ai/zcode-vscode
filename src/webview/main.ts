@@ -93,14 +93,22 @@ let usagePanelOpen = vscode.getState()?.usagePanelOpen === true;
 let messagesScrollbarRaf = 0;
 let messagesThumbDrag: { pointerId: number; offsetY: number } | null = null;
 
+function composerChromeTop(): number {
+  const goalStrip = document.getElementById("goal-strip");
+  const topChrome = !activityBar.hidden ? activityBar
+    : !queueZoneEl.hidden ? queueZoneEl
+    : goalStrip && !goalStrip.hidden ? goalStrip
+    : !questionRail.hidden ? questionRail
+    : composerEl.querySelector(".composer-card") ?? composerEl;
+  return topChrome.getBoundingClientRect().top;
+}
+
 /** Keep transcript padding synced so floating chrome can occlude scrolling text. */
 function syncMessagesChrome(): void {
   const msg = messagesEl.getBoundingClientRect();
   const top = topbarEl.getBoundingClientRect();
-  // Leave the entire last reply, including its footer, above the activity row.
-  const inputChrome = !activityBar.hidden ? activityBar
-    : !questionRail.hidden ? questionRail : composerEl.querySelector(".composer-card");
-  const inputTop = (inputChrome ?? composerEl).getBoundingClientRect().top;
+  // Leave the entire last reply, including its footer, above the topmost composer chrome.
+  const inputTop = composerChromeTop();
   const scrollTop = Math.max(0, Math.ceil(top.bottom - msg.top));
   const scrollBottom = Math.max(0, Math.ceil(msg.bottom - inputTop));
   const padTop = Math.max(48, scrollTop + 10);
@@ -907,7 +915,7 @@ function revealPrompt(el: HTMLElement, focus = false): void {
   // The transcript scrolls behind floating composer chrome. Native nearest
   // scrolling can leave the controls underneath it even though they are in
   // the scroll element's viewport.
-  const inputTop = (!questionRail.hidden ? questionRail : composerEl.querySelector(".composer-card") ?? composerEl).getBoundingClientRect().top;
+  const inputTop = composerChromeTop();
   const pendingAction = document.getElementById("pending-action")!;
   const bottom = Math.min(inputTop, pendingAction.hidden ? inputTop : pendingAction.getBoundingClientRect().top) - 8;
   const delta = actions.getBoundingClientRect().bottom - bottom;
@@ -1664,6 +1672,7 @@ function railQuestions(): IndexedQuestion[] {
 }
 
 function clearMessages(): void {
+  hideTooltip();
   cancelAssistantRender();
   messageEpoch++;
   ignoreScroll = false;
@@ -1796,12 +1805,16 @@ function showQuestionPreview(dot: HTMLButtonElement): void {
   } else {
     questionPreview.textContent = when ? `${when}\n${text}` : text;
   }
+  const composerBox = composerEl.getBoundingClientRect();
   const railBox = questionRail.getBoundingClientRect();
   const dotBox = dot.getBoundingClientRect();
   const width = questionPreview.offsetWidth;
-  let left = dotBox.left - railBox.left + dotBox.width / 2 - width / 2;
-  left = Math.max(0, Math.min(left, railBox.width - width));
+  const minLeft = railBox.left - composerBox.left;
+  const maxLeft = Math.max(minLeft, railBox.right - composerBox.left - width);
+  let left = dotBox.left - composerBox.left + dotBox.width / 2 - width / 2;
+  left = Math.max(minLeft, Math.min(left, maxLeft));
   questionPreview.style.left = `${left}px`;
+  questionPreview.style.bottom = `${Math.round(composerBox.bottom - railBox.top + 4)}px`;
 }
 
 function syncQuestionPreview(target: EventTarget | null): void {
@@ -2916,6 +2929,7 @@ function applyQueryRewind(el: HTMLElement, text: string, attachments: ImageAttac
   }
   currentAssistantEl = null;
   ensureMessageMeta(el, { copy: !isCompactCommand(el.dataset.rawText || text) });
+  syncQuestionFoldControl(el, false);
   el.querySelector(".user-actions")?.remove();
   const pen = messageAction(el, ".turn-edit-btn");
   if (pen) pen.hidden = false;
@@ -2924,6 +2938,7 @@ function applyQueryRewind(el: HTMLElement, text: string, attachments: ImageAttac
   activityPhase = "waiting";
   activitySince = Date.now();
   setGenerating(true);
+  syncQuestionRail();
   foldOldTurns();
   scrollToBottom(true);
 }
@@ -4533,7 +4548,7 @@ function revealToolDetails(header: HTMLElement, latestTool?: HTMLElement): void 
       if (!viewport) continue;
       const bounds = viewport.getBoundingClientRect();
       const top = bounds.top + (viewport === messagesEl ? messagesChromeTop() : 0);
-      const inputTop = (!questionRail.hidden ? questionRail : composerEl.querySelector(".composer-card") ?? composerEl).getBoundingClientRect().top;
+      const inputTop = composerChromeTop();
       const bottom = Math.min(bounds.bottom, inputTop) - 8;
       if (latestTool) {
         // Expose the last command row. The outer transcript can then reveal
@@ -6856,9 +6871,8 @@ function renderHistory(
   pendingJump = "";
   suspendScroll = true;
   const queued = queueCards();
-  // Pending sends stay in the transcript until the server confirms their queue identity.
-  // Confirmed cards already live in the queue editor outside the transcript.
-  const transcriptCards = queued.filter(card => card.parentElement === messagesEl || card.dataset.queuePending === "1");
+  // Pending or confirmed cards already in #queue-zone stay mounted outside #messages.
+  const transcriptCards = queued.filter(card => card.parentElement === messagesEl);
   clearMessages();
   turnWorkStarted = 0;
   if (!items.length) {
@@ -7425,12 +7439,17 @@ railToggle.addEventListener("click", () => {
   }
 });
 collapseAllTurnsButton.addEventListener("click", toggleAllTurns);
+let suppressDotClick = false;
 questionTrack.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
   questionDrag = { x: event.clientX, left: questionTrack.scrollLeft, moved: false };
 });
 questionTrack.addEventListener("pointermove", (event) => {
   if (!questionDrag) return;
+  if ((event.buttons & 1) === 0) {
+    questionDrag = null;
+    return;
+  }
   const dx = event.clientX - questionDrag.x;
   if (!questionDrag.moved && Math.abs(dx) <= 4) return;
   if (!questionDrag.moved) {
@@ -7443,7 +7462,25 @@ questionTrack.addEventListener("pointermove", (event) => {
 questionTrack.addEventListener("pointerup", (event) => {
   const drag = questionDrag;
   questionDrag = null;
-  if (!drag || drag.moved) return;
+  if (!drag) return;
+  if (drag.moved) {
+    suppressDotClick = true;
+    window.setTimeout(() => { suppressDotClick = false; }, 0);
+    return;
+  }
+  const target = event.target;
+  const dot = target instanceof Element ? target.closest<HTMLButtonElement>(".q-dot") : null;
+  if (!dot?.dataset.jump) return;
+  hideQuestionPreview();
+  jumpToQuestion(dot.dataset.jump);
+});
+questionTrack.addEventListener("click", (event) => {
+  if (suppressDotClick) {
+    suppressDotClick = false;
+    return;
+  }
+  // Mouse clicks already jumped on pointerup; handle keyboard activation and .click().
+  if (event.detail !== 0) return;
   const target = event.target;
   const dot = target instanceof Element ? target.closest<HTMLButtonElement>(".q-dot") : null;
   if (!dot?.dataset.jump) return;
@@ -7451,6 +7488,17 @@ questionTrack.addEventListener("pointerup", (event) => {
   jumpToQuestion(dot.dataset.jump);
 });
 questionTrack.addEventListener("pointercancel", () => {
+  questionDrag = null;
+});
+window.addEventListener("pointerup", () => {
+  if (!questionDrag) return;
+  if (questionDrag.moved) {
+    suppressDotClick = true;
+    window.setTimeout(() => { suppressDotClick = false; }, 0);
+  }
+  questionDrag = null;
+});
+window.addEventListener("pointercancel", () => {
   questionDrag = null;
 });
 
@@ -7825,6 +7873,7 @@ function renderSlashMenu(preserveKey?: string): void {
       const heading = document.createElement("div");
       heading.className = "slash-heading";
       heading.textContent = t(entry.kind === "command" ? "命令" : entry.kind === "skill" ? "技能" : "子智能体");
+      heading.addEventListener("pointerdown", event => event.preventDefault());
       menu.appendChild(heading);
     }
     const item = document.createElement("button");
@@ -7913,9 +7962,12 @@ function applySlashMenuEntry(entry: SlashMenuEntry): void {
 /** Picking a command clears the composer: the body typed next is the parameter,
  *  sent with a /name prefix. The chip lives in the toolbar, like the desktop. */
 function applySlashCommand(command: { name: string }): void {
+  const token = slashToken();
+  if (!token) {
+    closeSlashMenu();
+    return;
+  }
   if (command.name.toLowerCase() === "plan") {
-    const token = slashToken();
-    if (!token) return;
     input.setRangeText("", token.start, token.end, "end");
     closeSlashMenu();
     draftPlanEnabled = true;
@@ -8098,6 +8150,10 @@ input.addEventListener("input", () => {
   persistComposerDraft();
   renderSlashMenu();
 });
+input.addEventListener("click", () => renderSlashMenu());
+input.addEventListener("keyup", (event) => {
+  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) renderSlashMenu();
+});
 
 document.getElementById("goal-clear")?.addEventListener("click", () => sendGoalAction("clear"));
 document.getElementById("goal-pause")?.addEventListener("click", () => sendGoalAction(goalState?.status === "paused" ? "resume" : "pause"));
@@ -8120,7 +8176,25 @@ planIndicator.addEventListener("click", () => {
   input.focus();
 });
 
-input.addEventListener("blur", closeSlashMenu);
+let slashMenuPointerDown = false;
+document.getElementById("slash-menu")?.addEventListener("pointerdown", () => {
+  slashMenuPointerDown = true;
+});
+window.addEventListener("pointerup", () => {
+  if (!slashMenuPointerDown) return;
+  slashMenuPointerDown = false;
+  if (document.getElementById("slash-menu")?.classList.contains("open") && document.activeElement !== input) {
+    input.focus({ preventScroll: true });
+  }
+});
+window.addEventListener("pointercancel", () => { slashMenuPointerDown = false; });
+window.addEventListener("blur", () => {
+  slashMenuPointerDown = false;
+  closeSlashMenu();
+});
+input.addEventListener("blur", () => {
+  if (!slashMenuPointerDown) closeSlashMenu();
+});
 input.addEventListener("focus", () => renderSlashMenu());
 
 titleEl.addEventListener("focus", () => beginTitleEdit());
@@ -8498,6 +8572,10 @@ window.addEventListener("keydown", (e) => {
   if (overlay.classList.contains("open") || popover.classList.contains("open")) {
     e.preventDefault();
     closeOverlay({ restoreTrigger: true });
+    return;
+  }
+  if (activityControls.close(false)) {
+    e.preventDefault();
     return;
   }
   hideSetup();
@@ -9211,8 +9289,15 @@ window.addEventListener("message", (event) => {
       if (msg.keepDraft !== false && msg.commandId && !pendingInputs.has(msg.commandId) &&
           (!msg.sessionId || !submittedDrafts.has(submittedDraftKey(msg.sessionId, msg.commandId)))) break;
       const node = [...queueCards(), ...messagesEl.querySelectorAll<HTMLElement>(".message.user")].find(node => node.dataset.sourceCommandId === msg.commandId);
+      const wasQueued = !!node?.classList.contains("queued");
       if (msg.keepDraft !== false) recoverInput(msg);
+      if (node && !wasQueued) messageMeta(node)?.remove();
       if (node) node.remove();
+      queueZoneEl.hidden = !queueZoneEl.querySelector(".message.queued");
+      if (node && !wasQueued) {
+        syncQuestionRail();
+        foldOldTurns();
+      }
       if (node && isGenerating && (!msg.sessionId || msg.sessionId === currentSessionId)) ensureWaitingWorkFeedback();
       updateComposerActions();
       if (!msg.sessionId || msg.sessionId === currentSessionId) showToast(msg.message || "");
@@ -9313,9 +9398,11 @@ function armTooltip(el: HTMLElement, delay: number): void {
 // like) must go to the backup — a non-empty title would let the native
 // tooltip pop up next to the custom card.
 const tooltipTitleSync = new MutationObserver(mutations => {
-  const debug = (window as unknown as { tipObs?: string[] }).tipObs ?? [];
+  const host = window as unknown as { tipObs?: string[] };
+  const debug = host.tipObs ?? [];
   debug.push(mutations.map(m => (m.target as HTMLElement).id + "=" + (m.target as HTMLElement).title.length).join(","));
-  (window as unknown as { tipObs?: string[] }).tipObs = debug;
+  if (debug.length > 20) debug.splice(0, debug.length - 20);
+  host.tipObs = debug;
   for (const mutation of mutations) {
     const el = mutation.target as HTMLElement;
     if (el !== tooltipSource) continue;
@@ -9344,6 +9431,8 @@ document.addEventListener("focusin", event => {
   if (el?.title) armTooltip(el, 0);
 });
 document.addEventListener("focusout", hideTooltip);
+document.addEventListener("pointerdown", () => hideTooltip(), true);
+window.addEventListener("blur", () => hideTooltip());
 // Scrolling moves the anchor, so a visible card must hide — but only when
 // the scroll could actually move that anchor: unrelated inner scrollers
 // (work folds, overlay lists) fire bubbled scroll events too.

@@ -424,3 +424,24 @@ test("conversation activity restores from a snapshot and applies session-scoped 
   assert.equal(replica.receive(snapshot(3, "reloaded")), "applied");
   assert.deepEqual(replica.activity, { tasks: [], running: [] });
 });
+
+test("createWireDecoder evicts the oldest incomplete fragment once 32 slots fill", () => {
+  const decoder = createWireDecoder();
+  const makeChunk = (id: string, index: number, count: number, text: string) => ({
+    kind: "fragment",
+    logicalFrameId: id,
+    fragmentIndex: index,
+    fragmentCount: count,
+    dataBase64: Buffer.from(text, "utf8").toString("base64"),
+  });
+  for (let i = 0; i < 32; i++) {
+    assert.equal(decoder.push(makeChunk(`dropped-${i}`, 0, 2, '{"partial":')), null);
+  }
+  const full = JSON.stringify({ payload: { kind: "snapshot", snapshot: { seq: 1 } } });
+  const mid = Math.floor(full.length / 2);
+  assert.equal(decoder.push(makeChunk("fresh", 0, 2, full.slice(0, mid))), null);
+  const decoded = decoder.push(makeChunk("fresh", 1, 2, full.slice(mid))) as { payload?: { snapshot?: { seq?: number } } } | null;
+  assert.equal(decoded?.payload?.snapshot?.seq, 1);
+  // dropped-0 was evicted, so its second chunk cannot complete a frame.
+  assert.equal(decoder.push(makeChunk("dropped-0", 1, 2, '1}')), null);
+});
