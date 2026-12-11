@@ -46,14 +46,29 @@ function linkedBigModelToken(credentials: Record<string, string>): string | unde
   } catch { /* Ignore incomplete or obsolete linked credentials. */ }
 }
 
-function planBusinessToken(family: PlanFamily, credentials: Record<string, string>): string | undefined {
-  const active = credentials[CRED_KEYS.activeProvider];
-  if (family === "bigmodel") {
-    const linked = linkedBigModelToken(credentials);
-    if (linked) return linked;
+function normalizePlanToken(token: string | undefined): string {
+  return token?.trim().replace(/^Bearer\s+/i, "") ?? "";
+}
+
+function planBusinessTokens(family: PlanFamily, credentials: Record<string, string>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: string | undefined) => {
+    const normalized = normalizePlanToken(candidate);
+    if (!candidate || !normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    out.push(candidate);
+  };
+  if (family === "bigmodel") add(linkedBigModelToken(credentials));
+  const active = credentials[CRED_KEYS.activeProvider]?.trim();
+  if (!active || active === family) {
+    add(credentials[family === "bigmodel" ? CRED_KEYS.bigmodelAccessToken : CRED_KEYS.zaiAccessToken]);
   }
-  if (active && active !== family) return;
-  return credentials[family === "bigmodel" ? CRED_KEYS.bigmodelAccessToken : CRED_KEYS.zaiAccessToken];
+  return out;
+}
+
+function hasMatchingPlanBusinessToken(family: PlanFamily, credentials: Record<string, string>, oauth: string): boolean {
+  return planBusinessTokens(family, credentials).includes(oauth);
 }
 
 export type PlanFamily = "bigmodel" | "zai";
@@ -71,6 +86,12 @@ export interface V2Provider {
   kind?: string;
   enabled?: boolean;
   source?: string;
+  /**
+   * Why the desktop switched this provider off. ZCode 4.x records its own
+   * entitlement verdict here (e.g. "coding_plan_not_entitled",
+   * "oauth_provider_inactive"); it is a cached judgement, not a stable contract.
+   */
+  systemDisabledReason?: string;
   options?: {
     apiKey?: string;
     baseURL?: string;
@@ -780,11 +801,37 @@ export function invalidatePlanAuth(apiKey: string): void {
   }
 }
 
-async function resolveLegacyPlanKey(family: PlanFamily, oauth: string, prefer?: OrgProject,
-  rejectedFingerprint?: string): Promise<PlanAuth> {
-  const scope = crypto.createHash("sha256").update(JSON.stringify([
+function isPlanAuthRejection(error: unknown): boolean {
+  const details = planAuthErrorDetails(error);
+  return [401, 403].includes(Number(details.status)) || [401, 403].includes(Number(details.resultCode));
+}
+
+function legacyPlanKeyScope(family: PlanFamily, oauth: string, prefer?: OrgProject): string {
+  return crypto.createHash("sha256").update(JSON.stringify([
     zcodeDir(), family, oauth, prefer?.organizationId, prefer?.projectId,
   ])).digest("hex");
+}
+
+function projectTokenScope(family: PlanFamily, oauth: string, version: string, prefer?: OrgProject): string {
+  return crypto.createHash("sha256").update(JSON.stringify([
+    zcodeDir(), family, oauth, prefer?.organizationId, prefer?.projectId, version,
+  ])).digest("hex");
+}
+
+function hasFreshCachedAuth(
+  cache: Map<string, CachedPlanToken>,
+  scope: string,
+  rejectedFingerprint?: string
+): boolean {
+  const entry = cache.get(scope);
+  if (!entry?.value || !entry.refreshAt || Date.now() >= entry.refreshAt) return false;
+  if (!rejectedFingerprint) return true;
+  return crypto.createHash("sha256").update(entry.value.apiKey).digest("hex") !== rejectedFingerprint;
+}
+
+async function resolveLegacyPlanKey(family: PlanFamily, oauth: string, prefer?: OrgProject,
+  rejectedFingerprint?: string): Promise<PlanAuth> {
+  const scope = legacyPlanKeyScope(family, oauth, prefer);
   let entry = legacyPlanKeys.get(scope);
   if (!entry || entry.scope !== scope) {
     entry = { scope };
@@ -807,7 +854,7 @@ async function resolveLegacyPlanKey(family: PlanFamily, oauth: string, prefer?: 
     const apiKey = await resolveApiKey(family, authorization, prefer);
     const latest = await readCredentialsWithRetry();
     if (legacyPlanKeys.get(scope) !== current ||
-        planBusinessToken(family, latest) !== oauth) {
+        !hasMatchingPlanBusinessToken(family, latest, oauth)) {
       throw new Error("project_token_account_changed");
     }
     current.value = { apiKey };
@@ -823,9 +870,7 @@ async function resolveProjectToken(
   family: PlanFamily, oauth: string, version: string, prefer?: OrgProject,
   rejectedFingerprint?: string
 ): Promise<PlanAuth> {
-  const scope = crypto.createHash("sha256").update(JSON.stringify([
-    zcodeDir(), family, oauth, prefer?.organizationId, prefer?.projectId, version,
-  ])).digest("hex");
+  const scope = projectTokenScope(family, oauth, version, prefer);
   let entry = planTokens.get(scope);
   if (!entry || entry.scope !== scope) {
     entry = { scope };
@@ -882,7 +927,7 @@ async function resolveProjectToken(
     if (expiresAt <= Date.now()) throw new PlanAuthError("issue_project_token", "expired", tokenResponse);
     const latest = await readCredentialsWithRetry();
     if (planTokens.get(scope) !== current ||
-        planBusinessToken(family, latest) !== oauth) {
+        !hasMatchingPlanBusinessToken(family, latest, oauth)) {
       throw new Error("project_token_account_changed");
     }
     current.value = { apiKey: token.accessToken.trim(), apiKeyId, accountScope: scope };
@@ -896,7 +941,7 @@ async function resolveProjectToken(
         Date.now() >= current.expiresAt!) throw error;
     const latest = await readCredentialsWithRetry().catch(() => null);
     if (planTokens.get(scope) !== current ||
-        !latest || planBusinessToken(family, latest) !== oauth) {
+        !latest || !hasMatchingPlanBusinessToken(family, latest, oauth)) {
       throw new Error("project_token_account_changed");
     }
     if (!current.value || Date.now() >= current.expiresAt!) throw error;
@@ -935,44 +980,66 @@ export async function tryPlanOAuth(
       logDebug("Using stored personal plan key for an unknown desktop version", { family });
       return { apiKey, activeProvider: loaded[CRED_KEYS.activeProvider] ?? family };
     };
-    const accessToken = planBusinessToken(family, creds);
-    if (!accessToken?.trim().replace(/^Bearer\s+/i, "")) {
+    const candidates = planBusinessTokens(family, creds);
+    if (!candidates.length) {
       logWarn("Desktop OAuth token is unavailable", { family });
       return storedPersonalAuth(creds);
     }
-    // This entry point reads Desktop credentials, not a CLI OAuth callback.
-    logDebug("Plan desktop credential selected", { family, team: !!prefer, stage: "read_credentials",
-      credentialKind: family === "zai" ? "business" : "oauth", credentialHash: authHash(accessToken), protocol });
-    if (protocol !== "legacy") {
-      stage = "exchange_project_token";
+    const projectVersion = protocol === "project_token" ? appVersion! : PROJECT_TOKEN_FALLBACK_VERSION;
+    const ordered = candidates.length <= 1 ? candidates : [...candidates].sort((left, right) => {
+      const leftCached = (protocol !== "legacy" && hasFreshCachedAuth(planTokens, projectTokenScope(family, left, projectVersion, prefer), rejectedFingerprint))
+        || (protocol !== "project_token" && hasFreshCachedAuth(legacyPlanKeys, legacyPlanKeyScope(family, left, prefer), rejectedFingerprint));
+      const rightCached = (protocol !== "legacy" && hasFreshCachedAuth(planTokens, projectTokenScope(family, right, projectVersion, prefer), rejectedFingerprint))
+        || (protocol !== "project_token" && hasFreshCachedAuth(legacyPlanKeys, legacyPlanKeyScope(family, right, prefer), rejectedFingerprint));
+      return Number(rightCached) - Number(leftCached);
+    });
+    for (let index = 0; index < ordered.length; index++) {
+      const accessToken = ordered[index];
+      // This entry point reads Desktop credentials, not a CLI OAuth callback.
+      logDebug("Plan desktop credential selected", { family, team: !!prefer, stage: "read_credentials",
+        credentialKind: family === "zai" ? "business" : "oauth", credentialHash: authHash(accessToken), protocol });
       try {
-        const auth = await resolveProjectToken(family, accessToken,
-          protocol === "project_token" ? appVersion! : PROJECT_TOKEN_FALLBACK_VERSION, prefer, rejectedFingerprint);
-        return { ...auth, activeProvider: activeProvider ?? family };
-      } catch (error) {
-        if (protocol !== "unknown") throw error;
-        const unsupported = projectTokensUnsupported(error);
-        if (!unsupported && (prefer || !isTransientPlanError(error))) throw error;
-        const details = { ...planAuthErrorDetails(error), family, team: !!prefer };
-        if (!prefer) {
-          const latest = await readCredentialsWithRetry();
-          if (planBusinessToken(family, latest) !== accessToken) throw new Error("project_token_account_changed");
-          const stored = storedPersonalAuth(latest);
-          if (stored) {
-            logWarn("Project token unavailable for an unknown desktop version; using a stored personal key", details);
+        if (protocol !== "legacy") {
+          stage = "exchange_project_token";
+          try {
+            const auth = await resolveProjectToken(family, accessToken,
+              projectVersion, prefer, rejectedFingerprint);
+            return { ...auth, activeProvider: activeProvider ?? family };
+          } catch (error) {
+            if (protocol !== "unknown") throw error;
+            const unsupported = projectTokensUnsupported(error);
+            if (!unsupported && (prefer || !isTransientPlanError(error))) throw error;
+            const details = { ...planAuthErrorDetails(error), family, team: !!prefer };
+            if (!prefer) {
+              const latest = await readCredentialsWithRetry();
+              if (!hasMatchingPlanBusinessToken(family, latest, accessToken)) throw new Error("project_token_account_changed");
+              const stored = storedPersonalAuth(latest);
+              if (stored) {
+                logWarn("Project token unavailable for an unknown desktop version; using a stored personal key", details);
+                recordDiagnosticEvent("plan_project_token_fallback", details);
+                return stored;
+              }
+            }
+            // A temporary outage permits reusing a stored key, but only an unsupported endpoint permits a legacy exchange.
+            if (!unsupported) throw error;
+            logWarn("Project token unavailable for an unknown desktop version; trying legacy plan key", details);
             recordDiagnosticEvent("plan_project_token_fallback", details);
-            return stored;
           }
         }
-        // A temporary outage permits reusing a stored key, but only an unsupported endpoint permits a legacy exchange.
-        if (!unsupported) throw error;
-        logWarn("Project token unavailable for an unknown desktop version; trying legacy plan key", details);
-        recordDiagnosticEvent("plan_project_token_fallback", details);
+        stage = "exchange_api_key";
+        const auth = await resolveLegacyPlanKey(family, accessToken, prefer, rejectedFingerprint);
+        return { ...auth, activeProvider: activeProvider ?? family };
+      } catch (error) {
+        if (index < ordered.length - 1 && isPlanAuthRejection(error)) {
+          logWarn("Plan linked credential rejected; retrying with primary OAuth token", {
+            ...planAuthErrorDetails(error), family, team: !!prefer, exchange: stage,
+          });
+          continue;
+        }
+        throw error;
       }
     }
-    stage = "exchange_api_key";
-    const auth = await resolveLegacyPlanKey(family, accessToken, prefer, rejectedFingerprint);
-    return { ...auth, activeProvider: activeProvider ?? family };
+    return null;
   } catch (e) {
     const details = planAuthErrorDetails(e);
     logWarn("Plan API key exchange failed", { ...details, family, team: !!prefer, exchange: stage, stage: details.stage ?? stage });
@@ -1388,6 +1455,5 @@ export function hasPlanOAuthToken(family: PlanFamily, creds?: Record<string, str
     }
   }
   if (!loaded) return false;
-  const token = planBusinessToken(family, loaded);
-  return typeof token === "string" && token.trim().length > 0;
+  return planBusinessTokens(family, loaded).length > 0;
 }

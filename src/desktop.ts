@@ -1124,6 +1124,17 @@ export async function readPickerResolution(): Promise<PickerResolution> {
   return resolvePicker(config, shortcutState);
 }
 
+function isProviderEnabledInConfig(providerId: string, provider: V2Provider | undefined): boolean {
+  if (provider?.enabled !== false) return true;
+  // ZCode 4.x disables Coding Plan providers from its own cached entitlement
+  // verdict ("coding_plan_not_entitled"), which can lag behind the account's
+  // real state while resolveOauth() verifies entitlement directly. Exclude Start
+  // Plan and other reasons (e.g. "oauth_provider_inactive"), which stay off.
+  return isAccountPlanProvider(providerId)
+    && !isStartPlanProvider(providerId)
+    && provider.systemDisabledReason === "coding_plan_not_entitled";
+}
+
 /** Local inventory check only: never refresh credentials or substitute a model. */
 export async function isSessionModelAvailable(model: { providerId: string; modelId: string }): Promise<boolean> {
   const resolution = await readPickerResolution();
@@ -1133,7 +1144,7 @@ export async function isSessionModelAvailable(model: { providerId: string; model
   if (resolution.providerInventoryAuthoritative && !model.providerId.startsWith("account:") && !model.providerId.startsWith("builtin:")) {
     return managed && resolution.picker.some(item => item.providerId === model.providerId && item.modelId === model.modelId && item.hasKey && !item.disabledReason);
   }
-  return managed || readV2Config()?.provider?.[model.providerId]?.enabled !== false;
+  return managed || isProviderEnabledInConfig(model.providerId, readV2Config()?.provider?.[model.providerId]);
 }
 
 type RuntimePlanChecks = {
@@ -1185,7 +1196,7 @@ export async function resolveRuntime(opts?: {
   const isProviderRuntimeSelectable = (providerId: string) => {
     if (providerId.startsWith("account:")) return true;
     const provider = providers[providerId];
-    if (provider?.enabled !== false) return true;
+    if (isProviderEnabledInConfig(providerId, provider)) return true;
     return pickerResolution.providerInventoryAuthoritative
       && managedProviderIds.has(providerId)
       && picker.some(model => model.providerId === providerId && model.hasKey && !model.disabledReason);
@@ -1548,7 +1559,7 @@ export async function resolveRuntimeForSession(model: {
   if (resolved.planUnavailable) return false;
   const isAccountOrBuiltin = model.providerId.startsWith("account:") || model.providerId.startsWith("builtin:");
   const configuredProvider = readV2Config()?.provider?.[model.providerId];
-  const providerDisabled = configuredProvider?.enabled === false
+  const providerDisabled = !isProviderEnabledInConfig(model.providerId, configuredProvider)
     && (!resolved.providerInventoryAuthoritative || !resolved.managedProviderIds?.includes(model.providerId));
   const modelUnavailable = resolved.disabledModelKeys?.includes(`${model.providerId}\0${model.modelId}`)
     || providerDisabled
