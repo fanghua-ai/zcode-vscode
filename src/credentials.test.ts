@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
-import { createStartupStartPlanCheck, type V2Provider, usesProjectTokens, usesLegacyPlanKeys, tryPlanOAuth, fetchPlanQuota, readStartPlanAuth, readStartPlanAccess, readConfiguredProviderApiKey, readCredentialsWithRetry, readStoredPlanApiKeyWithRetry, readV2ConfigWithRetry, resolveApiKey, pickOrgAndProject, planAuthErrorDetails } from "./credentials";
+import { createStartupStartPlanCheck, type V2Provider, hasPlanOAuthToken, usesProjectTokens, usesLegacyPlanKeys, tryPlanOAuth, fetchPlanQuota, readStartPlanAuth, readStartPlanAccess, readConfiguredProviderApiKey, readCredentialsWithRetry, readStoredPlanApiKeyWithRetry, readV2ConfigWithRetry, resolveApiKey, pickOrgAndProject, planAuthErrorDetails } from "./credentials";
 import { readDesktopJsonWithRetry } from "./desktopJson";
 import { createStartupPlanChecks, isSessionModelAvailable, mergeDesktopApiProviders, syncCliConfig, resolveProviderRequestAuth, resolveRuntime, resolveRuntimeForSession } from "./desktop";
 import { ZCodeClient } from "./zcodeClient";
@@ -2077,4 +2077,99 @@ test("API-key mode selects the configured provider instance over the legacy alia
     assert.equal((await resolveRuntime({ preferredProviderId: providerId, preferredModelId: modelId,
       strictPreferredProvider: true })).runtime?.apiKey, "TEST-CURRENT");
   }
+});
+
+test("4.2.0 stale linked BigModel snapshot falls back to primary OAuth token on 401 and caches primary PAT", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "bigmodel",
+    "oauth:bigmodel:access_token": "TEST-PRIMARY-FRESH",
+    "oauth:bigmodel:user_info": JSON.stringify({ id: "person", username: "test", displayName: "Test" }),
+    "oauth:linked_bigmodel": JSON.stringify({ userId: "person", customerId: "customer", accessToken: "TEST-STALE-LINKED" }),
+  }));
+  const api = mockPlanQuotaApi(t);
+  api.respond((requestPath, payload) => {
+    if (requestPath === "/api/biz/customer/getCustomerInfo" && api.requests.at(-1)?.headers.Authorization === "TEST-STALE-LINKED") {
+      return { status: 200, payload: { code: 401, msg: "登录状态已过期", success: false } };
+    }
+    return { payload };
+  });
+  const first = await tryPlanOAuth("bigmodel", undefined, "4.2.0");
+  assert.equal(first?.apiKey, "TEST-PAT");
+  assert.equal(api.requests.filter(r => r.path.endsWith("getCustomerInfo")).length, 2);
+
+  const beforeSecond = api.requests.length;
+  const second = await tryPlanOAuth("bigmodel", undefined, "4.2.0");
+  assert.equal(second?.apiKey, "TEST-PAT");
+  assert.equal(api.requests.length, beforeSecond, "cached primary PAT must skip repeating the stale 401");
+});
+
+test("cross-account isolation rejects leftover bigmodel OAuth token when another provider is active", async t => {
+  const dir = fixture(t);
+  for (const active of ["zai", "zai_cn"] as const) {
+    fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+      "oauth:active_provider": active,
+      [`oauth:${active}:access_token`]: "TEST-ACTIVE",
+      "oauth:bigmodel:access_token": "TEST-LEFTOVER-BIGMODEL",
+    }));
+    const api = mockPlanQuotaApi(t);
+    assert.equal(hasPlanOAuthToken("bigmodel"), false);
+    assert.equal(await tryPlanOAuth("bigmodel", undefined, "4.2.0"), null);
+    assert.equal(api.requests.length, 0);
+  }
+});
+
+test("4.x coding_plan_not_entitled allows verified Coding Plan providers while keeping Start Plan and inactive families disabled", async t => {
+  const dir = fixture(t);
+  const modelId = "GLM-5.3";
+  const writeDesktop = (codingEntitledReason: string | undefined, startDisabledReason = "coding_plan_not_entitled") => {
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({
+      provider: {
+        "builtin:bigmodel-coding-plan": {
+          name: "Coding Plan", kind: "anthropic", enabled: false,
+          ...(codingEntitledReason ? { systemDisabledReason: codingEntitledReason } : {}),
+          options: { baseURL: "https://bigmodel.cn/v1" },
+          models: { [modelId]: {} },
+        },
+        "builtin:bigmodel-start-plan": {
+          name: "Start Plan", kind: "anthropic", enabled: false,
+          systemDisabledReason: startDisabledReason,
+          options: { apiKey: "TEST-START", baseURL: "https://zcode.z.ai/v1" },
+          models: { [modelId]: {} },
+        },
+      },
+    }));
+  };
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+    providerFamilyDomain: "bigmodel",
+    modelProviderFamilyModes: { bigmodel: "oauth" },
+    providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
+  }));
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "bigmodel",
+    "oauth:bigmodel:access_token": "TEST-OAUTH",
+  }));
+  mockPlanQuotaApi(t);
+
+  writeDesktop("coding_plan_not_entitled");
+  const entitledChecks = { personalPlanEntitlement: async () => true };
+  const resolved = await resolveRuntime({ appVersion: "4.2.0", ...entitledChecks });
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.runtime?.providerId, "builtin:bigmodel-coding-plan");
+  assert.equal(resolved.runtime?.apiKey, "TEST-PAT");
+  assert.equal(await isSessionModelAvailable({ providerId: "builtin:bigmodel-coding-plan", modelId }), true);
+  const sessionResolved = await resolveRuntimeForSession({ providerId: "builtin:bigmodel-coding-plan", modelId }, "4.2.0", entitledChecks);
+  assert.ok(sessionResolved && sessionResolved.providerId === "builtin:bigmodel-coding-plan");
+
+  // Truly unentitled accounts still reject instead of reviving the disabled plan, and Start Plan stays off.
+  const deniedChecks = { personalPlanEntitlement: async () => false, startPlanAccess: async () => "unavailable" as const };
+  const denied = await resolveRuntime({ appVersion: "4.2.0", ...deniedChecks });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.planUnavailable, true);
+  assert.equal(await resolveRuntimeForSession({ providerId: "builtin:bigmodel-coding-plan", modelId }, "4.2.0", deniedChecks), false);
+  assert.equal(await isSessionModelAvailable({ providerId: "builtin:bigmodel-start-plan", modelId }), false);
+
+  writeDesktop("oauth_provider_inactive");
+  assert.equal(await isSessionModelAvailable({ providerId: "builtin:bigmodel-coding-plan", modelId }), false);
+  assert.equal(await resolveRuntimeForSession({ providerId: "builtin:bigmodel-coding-plan", modelId }, "4.2.0", entitledChecks), false);
 });
