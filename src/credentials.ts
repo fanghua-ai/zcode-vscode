@@ -796,7 +796,14 @@ const legacyPlanKeys = new Map<string, CachedPlanToken>();
 export function invalidatePlanAuth(apiKey: string): void {
   for (const cache of [planTokens, legacyPlanKeys]) {
     for (const [scope, entry] of cache) {
-      if (entry.value?.apiKey === apiKey) cache.delete(scope);
+      if (entry.value?.apiKey !== apiKey) continue;
+      if (entry.pending) {
+        entry.value = undefined;
+        entry.refreshAt = undefined;
+        entry.expiresAt = undefined;
+      } else {
+        cache.delete(scope);
+      }
     }
   }
 }
@@ -1161,7 +1168,7 @@ const START_PLAN_BALANCE_URL = "https://zcode.z.ai/api/v1/zcode-plan/billing/bal
 
 // Match the desktop's official-glm-model-id mapping; unknown IDs are unchanged.
 const OFFICIAL_GLM_MODEL_NAMES = new Map([
-  "GLM-5.3", "GLM-5.3-Flash", "GLM-5V-Turbo", "GLM-5.2", "GLM-5.1",
+  "GLM-5.4", "GLM-5.3", "GLM-5.3-Flash", "GLM-5V-Turbo", "GLM-5.2", "GLM-5.1",
   "GLM-5.1-Highspeed", "GLM-5", "GLM-5-Turbo", "GLM-4.7", "GLM-4.7-FlashX",
   "GLM-4.7-Flash", "GLM-4.6", "GLM-4.5-Air", "GLM-4.5", "GLM-4.6V",
   "GLM-4.6V-Flash", "GLM-4.6V-FlashX", "GLM-4.1V-Thinking-FlashX",

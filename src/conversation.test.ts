@@ -402,3 +402,46 @@ test("queue updates obey the same snapshot, sequence and subscription rules as t
   assert.deepEqual(replica.queue, []);
   assert.equal(replica.receive(remove), "ignored");
 });
+
+test("conversation activity restores from a snapshot and applies session-scoped partial changes", () => {
+  const replica = new ConversationReplica(topic, "new");
+  const first = snapshot(1, "thinking");
+  const plan = { items: [{ content: "Review", status: "inProgress" }] };
+  const work = { workId: "build", title: "Build", status: "running", startedAt: 100, cancellable: true };
+  assert.equal(replica.receive({
+    ...first,
+    payload: { ...first.payload, snapshot: { ...first.payload.snapshot, plan,
+      backgroundWorks: [work, { ...work, workId: "done", status: "resultPending" }] } },
+  }), "applied");
+  assert.deepEqual(replica.activity.tasks, plan.items);
+  assert.deepEqual(replica.activity.running, [{ workId: "build", title: "Build", startedAt: 100, cancellable: true }]);
+  const clear = { topic, subscriptionId: "new", fromSeq: 1, toSeq: 2,
+    payload: { kind: "deltas", deltas: [{ op: "state.updated", patch: { backgroundWorks: [] } }] } };
+  assert.equal(replica.receive({ ...clear, topic: "conversation/B" }), "ignored");
+  assert.equal(replica.activity.running.length, 1);
+  assert.equal(replica.receive(clear), "applied");
+  assert.deepEqual(replica.activity, { tasks: plan.items, running: [] });
+  assert.equal(replica.receive(snapshot(3, "reloaded")), "applied");
+  assert.deepEqual(replica.activity, { tasks: [], running: [] });
+});
+
+test("createWireDecoder evicts the oldest incomplete fragment once 32 slots fill", () => {
+  const decoder = createWireDecoder();
+  const makeChunk = (id: string, index: number, count: number, text: string) => ({
+    kind: "fragment",
+    logicalFrameId: id,
+    fragmentIndex: index,
+    fragmentCount: count,
+    dataBase64: Buffer.from(text, "utf8").toString("base64"),
+  });
+  for (let i = 0; i < 32; i++) {
+    assert.equal(decoder.push(makeChunk(`dropped-${i}`, 0, 2, '{"partial":')), null);
+  }
+  const full = JSON.stringify({ payload: { kind: "snapshot", snapshot: { seq: 1 } } });
+  const mid = Math.floor(full.length / 2);
+  assert.equal(decoder.push(makeChunk("fresh", 0, 2, full.slice(0, mid))), null);
+  const decoded = decoder.push(makeChunk("fresh", 1, 2, full.slice(mid))) as { payload?: { snapshot?: { seq?: number } } } | null;
+  assert.equal(decoded?.payload?.snapshot?.seq, 1);
+  // dropped-0 was evicted, so its second chunk cannot complete a frame.
+  assert.equal(decoder.push(makeChunk("dropped-0", 1, 2, '1}')), null);
+});

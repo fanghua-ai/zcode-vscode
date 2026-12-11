@@ -28,7 +28,7 @@ export const KNOWN_WEBVIEW_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   "pickAttachments", "previewImage", "queueDelete", "queueEdit", "queueReorder", "queueSendNow",
   "ready", "refreshReferenceCatalog", "renameSession", "responsePainted", "retry", "retryLast", "rewindFiles",
   "searchWorkspaceFiles", "selectModel", "send", "setChrome", "setDesktopPlugins", "setLanguage", "setMode",
-  "setNewSessionDefaults", "setThoughtLevel", "showLog", "stop", "switchSession",
+  "setNewSessionDefaults", "setThoughtLevel", "showLog", "stop", "stopBackgroundActivity", "switchSession",
   "thumbnailImage", "unarchiveSession", "uploadImage", "userInputAnswer",
 ]);
 
@@ -41,7 +41,7 @@ const FIELD_KINDS = {
   attachments: "attachments", imageId: "string", maxImages: "number", attachmentIndex: "number",
   dataUrl: "dataUrl", uris: "fileUris", fileName: "string", language: "string", chrome: "settingsObject",
   defaults: "settingsObject", chromeKey: "string", enabled: "boolean", text: "longString",
-  sessionId: "string", parentToolCallId: "string", childSessionId: "string", providerId: "string", modelId: "string", restart: "boolean",
+  workId: "string", sessionId: "string", parentToolCallId: "string", childSessionId: "string", providerId: "string", modelId: "string", restart: "boolean",
   includeArchived: "boolean", listVisible: "boolean", loadMore: "boolean", requestId: "string", actionRequestId: "string", optionId: "string",
   mode: "string", planMode: "boolean", recoveryText: "longString", thoughtLevel: "string",
   viewGen: "number", title: "string", commit: "boolean", action: "string", content: "formAnswer",
@@ -174,6 +174,7 @@ const REQUIRED_FIELDS: Readonly<Record<string, readonly (keyof WebviewIn)[]>> = 
   attachFileUris: ["uris", "sessionId"],
   uploadImage: ["dataUrl", "sessionId", "imageId"],
   loadSubagentDetails: ["sessionId", "parentToolCallId", "childSessionId"],
+  stopBackgroundActivity: ["sessionId", "workId"],
 };
 
 export type WebviewMessageRejection = { reason: "not-object" | "unknown-type" | "bad-field" | "missing-field"; field?: string };

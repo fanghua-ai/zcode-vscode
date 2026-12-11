@@ -1,3 +1,4 @@
+import { conversationActivityControls } from "./conversationActivity";
 import { cacheDraftPreview, forgetDraftPreview, cacheImageThumbnail } from "../draftImagePreview";
 import { errorGuidance, type RecoveryStage, type ErrorGuidance } from "../errorGuidance";
 import { lucideIcon } from "../lucideIcons";
@@ -79,6 +80,7 @@ const messagesEl = document.getElementById("messages")!;
 const messagesScrollEl = document.getElementById("messages-scrollbar")!;
 const messagesThumbEl = document.getElementById("messages-thumb")!;
 const composerEl = document.getElementById("composer")!;
+const activityBar = document.getElementById("composer-activity")!;
 const queueZoneEl = document.getElementById("queue-zone")!;
 const topbarEl = document.getElementById("topbar")!;
 const questionRail = document.getElementById("question-rail")!;
@@ -91,14 +93,22 @@ let usagePanelOpen = vscode.getState()?.usagePanelOpen === true;
 let messagesScrollbarRaf = 0;
 let messagesThumbDrag: { pointerId: number; offsetY: number } | null = null;
 
+function composerChromeTop(): number {
+  const goalStrip = document.getElementById("goal-strip");
+  const topChrome = !activityBar.hidden ? activityBar
+    : !queueZoneEl.hidden ? queueZoneEl
+    : goalStrip && !goalStrip.hidden ? goalStrip
+    : !questionRail.hidden ? questionRail
+    : composerEl.querySelector(".composer-card") ?? composerEl;
+  return topChrome.getBoundingClientRect().top;
+}
+
 /** Keep transcript padding synced so floating chrome can occlude scrolling text. */
 function syncMessagesChrome(): void {
   const msg = messagesEl.getBoundingClientRect();
   const top = topbarEl.getBoundingClientRect();
-  // Align the soft rail to the title-card bottom and the topmost input-card edge
-  // (question rail when open, otherwise the composer card) — not the +10 content inset.
-  const inputChrome = (!questionRail.hidden ? questionRail : composerEl.querySelector(".composer-card")) as HTMLElement | null;
-  const inputTop = (inputChrome ?? composerEl).getBoundingClientRect().top;
+  // Leave the entire last reply, including its footer, above the topmost composer chrome.
+  const inputTop = composerChromeTop();
   const scrollTop = Math.max(0, Math.ceil(top.bottom - msg.top));
   const scrollBottom = Math.max(0, Math.ceil(msg.bottom - inputTop));
   const padTop = Math.max(48, scrollTop + 10);
@@ -373,12 +383,13 @@ type ReplyPreviewFile = { path: string; name: string; kind: string; extension: s
 const previewRequests = new Map<string, string>();
 const previewResults = new Map<string, { signature: string; cards: ReplyPreviewFile[] }>();
 const localTurnFiles = new Map<string, LocalFile[]>();
+const toolFileChanges = new WeakMap<HTMLElement, FileChange>();
 
 interface LocalFile {
   path: string;
   added: number;
   removed: number;
-  change: FileChange;
+  review?: FileChange;
 }
 const composerDrafts = new ComposerDrafts(vscode.getState()?.composerDrafts);
 const submittedDrafts = new ComposerDrafts(vscode.getState()?.submittedDrafts);
@@ -904,7 +915,7 @@ function revealPrompt(el: HTMLElement, focus = false): void {
   // The transcript scrolls behind floating composer chrome. Native nearest
   // scrolling can leave the controls underneath it even though they are in
   // the scroll element's viewport.
-  const inputTop = (!questionRail.hidden ? questionRail : composerEl.querySelector(".composer-card") ?? composerEl).getBoundingClientRect().top;
+  const inputTop = composerChromeTop();
   const pendingAction = document.getElementById("pending-action")!;
   const bottom = Math.min(inputTop, pendingAction.hidden ? inputTop : pendingAction.getBoundingClientRect().top) - 8;
   const delta = actions.getBoundingClientRect().bottom - bottom;
@@ -1661,6 +1672,7 @@ function railQuestions(): IndexedQuestion[] {
 }
 
 function clearMessages(): void {
+  hideTooltip();
   cancelAssistantRender();
   messageEpoch++;
   ignoreScroll = false;
@@ -1793,12 +1805,16 @@ function showQuestionPreview(dot: HTMLButtonElement): void {
   } else {
     questionPreview.textContent = when ? `${when}\n${text}` : text;
   }
+  const composerBox = composerEl.getBoundingClientRect();
   const railBox = questionRail.getBoundingClientRect();
   const dotBox = dot.getBoundingClientRect();
   const width = questionPreview.offsetWidth;
-  let left = dotBox.left - railBox.left + dotBox.width / 2 - width / 2;
-  left = Math.max(0, Math.min(left, railBox.width - width));
+  const minLeft = railBox.left - composerBox.left;
+  const maxLeft = Math.max(minLeft, railBox.right - composerBox.left - width);
+  let left = dotBox.left - composerBox.left + dotBox.width / 2 - width / 2;
+  left = Math.max(minLeft, Math.min(left, maxLeft));
   questionPreview.style.left = `${left}px`;
+  questionPreview.style.bottom = `${Math.round(composerBox.bottom - railBox.top + 4)}px`;
 }
 
 function syncQuestionPreview(target: EventTarget | null): void {
@@ -2913,6 +2929,7 @@ function applyQueryRewind(el: HTMLElement, text: string, attachments: ImageAttac
   }
   currentAssistantEl = null;
   ensureMessageMeta(el, { copy: !isCompactCommand(el.dataset.rawText || text) });
+  syncQuestionFoldControl(el, false);
   el.querySelector(".user-actions")?.remove();
   const pen = messageAction(el, ".turn-edit-btn");
   if (pen) pen.hidden = false;
@@ -2921,6 +2938,7 @@ function applyQueryRewind(el: HTMLElement, text: string, attachments: ImageAttac
   activityPhase = "waiting";
   activitySince = Date.now();
   setGenerating(true);
+  syncQuestionRail();
   foldOldTurns();
   scrollToBottom(true);
 }
@@ -3196,32 +3214,40 @@ function questionOwning(host: HTMLElement | null): HTMLElement | null {
   return sentQuestions().at(-1) ?? null;
 }
 
-function chainFileChange(previous: FileChange, next: FileChange): FileChange {
-  const before = previous.before !== undefined && (next.before === undefined || next.before === previous.after)
-    ? previous.before
-    : next.before ?? previous.before;
-  return { ...next, before, after: next.after ?? previous.after };
-}
-
-function noteLocalFile(change: FileChange, host?: HTMLElement): void {
-  if (!change.path || change.kind === "read") return;
-  const bubble = questionOwning(host ?? null);
+function noteLocalFile(host: HTMLElement): void {
+  const bubble = questionOwning(host);
   const id = bubble?.dataset.jump || "live";
-  const turns = groupTurns();
-  const turn = bubble ? turns.find((items) => items[0] === bubble) : undefined;
-  if (turn?.some((el) => el.classList.contains("git-changes") && el.dataset.local !== "1")) return;
-  const list = localTurnFiles.get(id) ?? [];
-  const next: LocalFile = {
-    path: change.path,
-    added: change.added ?? 0,
-    removed: change.removed ?? 0,
-    change,
-  };
-  const index = list.findIndex((file) => file.path === change.path);
-  if (index >= 0) {
-    next.change = chainFileChange(list[index].change, change);
-    list[index] = next;
-  } else list.push(next);
+  const turn = bubble ? groupTurns().find(items => items[0] === bubble) : undefined;
+  if (turn?.some(el => el.classList.contains("git-changes") && el.dataset.local !== "1")) return;
+
+  // Build the fallback from one result per tool row. Replayed or enriched
+  // results update the same row instead of incrementing the totals again.
+  const files = new Map<string, LocalFile>();
+  for (const element of turn ?? [host]) {
+    const rows = element.matches(".tool-call") ? [element] : [...element.querySelectorAll<HTMLElement>(".tool-call")];
+    for (const row of rows) {
+      if (row.dataset.toolStatus !== "completed") continue;
+      const change = toolFileChanges.get(row);
+      if (!change || row.closest(".subagent-tool") || !change.path || change.kind === "read" || (change.added == null && change.removed == null)) continue;
+      const path = change.path.replace(/\\/g, "/").replace(/^\.\//, "");
+      const previous = files.get(path);
+      // The server supplies the net diff. Locally, two equal snippet strings
+      // can belong to different lines, so only a single call is reviewable.
+      const review = !previous && change.before !== undefined && change.after !== undefined ? change : undefined;
+      files.set(path, {
+        path: change.path,
+        added: (previous?.added ?? 0) + (change.added ?? 0),
+        removed: (previous?.removed ?? 0) + (change.removed ?? 0),
+        review,
+      });
+    }
+  }
+  const list = [...files.values()].filter(file => file.added || file.removed);
+  if (!list.length) {
+    messagesEl.querySelector(`.git-changes[data-local-turn="${CSS.escape(id)}"]`)?.remove();
+    localTurnFiles.delete(id);
+    return;
+  }
   localTurnFiles.set(id, list);
   upsertLocalCard(id, bubble, list);
   pinGitCards();
@@ -3256,7 +3282,7 @@ function upsertLocalCard(id: string, bubble: HTMLElement | null, list: LocalFile
       <button type="button" class="git-head" aria-expanded="${open ? "true" : "false"}">
         <span class="git-chevron" aria-hidden="true"></span>
         <span class="git-title" ${uiLabelAttributes("{0} 个文件已更改", { 0: list.length })}>${t("{0} 个文件已更改", { 0: list.length })}</span>
-        <span class="git-stat"><span class="git-add">+${additions}</span> <span class="git-del">-${deletions}</span></span>
+        <span class="git-stat" title="${t("按工具调用统计")}"><span class="git-add">+${additions}</span> <span class="git-del">-${deletions}</span></span>
       </button>
     </div>
     <div class="git-body"${open ? "" : " hidden"}></div>`;
@@ -3279,7 +3305,7 @@ function renderLocalFiles(card: HTMLElement): void {
         <span class="git-stat">${
           file.added ? `<span class="git-add">+${file.added}</span>` : ""
         }${file.removed ? `<span class="git-del">-${file.removed}</span>` : ""}</span>
-        <button type="button" data-git-review="1">${t("审查")}</button>
+        ${file.review ? `<button type="button" data-git-review="1">${t("审查")}</button>` : ""}
       </div>`
     )
     .join("");
@@ -3289,8 +3315,9 @@ function openLocalReview(card: HTMLElement, row: HTMLElement | null): void {
   if (!row) return;
   const list = localTurnFiles.get(card.dataset.localTurn || "") ?? [];
   const file = list[Number(row.dataset.index)];
-  if (!file) return;
-  post({ type: "openDiff", fileChange: file.change });
+  if (!file?.review) return;
+  const { path, kind, before, after } = file.review;
+  post({ type: "openDiff", fileChange: { path, kind, before, after } });
 }
 
 function showGitFiles(turnId: string, files: GitFileChange[], error?: string, requestId?: string): void {
@@ -4521,7 +4548,7 @@ function revealToolDetails(header: HTMLElement, latestTool?: HTMLElement): void 
       if (!viewport) continue;
       const bounds = viewport.getBoundingClientRect();
       const top = bounds.top + (viewport === messagesEl ? messagesChromeTop() : 0);
-      const inputTop = (!questionRail.hidden ? questionRail : composerEl.querySelector(".composer-card") ?? composerEl).getBoundingClientRect().top;
+      const inputTop = composerChromeTop();
       const bottom = Math.min(bounds.bottom, inputTop) - 8;
       if (latestTool) {
         // Expose the last command row. The outer transcript can then reveal
@@ -4576,8 +4603,13 @@ function fillToolCallEl(
   const rawOutput = data.outputText || el.dataset.rawOutput || prevOutput;
   el.dataset.rawOutput = rawOutput;
   const outputText = /(?:^|[.:])analyze_image$/i.test(toolName) ? formatImageAnalysisOutput(rawOutput) : prettifyToolIo(rawOutput);
-  if (data.fileChange) el.dataset.fileChange = JSON.stringify(data.fileChange);
-  const change: FileChange | undefined = data.fileChange ?? (el.dataset.fileChange ? JSON.parse(el.dataset.fileChange) : undefined);
+  const previousChange = toolFileChanges.get(el);
+  const change = previousChange && data.fileChange
+    ? (previousChange.diffPreview !== undefined && data.fileChange.diffPreview === undefined
+      ? { ...data.fileChange, ...previousChange, before: previousChange.before ?? data.fileChange.before, after: previousChange.after ?? data.fileChange.after }
+      : { ...previousChange, ...data.fileChange, before: data.fileChange.before ?? previousChange.before, after: data.fileChange.after ?? previousChange.after })
+    : data.fileChange ?? previousChange;
+  if (change) toolFileChanges.set(el, change);
   const previousCategory = el.dataset.processCategory;
   const category = processCategory(toolName, inputText);
   el.dataset.processCategory = category;
@@ -4605,36 +4637,29 @@ function fillToolCallEl(
       displayInput=JSON.stringify(parameters,null,2);
     } catch { displayInput=t("正在接收参数…"); }
   }
-  if (change && change.kind !== "read" && status === "completed") noteLocalFile(change, el);
-  const fileHtml =
-    change && change.kind === "read"
-      ? `<div class="file-change">
-        <button type="button" class="file-path" data-path="${escapeText(change.path)}">${escapeText(
-          change.path
-        )}</button>
-        ${
-          change.kind !== "read" && (change.added != null || change.removed != null)
-            ? `<div class="file-meta">+${change.added ?? 0} / -${change.removed ?? 0}</div>`
-            : ""
-        }
-        <div class="file-actions">
-          <button type="button" data-open="${escapeText(change.path)}">${t("打开")}</button>
-          ${
-            change.kind !== "read"
-              ? `<button type="button" data-diff="1">${t("查看 diff")}</button>`
-              : ""
-          }
-        </div>
-      </div>`
-      : "";
-  const hideIo = !!change && change.kind !== "read";
+  const changedFile = change?.kind !== "read" ? change : undefined;
+  const completedChange = status === "completed" ? changedFile : undefined;
+  const nativeDiff = completedChange?.diffPreview !== undefined;
+  const snippetDiff = completedChange?.before !== undefined && completedChange.after !== undefined;
+  if (completedChange && !el.closest(".subagent-tool")) noteLocalFile(el);
+  if (changedFile) preview = changedFile.path;
+  const stats = completedChange && (completedChange.added != null || completedChange.removed != null)
+    ? `<span class="git-stat tool-file-stat"><span class="git-add">+${completedChange.added ?? 0}</span><span class="git-del">-${completedChange.removed ?? 0}</span></span>`
+    : "";
+  const fileHtml = change ? `<div class="file-change">
+    <button type="button" class="file-path" data-path="${escapeText(change.path)}">${escapeText(change.path)}</button>
+    ${nativeDiff && change.diffPreview ? `<pre class="tool-io tool-diff">${escapeText(change.diffPreview)}</pre>` : ""}
+    ${nativeDiff && change.diffTruncated ? `<div class="file-meta" ${uiLabelAttributes("Diff 预览已截断")}>${t("Diff 预览已截断")}</div>` : ""}
+    ${snippetDiff ? `<div class="file-actions"><button type="button" data-diff="1">${t("查看 diff")}</button></div>` : ""}
+  </div>` : "";
+  const hideIo = !!(snippetDiff || completedChange?.diffPreview);
   const bodyHtml = `${
     !hideIo && inputText ? `${imageAnalysis ? `<div class="tool-section-label" ${uiLabelAttributes("参数")}>${t("参数")}</div>` : ""}<div class="tool-io">${escapeText(displayInput)}</div>` : ""
   }${
     !hideIo && outputText ? `${imageAnalysis ? `<div class="tool-section-label" ${uiLabelAttributes("结果")}>${t("结果")}</div>` : ""}<div class="tool-io out">${escapeText(outputText)}</div>` : ""
   }${fileHtml}`;
   el.classList.toggle("collapsed", !expanded);
-  const markup = `<button type="button" class="tool-head" aria-expanded="${expanded ? "true" : "false"}">${processIcon(shellCall ? "terminal" : category)}<span class="tool-name" ${category === "tool" && !imageAnalysis ? "" : uiLabelAttributes(imageAnalysis ? "分析图片" : labelKey)}>${escapeText(imageAnalysis ? t("分析图片") : category === "tool" ? toolName : t(labelKey))}</span><span class="tool-preview" title="${escapeText(imageAnalysis ? "" : preview || toolName)}">${escapeText(imageAnalysis ? "" : preview || toolName)}</span><span class="tool-status ${escapeText(status)}" ${uiLabelAttributes(toolStatusKey(status))}>${escapeText(t(toolStatusKey(status)))}</span><svg class="process-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button><div class="tool-body">${bodyHtml}</div>`;
+  const markup = `<button type="button" class="tool-head" aria-expanded="${expanded ? "true" : "false"}">${processIcon(shellCall ? "terminal" : category)}<span class="tool-name" ${category === "tool" && !imageAnalysis ? "" : uiLabelAttributes(imageAnalysis ? "分析图片" : labelKey)}>${escapeText(imageAnalysis ? t("分析图片") : category === "tool" ? toolName : t(labelKey))}</span><span class="tool-preview" title="${escapeText(imageAnalysis ? "" : preview || toolName)}">${escapeText(imageAnalysis ? "" : preview || toolName)}</span>${stats}<span class="tool-status ${escapeText(status)}" ${uiLabelAttributes(toolStatusKey(status))}>${escapeText(t(toolStatusKey(status)))}</span><svg class="process-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button><div class="tool-body">${bodyHtml}</div>`;
   const head = el.querySelector<HTMLButtonElement>(":scope > .tool-head");
   const body = el.querySelector<HTMLElement>(":scope > .tool-body");
   if (head && body) {
@@ -4707,10 +4732,12 @@ function fillToolCallEl(
       if (p) post({ type: "openFile", path: p });
     };
   });
-  el.querySelector<HTMLButtonElement>("[data-diff]")?.addEventListener("click", (ev) => {
+  const diffButton = el.querySelector<HTMLButtonElement>("[data-diff]");
+  if (diffButton && change) diffButton.onclick = ev => {
     ev.stopPropagation();
-    if (change) post({ type: "openDiff", fileChange: change });
-  });
+    const { path, kind, before, after } = change;
+    post({ type: "openDiff", fileChange: { path, kind, before, after } });
+  };
   const subagents = data.subagents ?? readSubagentActivities(el.dataset.subagents);
   renderSubagents(el, subagents);
 }
@@ -4812,6 +4839,7 @@ function renderSubagentTimelineEntries(
         status: entry.status,
         inputText: entry.inputText,
         outputText: entry.outputText,
+        fileChange: entry.fileChange,
       });
     } else {
       if (!row) {
@@ -4925,6 +4953,7 @@ function renderSubagentBody(body: HTMLElement, activity: SubagentActivity): void
         status: tool.status,
         inputText: tool.inputText,
         outputText: tool.outputText,
+        fileChange: tool.fileChange,
       });
     });
   } else if (activity.timeline === undefined) {
@@ -6842,9 +6871,8 @@ function renderHistory(
   pendingJump = "";
   suspendScroll = true;
   const queued = queueCards();
-  // Pending sends stay in the transcript until the server confirms their queue identity.
-  // Confirmed cards already live in the queue editor outside the transcript.
-  const transcriptCards = queued.filter(card => card.parentElement === messagesEl || card.dataset.queuePending === "1");
+  // Pending or confirmed cards already in #queue-zone stay mounted outside #messages.
+  const transcriptCards = queued.filter(card => card.parentElement === messagesEl);
   clearMessages();
   turnWorkStarted = 0;
   if (!items.length) {
@@ -7411,12 +7439,17 @@ railToggle.addEventListener("click", () => {
   }
 });
 collapseAllTurnsButton.addEventListener("click", toggleAllTurns);
+let suppressDotClick = false;
 questionTrack.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
   questionDrag = { x: event.clientX, left: questionTrack.scrollLeft, moved: false };
 });
 questionTrack.addEventListener("pointermove", (event) => {
   if (!questionDrag) return;
+  if ((event.buttons & 1) === 0) {
+    questionDrag = null;
+    return;
+  }
   const dx = event.clientX - questionDrag.x;
   if (!questionDrag.moved && Math.abs(dx) <= 4) return;
   if (!questionDrag.moved) {
@@ -7429,7 +7462,25 @@ questionTrack.addEventListener("pointermove", (event) => {
 questionTrack.addEventListener("pointerup", (event) => {
   const drag = questionDrag;
   questionDrag = null;
-  if (!drag || drag.moved) return;
+  if (!drag) return;
+  if (drag.moved) {
+    suppressDotClick = true;
+    window.setTimeout(() => { suppressDotClick = false; }, 0);
+    return;
+  }
+  const target = event.target;
+  const dot = target instanceof Element ? target.closest<HTMLButtonElement>(".q-dot") : null;
+  if (!dot?.dataset.jump) return;
+  hideQuestionPreview();
+  jumpToQuestion(dot.dataset.jump);
+});
+questionTrack.addEventListener("click", (event) => {
+  if (suppressDotClick) {
+    suppressDotClick = false;
+    return;
+  }
+  // Mouse clicks already jumped on pointerup; handle keyboard activation and .click().
+  if (event.detail !== 0) return;
   const target = event.target;
   const dot = target instanceof Element ? target.closest<HTMLButtonElement>(".q-dot") : null;
   if (!dot?.dataset.jump) return;
@@ -7437,6 +7488,17 @@ questionTrack.addEventListener("pointerup", (event) => {
   jumpToQuestion(dot.dataset.jump);
 });
 questionTrack.addEventListener("pointercancel", () => {
+  questionDrag = null;
+});
+window.addEventListener("pointerup", () => {
+  if (!questionDrag) return;
+  if (questionDrag.moved) {
+    suppressDotClick = true;
+    window.setTimeout(() => { suppressDotClick = false; }, 0);
+  }
+  questionDrag = null;
+});
+window.addEventListener("pointercancel", () => {
   questionDrag = null;
 });
 
@@ -7811,6 +7873,7 @@ function renderSlashMenu(preserveKey?: string): void {
       const heading = document.createElement("div");
       heading.className = "slash-heading";
       heading.textContent = t(entry.kind === "command" ? "命令" : entry.kind === "skill" ? "技能" : "子智能体");
+      heading.addEventListener("pointerdown", event => event.preventDefault());
       menu.appendChild(heading);
     }
     const item = document.createElement("button");
@@ -7899,9 +7962,12 @@ function applySlashMenuEntry(entry: SlashMenuEntry): void {
 /** Picking a command clears the composer: the body typed next is the parameter,
  *  sent with a /name prefix. The chip lives in the toolbar, like the desktop. */
 function applySlashCommand(command: { name: string }): void {
+  const token = slashToken();
+  if (!token) {
+    closeSlashMenu();
+    return;
+  }
   if (command.name.toLowerCase() === "plan") {
-    const token = slashToken();
-    if (!token) return;
     input.setRangeText("", token.start, token.end, "end");
     closeSlashMenu();
     draftPlanEnabled = true;
@@ -8084,6 +8150,10 @@ input.addEventListener("input", () => {
   persistComposerDraft();
   renderSlashMenu();
 });
+input.addEventListener("click", () => renderSlashMenu());
+input.addEventListener("keyup", (event) => {
+  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) renderSlashMenu();
+});
 
 document.getElementById("goal-clear")?.addEventListener("click", () => sendGoalAction("clear"));
 document.getElementById("goal-pause")?.addEventListener("click", () => sendGoalAction(goalState?.status === "paused" ? "resume" : "pause"));
@@ -8106,7 +8176,25 @@ planIndicator.addEventListener("click", () => {
   input.focus();
 });
 
-input.addEventListener("blur", closeSlashMenu);
+let slashMenuPointerDown = false;
+document.getElementById("slash-menu")?.addEventListener("pointerdown", () => {
+  slashMenuPointerDown = true;
+});
+window.addEventListener("pointerup", () => {
+  if (!slashMenuPointerDown) return;
+  slashMenuPointerDown = false;
+  if (document.getElementById("slash-menu")?.classList.contains("open") && document.activeElement !== input) {
+    input.focus({ preventScroll: true });
+  }
+});
+window.addEventListener("pointercancel", () => { slashMenuPointerDown = false; });
+window.addEventListener("blur", () => {
+  slashMenuPointerDown = false;
+  closeSlashMenu();
+});
+input.addEventListener("blur", () => {
+  if (!slashMenuPointerDown) closeSlashMenu();
+});
 input.addEventListener("focus", () => renderSlashMenu());
 
 titleEl.addEventListener("focus", () => beginTitleEdit());
@@ -8348,6 +8436,7 @@ settingsMenu.addEventListener("keydown", event => {
 });
 function applyInterfaceLanguage(language: string, setting: LanguageSetting): void {
   setUiLanguage(resolveUiLanguage(language, "en"));
+  activityControls.render();
   document.documentElement.lang = language;
   languageSelect.value = setting;
   renderImageDrafts(); refreshImageLabels(); renderComposerChips(); renderSelectedSkills();
@@ -8369,8 +8458,8 @@ function applyInterfaceLanguage(language: string, setting: LanguageSetting): voi
       if (value) node.setAttribute(attr, relocalizeUiText(value));
     }
   }
-  for (const node of document.querySelectorAll<HTMLElement>(".git-title[data-i18n-key],.perm-title[data-i18n-key],.tool-status[data-i18n-key],.tool-name[data-i18n-key],.reasoning-head [data-i18n-key],.process-group [data-i18n-key],.tool-section-label[data-i18n-key],.ask-summary [data-i18n-key],.message.error [data-i18n-key],#overlay-title[data-i18n-key],#setup-title[data-i18n-key],#setup-hint[data-i18n-key],#setup-recovery [data-i18n-key],.math-font-hint[data-i18n-key]")) {
-    if (node.closest(".md,.work-note,.message.user,.tool-body,.ask-q,.perm-reason") && !node.classList.contains("tool-section-label") && node.dataset.i18nKey !== "分析图片") continue;
+  for (const node of document.querySelectorAll<HTMLElement>(".git-title[data-i18n-key],.perm-title[data-i18n-key],.tool-status[data-i18n-key],.tool-name[data-i18n-key],.reasoning-head [data-i18n-key],.process-group [data-i18n-key],.tool-section-label[data-i18n-key],.file-meta[data-i18n-key],.ask-summary [data-i18n-key],.message.error [data-i18n-key],#overlay-title[data-i18n-key],#setup-title[data-i18n-key],#setup-hint[data-i18n-key],#setup-recovery [data-i18n-key],.math-font-hint[data-i18n-key]")) {
+    if (node.closest(".md,.work-note,.message.user,.tool-body,.ask-q,.perm-reason") && !node.matches(".tool-section-label,.file-meta") && node.dataset.i18nKey !== "分析图片") continue;
     node.textContent = t(node.dataset.i18nKey!, JSON.parse(node.dataset.i18nValues || "{}"));
   }
   renderUsagePanel();
@@ -8485,8 +8574,21 @@ window.addEventListener("keydown", (e) => {
     closeOverlay({ restoreTrigger: true });
     return;
   }
+  if (activityControls.close(false)) {
+    e.preventDefault();
+    return;
+  }
   hideSetup();
 });
+
+const activityControls = conversationActivityControls(
+  workId => post({ type: "stopBackgroundActivity", sessionId: currentSessionId, workId }),
+  ms => formatWorkDuration(ms, true),
+  () => {
+    syncMessagesChrome();
+    scrollToBottom();
+  },
+);
 
 window.addEventListener("message", (event) => {
   const msg = event.data;
@@ -8517,6 +8619,7 @@ window.addEventListener("message", (event) => {
       if (msg.sessionId) conversationSessionId = msg.sessionId;
       if (msg.kind === "created" || msg.sessionId !== currentSessionId) {
         modelMarks = [];
+        activityControls.reset();
         applyGoalState(null);
       }
       if (Array.isArray(msg.slashCommands)) {
@@ -8568,6 +8671,16 @@ window.addEventListener("message", (event) => {
       fillToolCallEl(tool, { subagents: activities });
       break;
     }
+    case "conversation_activity":
+      if (!holdStreams && msg.sessionId === currentSessionId) activityControls.update(msg.activity);
+      break;
+    case "background_activity_stop_result":
+      if (msg.sessionId !== currentSessionId) break;
+      if (msg.message) {
+        activityControls.stopSettled(msg.workId);
+        showToast(msg.message);
+      }
+      break;
     case "goal_state": {
       if (holdStreams) break;
       if (msg.sessionId && currentSessionId && msg.sessionId !== currentSessionId) break;
@@ -8653,6 +8766,7 @@ window.addEventListener("message", (event) => {
       confirmSubmittedSends(currentSessionId, msg.items ?? []);
       holdStreams = false;
       if (Array.isArray(msg.queue)) currentQueue = msg.queue;
+      if (msg.activity) activityControls.update(msg.activity);
       {
         const wasEmpty =
           !!messagesEl.querySelector(".empty") || messagesEl.children.length === 0;
@@ -8787,6 +8901,7 @@ window.addEventListener("message", (event) => {
       resumeOuterFollow = false;
       resumeWorkFollow = false;
       applyGoalState(null);
+      activityControls.reset();
       loadedHistory = [];
       historyTruncated = false;
       historyActiveSince = 0;
@@ -9174,8 +9289,15 @@ window.addEventListener("message", (event) => {
       if (msg.keepDraft !== false && msg.commandId && !pendingInputs.has(msg.commandId) &&
           (!msg.sessionId || !submittedDrafts.has(submittedDraftKey(msg.sessionId, msg.commandId)))) break;
       const node = [...queueCards(), ...messagesEl.querySelectorAll<HTMLElement>(".message.user")].find(node => node.dataset.sourceCommandId === msg.commandId);
+      const wasQueued = !!node?.classList.contains("queued");
       if (msg.keepDraft !== false) recoverInput(msg);
+      if (node && !wasQueued) messageMeta(node)?.remove();
       if (node) node.remove();
+      queueZoneEl.hidden = !queueZoneEl.querySelector(".message.queued");
+      if (node && !wasQueued) {
+        syncQuestionRail();
+        foldOldTurns();
+      }
       if (node && isGenerating && (!msg.sessionId || msg.sessionId === currentSessionId)) ensureWaitingWorkFeedback();
       updateComposerActions();
       if (!msg.sessionId || msg.sessionId === currentSessionId) showToast(msg.message || "");
@@ -9276,9 +9398,11 @@ function armTooltip(el: HTMLElement, delay: number): void {
 // like) must go to the backup — a non-empty title would let the native
 // tooltip pop up next to the custom card.
 const tooltipTitleSync = new MutationObserver(mutations => {
-  const debug = (window as unknown as { tipObs?: string[] }).tipObs ?? [];
+  const host = window as unknown as { tipObs?: string[] };
+  const debug = host.tipObs ?? [];
   debug.push(mutations.map(m => (m.target as HTMLElement).id + "=" + (m.target as HTMLElement).title.length).join(","));
-  (window as unknown as { tipObs?: string[] }).tipObs = debug;
+  if (debug.length > 20) debug.splice(0, debug.length - 20);
+  host.tipObs = debug;
   for (const mutation of mutations) {
     const el = mutation.target as HTMLElement;
     if (el !== tooltipSource) continue;
@@ -9307,6 +9431,8 @@ document.addEventListener("focusin", event => {
   if (el?.title) armTooltip(el, 0);
 });
 document.addEventListener("focusout", hideTooltip);
+document.addEventListener("pointerdown", () => hideTooltip(), true);
+window.addEventListener("blur", () => hideTooltip());
 // Scrolling moves the anchor, so a visible card must hide — but only when
 // the scroll could actually move that anchor: unrelated inner scrollers
 // (work folds, overlay lists) fire bubbled scroll events too.

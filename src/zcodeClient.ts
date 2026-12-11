@@ -112,6 +112,7 @@ export interface SubagentTool {
   status: string;
   inputText?: string;
   outputText?: string;
+  fileChange?: FileChange;
 }
 
 export type SubagentTimelineEntry =
@@ -323,6 +324,7 @@ export interface ZCodeEvent {
     | "conversation_sync"
     | "queue_sync"
     | "goal_state"
+    | "conversation_activity"
     | "session_activity"
     | "session_defaults_warning"
     | "raw";
@@ -485,6 +487,7 @@ export class ZCodeClient {
   private readonly pendingSessionRestores = new Set<string>();
   private sessionGeneration = 0;
   private disposed = false;
+  private processExited = false;
 
   /** A returned response belongs to this attachment, including A → B → A switches. */
   private sessionScope(): () => boolean {
@@ -531,6 +534,7 @@ export class ZCodeClient {
   private conversationViewKey = "";
   private queueViewKey = "";
   private goalViewKey = "";
+  private publishedActivity?: ConversationReplica["activity"];
   private projectionStatusKey = "";
   private conversationTopic = "";
   private conversationSubId = "";
@@ -778,10 +782,14 @@ export class ZCodeClient {
     return !this.acceptLive;
   }
 
+  get isAlive(): boolean {
+    return !this.disposed && !this.processExited && (!this.proc || childIsRunning(this.proc));
+  }
+
   get sessionAttached(): boolean {
     // A resumed session can be read before its conversation subscription
     // finishes. Retry stays available until both steps succeed.
-    return !!this.sessionId && this.sessionReadable && !!this.sessionAttachment;
+    return !this.processExited && !!this.sessionId && this.sessionReadable && !!this.sessionAttachment;
   }
 
   get attachedNewSessionId(): string | null {
@@ -842,6 +850,7 @@ export class ZCodeClient {
     logInfo("Starting app-server", { cmd, args, cwd: workspacePath, appVersion: env.ZCODE_APP_VERSION ?? null });
 
     this.startupError = null;
+    this.processExited = false;
     this.serverReady = false;
     this.stderrLines = [];
     this.spawnedAt = Date.now();
@@ -866,6 +875,7 @@ export class ZCodeClient {
     });
     proc.on("exit", (code, signal) => {
       logWarn("app-server exited", { code, signal });
+      this.processExited = true;
       this.opts.onEvent({
         type: "status",
         data: { status: "exited", code, signal },
@@ -883,6 +893,16 @@ export class ZCodeClient {
         );
         return;
       }
+      this.sessionReadable = false;
+      this.sessionAttachment = undefined;
+      this.releaseStopWait();
+      this.resetResyncRetry();
+      if (this.quotaTimer) {
+        clearInterval(this.quotaTimer);
+        this.quotaTimer = null;
+      }
+      this.snapshotWaitReject?.(new Error("ZCode process exited"));
+      this.denyPendingInteractions("ZCode process exited");
       this.failPending(new Error("ZCode process exited"));
     });
 
@@ -1384,8 +1404,27 @@ export class ZCodeClient {
       if (!this.historyDelivered(this.sessionId)) this.publishTranscript();
       this.publishQueue();
       this.publishGoal();
+      this.publishActivity();
       this.publishProjectionStatus(true);
     }
+    this.replayPendingInteractions();
+  }
+
+  replayLiveState(): void {
+    if (!this.acceptLive || this.disposed || this.processExited) return;
+    if (this.replica?.seq !== null && this.replica?.topic === `conversation/${this.sessionId}`) {
+      this.reconcileProjectionActivity();
+      this.conversationViewKey = "";
+      this.goalViewKey = "";
+      this.publishedActivity = undefined;
+      this.projectionStatusKey = "";
+      this.publishConversation();
+      this.publishQueue();
+      this.publishGoal();
+      this.publishActivity();
+      this.publishProjectionStatus(true);
+    }
+    this.publishUsage();
     this.replayPendingInteractions();
   }
 
@@ -2006,6 +2045,7 @@ export class ZCodeClient {
               status: step.status,
               inputText: step.inputText,
               outputText: step.outputText,
+              ...(step.fileChange ? { fileChange: step.fileChange } : {}),
             });
           }
         });
@@ -2023,6 +2063,7 @@ export class ZCodeClient {
           status: tool.status,
           inputText: tool.inputText,
           outputText: tool.outputText,
+          ...(tool.fileChange ? { fileChange: tool.fileChange } : {}),
         });
       });
       state.tools = [...toolsById.values()];
@@ -2133,6 +2174,7 @@ export class ZCodeClient {
           status?: string;
           input?: unknown;
           output?: unknown;
+          metadata?: unknown;
           error?: string;
         };
       }>;
@@ -2211,7 +2253,8 @@ export class ZCodeClient {
           fileChange: parseFileChange(
             toolName,
             part.state?.input,
-            part.state?.output
+            part.state?.output,
+            part.state?.metadata
           ) ?? undefined,
         };
         tools.push(tool);
@@ -2348,6 +2391,7 @@ export class ZCodeClient {
     // A goal often arrives on the same frame as the new user row. Publish it
     // before the structural transcript path returns.
     this.publishGoal();
+    this.publishActivity();
     // The completion sentence is stored on the turn when the check finishes.
     // That write is not a new question, so without a redraw it waits for the
     // next send. A restored session already shows it, because loading reads
@@ -2400,6 +2444,11 @@ export class ZCodeClient {
     }
     for (const row of replica.rows) {
       const old = previous.find(item => item.rowId === row.rowId);
+      // A projected tool result can carry richer metadata than tool.updated.
+      if (row.kind === "toolCall" && (row.output !== old?.output || row.display !== old?.display)) {
+        const tool = normalizeToolRow({ ...row });
+        if (tool.fileChange?.diffPreview !== undefined) this.emitToolCall(tool);
+      }
       if ((row.kind === "assistantText" || row.kind === "reasoning") &&
           (row.text !== old?.text || row.state !== old?.state)) {
         this.opts.onEvent({
@@ -2597,7 +2646,7 @@ export class ZCodeClient {
         const subagents = row.toolCallId ? subagentsByToolCall.get(row.toolCallId) : undefined;
         const tool = { toolCallId: row.toolCallId, toolName: row.toolName ?? "Tool",
           status: mapToolStatus(row.status ?? "running"), inputText, outputText: row.output?.text,
-          fileChange: parseFileChange(row.toolName ?? "", row.input) ?? undefined,
+          fileChange: parseFileChange(row.toolName ?? "", row.input ?? row.inputText, row.output, row.display) ?? undefined,
           ...(subagents?.length ? { subagents } : {}) };
         items.push({ id, role: "assistant", text: "", ...timing,
           running: active === false ? false : header ? header.state === "running" : tool.status === "running",
@@ -2679,6 +2728,28 @@ export class ZCodeClient {
     this.opts.onEvent({ type: "goal_state", data: { sessionId: this.sessionId, goal } });
   }
 
+  conversationActivity(): ConversationReplica["activity"] | undefined {
+    return this.replica?.topic === `conversation/${this.sessionId}` ? this.replica.activity : undefined;
+  }
+
+  private publishActivity(): void {
+    const activity = this.conversationActivity();
+    if (!activity || activity === this.publishedActivity) return;
+    this.publishedActivity = activity;
+    this.opts.onEvent({ type: "conversation_activity", data: { sessionId: this.sessionId, activity } });
+  }
+
+  async stopBackgroundActivity(workId: string): Promise<void> {
+    const isCurrent = this.sessionScope();
+    const work = this.conversationActivity()?.running.find(item => item.workId === workId);
+    if (!work?.cancellable) return;
+    const reply = await this.v4Cas("cancelBackgroundWork", { workId });
+    if (!isCurrent()) return;
+    if (backgroundWorkAlreadyEnded(reply) && this.conversationActivity()?.running.some(item => item.workId === workId)) {
+      void this.resyncConversation(true);
+    }
+  }
+
   private resetResyncRetry(): void {
     if (this.resyncRetryTimer) clearTimeout(this.resyncRetryTimer);
     this.resyncRetryTimer = null;
@@ -2700,6 +2771,7 @@ export class ZCodeClient {
     const wait = this.expectSnapshot();
     void wait.catch(() => undefined);
     try {
+      this.wireDecoder.reset();
       await this.sendRequest("v4/conversation/resync", {
         topic: replica.topic, subscriptionId: replica.subscriptionId, connectionId: "zcode-vscode",
         base: replica.seq === null ? null : { logEpoch: replica.logEpoch, seq: replica.seq }, forceSnapshot: true,
@@ -2788,6 +2860,7 @@ export class ZCodeClient {
     this.conversationViewKey = "";
     this.queueViewKey = "";
     this.goalViewKey = "";
+    this.publishedActivity = undefined;
     this.projectionStatusKey = "";
     this.lastLogEpoch = "";
     this.conversationRevision = null;
@@ -3694,7 +3767,8 @@ export class ZCodeClient {
     if (
       result.status &&
       result.status !== "accepted" &&
-      result.status !== "duplicate"
+      result.status !== "duplicate" &&
+      !(type === "cancelBackgroundWork" && backgroundWorkAlreadyEnded(result))
     ) {
       throw new Error(result.message || result.reasonCode || result.status);
     }
@@ -4486,6 +4560,7 @@ export class ZCodeClient {
       status: tool.status,
       inputText: tool.inputText || state.tools[index]?.inputText,
       outputText: tool.outputText || state.tools[index]?.outputText,
+      ...((tool.fileChange ?? state.tools[index]?.fileChange) ? { fileChange: tool.fileChange ?? state.tools[index]?.fileChange } : {}),
     };
     if (index < 0) state.tools.push(next);
     else state.tools[index] = next;
@@ -5055,6 +5130,11 @@ function stringifyMaybe(v: unknown): string {
   }
 }
 
+function backgroundWorkAlreadyEnded(result: { status?: string; reasonCode?: string }): boolean {
+  return result.status === "noop" ||
+    result.reasonCode === "fault.command.backgroundWorkCancelRejected.not_running";
+}
+
 function mapToolStatus(status?: string): string {
   switch (status) {
     case "success":
@@ -5133,6 +5213,7 @@ function normalizeToolRow(row: ZCodeRow): {
     input?: unknown;
     outputText?: string;
     output?: unknown;
+    display?: unknown;
     error?: { message?: string } | string;
   };
   const errorText =
@@ -5140,6 +5221,9 @@ function normalizeToolRow(row: ZCodeRow): {
       ? toolRow.error
       : toolRow.error?.message ?? "";
   const toolName = toolRow.toolName ?? "tool";
+  const outputObjText = toolRow.output && typeof toolRow.output === "object"
+    ? (toolRow.output as { text?: unknown }).text
+    : undefined;
   return {
     toolCallId: toolRow.toolCallId,
     rowId: row.rowId,
@@ -5147,11 +5231,11 @@ function normalizeToolRow(row: ZCodeRow): {
     status: mapToolStatus(toolRow.status),
     inputText: toolRow.inputText || stringifyMaybe(toolRow.input),
     outputText:
-      stringifyMaybe(toolRow.output) ||
+      (typeof outputObjText === "string" ? outputObjText : stringifyMaybe(toolRow.output)) ||
       toolRow.outputText ||
       errorText,
     fileChange:
-      parseFileChange(toolName, toolRow.input, toolRow.output) ?? undefined,
+      parseFileChange(toolName, toolRow.input ?? toolRow.inputText, toolRow.output, toolRow.display) ?? undefined,
   };
 }
 
@@ -5170,6 +5254,7 @@ function normalizeToolUpdated(raw: unknown): {
     toolName?: string;
     input?: unknown;
     result?: unknown;
+    display?: unknown;
     error?: { message?: string; detail?: string } | string;
     stdoutTail?: string;
     stderrTail?: string;
@@ -5197,7 +5282,7 @@ function normalizeToolUpdated(raw: unknown): {
     inputText: stringifyMaybe(p.input),
     outputText,
     fileChange:
-      parseFileChange(p.toolName || "", p.input, p.result) ?? undefined,
+      parseFileChange(p.toolName || "", p.input, p.result, p.display) ?? undefined,
   };
 }
 

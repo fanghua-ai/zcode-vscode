@@ -2111,6 +2111,154 @@ async function attachRunningProjection(state: Internals): Promise<void> {
   await state.subscribeConversation();
 }
 
+test("projected file diffs reach both the live tool and restored history", async t => {
+  const { client, state, events } = fixture();
+  t.after(() => client.dispose());
+  await attachRunningProjection(state);
+  const row = { rowId: 4, kind: "toolCall", turnId: "turn", toolCallId: "file-tool", toolName: "Edit", status: "success",
+    output: { text: "Edited file", display: { kind: "file_diff", filePath: "src/example.ts", additions: 7, deletions: 2,
+      structuredPatch: [{ oldStart: 3, oldLines: 1, newStart: 3, newLines: 1, lines: ["-old", "+new"] }] } },
+  };
+  state.handleConversationFrame({
+    topic: "conversation/A", subscriptionId: "stop-sub", fromSeq: 1, toSeq: 2,
+    payload: { kind: "deltas", deltas: [{ op: "row.appended", row }] },
+  });
+  const live = events.filter(event => event.type === "tool_call").at(-1)?.data as { outputText?: string; fileChange?: { added?: number; removed?: number } };
+  assert.equal(live?.outputText, "Edited file");
+  assert.equal(live?.fileChange?.added, 7);
+  assert.equal(live.fileChange?.removed, 2);
+  const history = await client.loadHistory();
+  const restored = history.items.flatMap(item => item.tools).find(tool => tool.toolCallId === "file-tool");
+  assert.deepEqual(restored?.fileChange, live.fileChange);
+});
+
+for (const reply of [
+  { status: "noop" },
+  { status: "failed", reasonCode: "fault.command.backgroundWorkCancelRejected.not_running" },
+]) {
+  test(`background cancellation refreshes the list after a task finishes first (${reply.reasonCode ?? reply.status})`, async t => {
+    const { client, state } = fixture();
+    t.after(() => client.dispose());
+    await attachRunningProjection(state);
+    const running = { workId: "work", title: "Local preview", status: "running", cancellable: true };
+    state.handleConversationFrame({
+      topic: "conversation/A", subscriptionId: "stop-sub", fromSeq: 1, toSeq: 2,
+      payload: { kind: "deltas", deltas: [{ op: "state.updated", patch: { backgroundWorks: [running] } }] },
+    });
+    const requests: string[] = [];
+    state.sendRequest = async (method, params) => {
+      requests.push(method);
+      if (method === "v4/command") {
+        assert.deepEqual((params as { payload: unknown }).payload, { workId: "work" });
+        return reply;
+      }
+      if (method === "v4/conversation/resync") state.handleConversationFrame(projectionSnapshot(3, "running"));
+      return {};
+    };
+    await client.stopBackgroundActivity("work");
+    assert.deepEqual(requests, ["v4/command", "v4/conversation/resync"]);
+    assert.deepEqual(client.conversationActivity()?.running, []);
+    await client.stopBackgroundActivity("work");
+    assert.equal(requests.length, 2, "an ended task should not be cancelled again");
+  });
+}
+
+test("background cancellation still reports a real backend denial", async t => {
+  const { client, state } = fixture();
+  t.after(() => client.dispose());
+  await attachRunningProjection(state);
+  state.handleConversationFrame({
+    topic: "conversation/A", subscriptionId: "stop-sub", fromSeq: 1, toSeq: 2,
+    payload: { kind: "deltas", deltas: [{ op: "state.updated", patch: { backgroundWorks: [
+      { workId: "work", title: "Local preview", status: "running", cancellable: true },
+    ] } }] },
+  });
+  state.sendRequest = async () => ({ status: "failed", reasonCode: "fault.command.backgroundWorkCancelRejected.cancel_not_supported" });
+  await assert.rejects(client.stopBackgroundActivity("work"), /cancel_not_supported/);
+  assert.equal(client.conversationActivity()?.running.length, 1);
+});
+
+test("stopBackgroundActivity schedules a follow-up resync when another resync is already in flight", async t => {
+  const { client, state } = fixture();
+  t.after(() => client.dispose());
+  await attachRunningProjection(state);
+  const running = { workId: "work", title: "Local preview", status: "running", cancellable: true };
+  state.handleConversationFrame({
+    topic: "conversation/A", subscriptionId: "stop-sub", fromSeq: 1, toSeq: 2,
+    payload: { kind: "deltas", deltas: [{ op: "state.updated", patch: { backgroundWorks: [running] } }] },
+  });
+  let resyncCalls = 0;
+  let releaseFirstResync!: () => void;
+  const firstResyncGate = new Promise<void>(resolve => { releaseFirstResync = resolve; });
+  state.sendRequest = async (method) => {
+    if (method === "v4/conversation/resync") {
+      resyncCalls++;
+      if (resyncCalls === 1) {
+        await firstResyncGate;
+        state.handleConversationFrame({
+          topic: "conversation/A", subscriptionId: "stop-sub", fromSeq: 0, toSeq: 3,
+          payload: { kind: "snapshot", snapshot: { logEpoch: "epoch", seq: 3, backgroundWorks: [running], control: { phase: "running" }, rows: { window: [] } } },
+        });
+      } else {
+        state.handleConversationFrame(projectionSnapshot(4, "running"));
+      }
+      return {};
+    }
+    if (method === "v4/command") return { status: "noop" };
+    return {};
+  };
+  const first = (state as unknown as { resyncConversation: () => Promise<void> }).resyncConversation();
+  await new Promise(resolve => setImmediate(resolve));
+  await client.stopBackgroundActivity("work");
+  releaseFirstResync();
+  await first;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(resyncCalls, 2);
+  assert.deepEqual(client.conversationActivity()?.running, []);
+});
+
+test("replayLiveState re-emits pending interactions and live state when already live", async t => {
+  const { client, state, events } = fixture();
+  t.after(() => client.dispose());
+  await attachRunningProjection(state);
+  state.handleConversationFrame({
+    topic: "conversation/A", subscriptionId: "stop-sub", fromSeq: 1, toSeq: 2,
+    payload: { kind: "deltas", deltas: [{ op: "state.updated", patch: {
+      goal: { objective: "Keep goal", status: "active", iteration: 1, timeUsedSeconds: 5, verifications: [] },
+    } }] },
+  });
+  (state as unknown as { pendingPermissions: Map<string, unknown> }).pendingPermissions.set("perm-1", {
+    rpcIds: [1], requestId: "perm-1", sessionId: "A", toolName: "Bash", options: [{ optionId: "allow", kind: "allow_once", name: "Allow" }],
+  });
+  events.length = 0;
+  client.endViewChange();
+  assert.equal(events.length, 0, "endViewChange no-ops when already live");
+  client.replayLiveState();
+  assert.ok(events.some(event => event.type === "permission_request"));
+  assert.ok(events.some(event => event.type === "goal_state"));
+  assert.ok(events.some(event => event.type === "status"));
+  assert.ok(events.some(event => event.type === "context_usage"));
+});
+
+test("process exit clears session attachment and rejects pending snapshot waits", async t => {
+  const { client, state } = fixture();
+  t.after(() => client.dispose());
+  await attachRunningProjection(state);
+  (state as unknown as { sessionAttachment: string | null }).sessionAttachment = "resumed";
+  (state as unknown as { sessionReadable: boolean }).sessionReadable = true;
+  (state as unknown as { serverReady: boolean }).serverReady = true;
+  assert.equal(client.sessionAttached, true);
+  assert.equal(client.isAlive, true);
+  const wait = (state as unknown as { expectSnapshot: () => Promise<void> }).expectSnapshot();
+  (state as unknown as { processExited: boolean }).processExited = true;
+  (state as unknown as { sessionReadable: boolean }).sessionReadable = false;
+  (state as unknown as { sessionAttachment: string | null }).sessionAttachment = null;
+  (state as unknown as { snapshotWaitReject: ((error: Error) => void) | null }).snapshotWaitReject?.(new Error("ZCode process exited"));
+  await assert.rejects(wait, /ZCode process exited/);
+  assert.equal(client.isAlive, false);
+  assert.equal(client.sessionAttached, false);
+});
+
 test("stop aborts the foreground turn and waits for the projection to interrupt", async () => {
   const { client, state, events } = fixture();
   await attachRunningProjection(state);

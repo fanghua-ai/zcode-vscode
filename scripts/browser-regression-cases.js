@@ -9,6 +9,170 @@
  let gen=100;const reset=(sessionId='A')=>{emit({type:'view_reset',clear:true,viewGen:++gen});emit({type:'session_ready',sessionId,viewGen:gen,title:'自定义会话头发发布'});emit({type:'history',sessionId,viewGen:gen,items:[]});emit({type:'stream_release'});document.getElementById('input').value='';document.getElementById('input').dispatchEvent(new Event('input'));document.querySelectorAll('#attachments .ctx-chip button, #selected-skills button').forEach(button=>button.click());document.getElementById('active-command')?.click();window.sent.length=0;};
  const input=document.getElementById('input');const sendBtn=document.getElementById('send-btn');const messages=document.getElementById('messages');const type=text=>{input.value=text;input.dispatchEvent(new Event('input'));};
 
+ await test('composer activity restores, expands, cancels and stays scoped to its chat',()=>{
+  reset('activity-chat');
+  const bar=document.getElementById('composer-activity');
+  const tasks=document.getElementById('activity-tasks');
+  const running=document.getElementById('activity-running');
+  const panel=document.getElementById('composer-activity-panel');
+  const activity={tasks:[{content:'Prepare',status:'completed'},{content:'<Verify>',status:'inProgress'}],
+    running:[{workId:'build',title:'Local preview',cancellable:true,startedAt:Date.now()-90000}]};
+  emit({type:'history',sessionId:'activity-chat',viewGen:gen,items:[],activity});
+  check(!bar.hidden&&panel.hidden&&tasks.querySelector('.activity-count').textContent==='1/2','activity summary did not restore');
+  tasks.click();
+  check(tasks.getAttribute('aria-expanded')==='true'&&panel.textContent.includes('<Verify>'),'task list did not expand or escape text');
+  running.click();
+  check(tasks.getAttribute('aria-expanded')==='false'&&panel.textContent.includes('Local preview')&&panel.querySelector('[data-started-at]').textContent,'running panel did not replace tasks');
+  const stop=panel.querySelector('[data-work-id="build"]');
+  stop.click();stop.click();
+  check(sent.filter(m=>m.type==='stopBackgroundActivity'&&m.sessionId==='activity-chat'&&m.workId==='build').length===1,'stop was duplicated or lost its owner');
+  emit({type:'background_activity_stop_result',sessionId:'activity-chat',workId:'build',message:'Retry'});
+  check(!panel.querySelector('[data-work-id="build"]').disabled,'failed stop could not be retried');
+  panel.querySelector('[data-work-id="build"]').click();
+  emit({type:'background_activity_stop_result',sessionId:'activity-chat',workId:'build'});
+  check(panel.querySelector('[data-work-id="build"]').disabled,'accepted stop re-enabled button before task exited');
+  panel.querySelector('[data-work-id="build"]').focus();
+  messages.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+  check(panel.hidden&&document.activeElement!==running,'outside pointerdown stole focus back to capsule');
+  running.click();
+  emit({type:'conversation_activity',sessionId:'activity-chat',activity:{...activity,running:[]}});
+  check(running.hidden&&panel.hidden&&!tasks.hidden,'completed background work stayed visible');
+  tasks.click();
+  tasks.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  check(panel.hidden,'Escape did not close the activity details');
+  reset('another-chat');
+  emit({type:'conversation_activity',sessionId:'activity-chat',activity});
+  check(bar.hidden&&getComputedStyle(bar).display==='none','previous chat activity leaked or left empty space');
+ });
+
+ await test('completed tasks hide their capsule without hiding background activity',()=>{
+  const sessionId='activity-done';
+  const bar=document.getElementById('composer-activity');
+  const tasks=document.getElementById('activity-tasks');
+  const running=document.getElementById('activity-running');
+  const panel=document.getElementById('composer-activity-panel');
+  const work={workId:'background-task',title:'Preview',cancellable:true};
+  const completed={content:'Review',status:'completed'};
+  reset(sessionId);
+  emit({type:'history',sessionId,viewGen:gen,items:[],activity:{tasks:[completed],running:[]}});
+  check(bar.hidden&&tasks.hidden,'restored completed tasks are visible');
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[{...completed,status:'inProgress'}],running:[work]}});
+  tasks.focus();tasks.click();
+  check(!tasks.hidden&&!panel.hidden,'active list did not open');
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[completed],running:[work]}});
+  check(tasks.hidden&&panel.hidden&&!bar.hidden&&!running.hidden,'completion did not close only the task list');
+  check(document.activeElement===running,'keyboard focus was lost when the task capsule disappeared');
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[completed],running:[]}});
+  check(bar.hidden&&running.hidden,'zero background tasks left an empty row');
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[completed],running:[work]}});
+  check(!bar.hidden&&tasks.hidden&&!running.hidden&&panel.hidden,'new background work did not restore its capsule');
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[completed],running:[]}});
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[completed,{content:'Follow-up',status:'pending'}],running:[]}});
+  check(!tasks.hidden&&panel.hidden&&tasks.querySelector('.activity-count').textContent==='1/2','new pending work did not restore the capsule');
+  reset();
+ });
+
+ await test('centered activity clears the running spinner in normal and narrow layouts',async()=>{
+  const composer=document.getElementById('composer');
+  const bar=document.getElementById('composer-activity');
+  const tasks=document.getElementById('activity-tasks');
+  const panel=document.getElementById('composer-activity-panel');
+  try {
+   for(const [width,two] of [['',false],['',true],['130px',true]]){
+    composer.style.width=width;
+    reset('activity-layout');
+    const activity={tasks:[{content:'Verify placement',status:'inProgress'}],
+      running:two?[{workId:'layout-work',title:'Background test',cancellable:true}]:[]};
+    const items=[{id:'activity-layout-q',role:'user',text:'Check layout'},
+      {id:'activity-layout-a',role:'assistant',text:'Working…\n\n'.repeat(80),running:true}];
+    emit({type:'history',sessionId:'activity-layout',viewGen:gen,items,activity,activeSince:Date.now()});
+    await new Promise(resolve=>setTimeout(resolve,80));
+    const spinner=document.querySelector('#working-indicator svg').getBoundingClientRect();
+    const row=bar.getBoundingClientRect();
+    const capsules=[...bar.querySelectorAll(':scope > button:not([hidden])')].map(button=>button.getBoundingClientRect());
+    const left=Math.min(...capsules.map(box=>box.left)),right=Math.max(...capsules.map(box=>box.right));
+    check(Math.abs(left+right-row.left-row.right)<=2,'capsule group is not centered');
+    check(spinner.bottom<=row.top,'composer did not lift the spinner above the capsules');
+    tasks.click();
+    const popup=panel.getBoundingClientRect();
+    check(popup.left>=spinner.right&&popup.right<=row.right,'expanded task list covers the spinner gutter or overflows');
+   }
+  } finally {
+   composer.style.width='';
+   reset();
+  }
+ });
+
+ await test('the last copy and timestamp stay above the activity row',async()=>{
+  const sessionId='activity-footer';
+  reset(sessionId);
+  emit({type:'history',sessionId,viewGen:gen,items:[{id:'footer-q',role:'user',text:'Review'}]});
+  emit({type:'status',sessionId,status:'running'});
+  emit({type:'assistant_text_delta',partId:'footer-a',fullText:'A finished reply.\n\n'.repeat(80),streaming:false});
+  emit({type:'status',sessionId,status:'completedSuccess'});
+  await new Promise(resolve=>setTimeout(resolve,80));
+  document.getElementById('jump-latest').click();
+  const footer=messages.querySelector('.reply-meta');
+  const copy=footer.querySelector('.msg-copy'),time=footer.querySelector('.msg-time');
+  const activity={tasks:[{content:'Review later',status:'pending'}],running:[]};
+  emit({type:'conversation_activity',sessionId,activity});
+  await new Promise(resolve=>setTimeout(resolve,80));
+  const bar=document.getElementById('composer-activity');
+  const top=bar.getBoundingClientRect().top;
+  check(!bar.hidden&&!time.hidden&&copy.getBoundingClientRect().bottom<=top&&time.getBoundingClientRect().bottom<=top,
+    `activity overlaps footer (copy ${copy.getBoundingClientRect().bottom}, time ${time.getBoundingClientRect().bottom}, time hidden ${time.hidden}, top ${top}, remaining ${messages.scrollHeight-messages.scrollTop-messages.clientHeight}, hidden ${bar.hidden})`);
+  const withActivity=parseFloat(getComputedStyle(messages).paddingBottom);
+  emit({type:'conversation_activity',sessionId,activity:{tasks:[],running:[]}});
+  check(bar.hidden&&parseFloat(getComputedStyle(messages).paddingBottom)<withActivity,'empty activity reserved transcript space');
+  reset();
+ });
+
+ await test('queue, activity, pending shortcut and Escape close avoid overlap and occlusion',async()=>{
+  const composer=document.getElementById('composer');
+  const queueZone=document.getElementById('queue-zone');
+  const bar=document.getElementById('composer-activity');
+  const running=document.getElementById('activity-running');
+  const panel=document.getElementById('composer-activity-panel');
+  const pending=document.getElementById('pending-action');
+  try{
+   reset('queue-chrome');
+   emit({type:'history',sessionId:'queue-chrome',viewGen:gen,items:[
+    {id:'q-foot',role:'user',text:'Review'},
+    {id:'a-foot',role:'assistant',text:'A finished reply.\n\n'.repeat(60)},
+   ]});
+   emit({type:'queue_sync',sessionId:'queue-chrome',items:[{queueItemId:'q1',text:'Queued follow up'}]});
+   await new Promise(resolve=>setTimeout(resolve,80));
+   document.getElementById('jump-latest').click();
+   check(!queueZone.hidden&&messages.querySelector('.reply-meta .msg-copy').getBoundingClientRect().bottom<=queueZone.getBoundingClientRect().top,
+    'queued messages overlapped the last reply footer');
+
+   composer.style.width='200px';
+   reset('pending-chrome');
+   emit({type:'history',sessionId:'pending-chrome',viewGen:gen,items:[
+    {id:'p-q',role:'user',text:'Run check'},
+    {id:'p-a',role:'assistant',text:'Working...\n\n'.repeat(60),running:true},
+   ],activity:{tasks:[],running:[{workId:'bg-1',title:'Running task',cancellable:true}]},activeSince:Date.now()});
+   emit({type:'permission_request',sessionId:'pending-chrome',requestId:'perm-chrome',toolName:'Bash',options:[{optionId:'allow',kind:'allow_once',name:'Allow'}]});
+   await new Promise(resolve=>setTimeout(resolve,80));
+   check(!pending.hidden&&getComputedStyle(pending).zIndex==='4','pending shortcut missing or wrong z-index');
+   check(pending.getBoundingClientRect().bottom<=composer.getBoundingClientRect().top+1,'wrapped pending shortcut invaded composer or activity capsules');
+   pending.click();
+   await new Promise(resolve=>setTimeout(resolve,80));
+   const actions=document.querySelector('#perm-perm-chrome .perm-actions');
+   check(actions&&actions.getBoundingClientRect().bottom<=bar.getBoundingClientRect().top,'revealed permission actions overlapped activity capsules');
+
+   running.click();
+   check(!panel.hidden,'activity panel did not open');
+   input.focus();
+   check(!bar.contains(document.activeElement),'focus did not move to composer input');
+   window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+   check(panel.hidden&&document.activeElement===input,'global Escape did not close activity panel without stealing focus');
+  }finally{
+   composer.style.width='';
+   reset();
+  }
+ });
+
  await test('a blocked workspace path has its own recovery prompt and opens User Settings',()=>{
   reset('workspace-path-blocked');
   emit({type:'workspace_required',pathBlocked:true});
@@ -416,6 +580,57 @@
   emit({type:'ui_language',language:'zh-TW',setting:'zh-TW'});
   hover([...document.querySelectorAll('#question-rail-track .q-dot')][2]);
   check(time().textContent===expectWhen(10,13,at,'zh-TW')&&body().textContent===longQuestion,'traditional hover date wrong: '+preview.textContent);
+ });
+ await test('question hover preview stays above activity capsules and expanded panel without covering rail toggle',()=>{
+  const composer=document.getElementById('composer');
+  try{
+   composer.style.width='360px';
+   reset('rail-activity-layer');
+   const items=[];
+   for(let i=1;i<=15;i++){items.push({id:`layer-q${i}`,role:'user',text:`Layer preview question ${i}\nsecond line`,createdAt:Date.now()});items.push({id:`layer-a${i}`,role:'assistant',text:`Answer ${i}`});}
+   emit({type:'history',sessionId:'rail-activity-layer',viewGen:gen,items,activity:{tasks:[],running:[{workId:'bg-cover',title:'Background task',cancellable:true}]}});
+   const rail=document.getElementById('question-rail');
+   const toggle=document.getElementById('rail-toggle');
+   if(rail.hidden)toggle.click();
+   const preview=document.getElementById('question-preview');
+   const running=document.getElementById('activity-running');
+   const panel=document.getElementById('composer-activity-panel');
+   const railBox=rail.getBoundingClientRect();
+   const runningBox=running.getBoundingClientRect();
+   const targetX=(runningBox.left+runningBox.right)/2;
+   const dots=[...document.querySelectorAll('#question-rail-track .q-dot')];
+   const centerDot=dots.reduce((best,dot)=>{
+    const box=dot.getBoundingClientRect();
+    const bestBox=best.getBoundingClientRect();
+    return Math.abs(box.left+box.width/2-targetX)<Math.abs(bestBox.left+bestBox.width/2-targetX)?dot:best;
+   });
+   centerDot.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+   check(!preview.hidden&&getComputedStyle(preview).pointerEvents==='none','question preview missing or blocks pointer events');
+   const previewBox=preview.getBoundingClientRect();
+   check(Math.abs(railBox.top-previewBox.bottom-4)<=1.5,'question preview vertical gap changed');
+   check(previewBox.left>=railBox.left-1&&previewBox.right<=railBox.right+1,'question preview overflowed question rail bounds');
+   const ixLeft=Math.max(previewBox.left,runningBox.left),ixRight=Math.min(previewBox.right,runningBox.right);
+   const ixTop=Math.max(previewBox.top,runningBox.top),ixBottom=Math.min(previewBox.bottom,runningBox.bottom);
+   check(ixRight>ixLeft&&ixBottom>ixTop,'test fixture preview and running capsule did not overlap');
+   try{
+    preview.style.pointerEvents='auto';
+    const hitCapsule=document.elementFromPoint((ixLeft+ixRight)/2,(ixTop+ixBottom)/2);
+    check(preview.contains(hitCapsule),'activity capsule covered question preview');
+    running.click();
+    check(!panel.hidden,'activity panel did not open');
+    const hitExpanded=document.elementFromPoint((ixLeft+ixRight)/2,(ixTop+ixBottom)/2);
+    check(preview.contains(hitExpanded),'expanded activity panel covered question preview');
+   }finally{
+    preview.style.pointerEvents='';
+   }
+   const toggleBox=toggle.getBoundingClientRect();
+   check(toggle.contains(document.elementFromPoint(toggleBox.left+toggleBox.width/2,toggleBox.top+toggleBox.height/2)),'rail toggle was covered');
+   toggle.click();
+   check(rail.hidden&&preview.hidden,'closing question rail left preview visible');
+  }finally{
+   composer.style.width='';
+   reset();
+  }
  });
  await test('every question navigation marker is numbered',()=>{
   reset('stars');
@@ -1463,7 +1678,7 @@ $\htmlStyle{position:fixed}{denied}$`;
  await test('retry after switch uses the current session prompt',()=>{reset('A');type('QUESTION_FROM_A');sendBtn.click();reset('B');emit({type:'history',sessionId:'B',viewGen:gen,items:[{id:'user-B',role:'user',text:'QUESTION_FROM_B',tools:[]}]});emit({type:'session_error',message:'Model failed in B'});messages.querySelector('.err-actions [data-act="retryLast"]').click();check(sent.some(m=>m.type==='retryLast'&&m.sessionId==='B'&&m.text==='QUESTION_FROM_B'),'Retry lost the current session owner '+JSON.stringify(sent.filter(m=>m.type==='retryLast')));});
  await test('empty new session cannot retry an old session question',()=>{reset('A');type('OLD_PRIVATE_QUESTION_A');sendBtn.click();reset('B');emit({type:'session_error',message:'B failed before a question'});messages.querySelector('.err-actions [data-act="retryLast"]')?.click();check(!sent.some(m=>m.type==='retryLast'&&m.text==='OLD_PRIVATE_QUESTION_A'),'old question sent into empty B');});
  await test('a detached retry action cannot send after its session changes',()=>{reset('A');type('STALE_RETRY_QUESTION_A');sendBtn.click();emit({type:'status',sessionId:'A',status:'error',message:'Retry this failure'});const button=messages.querySelector('.message.error .err-actions [data-act="retryLast"]');check(button,'retry action was not created');reset('B');button.click();check(!sent.some(m=>m.type==='retryLast'),'stale error action sent into the new session');});
- await test('still queued message survives an authoritative history redraw',()=>{reset('A');emit({type:'status',sessionId:'A',status:'running'});type('STILL_QUEUED_PENDING_SERVER');sendBtn.click();const pending=sent.find(m=>m.type==='insert');check(!!pending,'queue was not sent');emit({type:'history',sessionId:'A',viewGen:gen,activeSince:Date.now(),items:[{id:'user-original',role:'user',text:'Original active question',tools:[]},{id:'reasoning-original',role:'assistant',text:'',running:true,steps:[{kind:'reasoning',partId:'original-r',text:'Still generating'}]}]});check(!!messages.querySelector(`.queued[data-queue-id="${pending.queueItemId}"]`),'history redraw erased still pending queue card');});
+ await test('still queued message survives an authoritative history redraw',()=>{reset('A');emit({type:'status',sessionId:'A',status:'running'});type('STILL_QUEUED_PENDING_SERVER');sendBtn.click();const pending=sent.find(m=>m.type==='insert');check(!!pending,'queue was not sent');emit({type:'history',sessionId:'A',viewGen:gen,activeSince:Date.now(),items:[{id:'user-original',role:'user',text:'Original active question',tools:[]},{id:'reasoning-original',role:'assistant',text:'',running:true,steps:[{kind:'reasoning',partId:'original-r',text:'Still generating'}]}]});check(!!document.querySelector(`#queue-zone .queued[data-queue-id="${pending.queueItemId}"]`)&&!messages.querySelector(`.queued[data-queue-id="${pending.queueItemId}"]`),'history redraw erased or misplaced still pending queue card');});
  await test('server queue restoration, ID mapping, cancellation and promotion',()=>{reset('A');emit({type:'history',sessionId:'A',viewGen:gen,items:[],queue:[{queueItemId:'server-queue',sourceCommandId:'original-command',text:'RESTORED_PENDING'}]});const card=document.querySelector('#queue-zone .queued');check(card?.dataset.queueId==='server-queue','restored queue ID missing');card.querySelector('[data-qact="edit"]').click();card.querySelector('textarea').value='EDITED_PENDING';card.querySelector('[data-qact="save"]').click();check(sent.some(m=>m.type==='queueEdit'&&m.queueItemId==='server-queue'),'queue edit did not use server ID');const edit=sent.filter(m=>m.type==='queueEdit').at(-1);emit({type:'queue_edit_result',sessionId:'A',queueItemId:'server-queue',requestId:edit.requestId,ok:true});emit({type:'queue_sync',sessionId:'A',items:[{queueItemId:'server-queue',sourceCommandId:'original-command',text:'EDITED_PENDING'}]});emit({type:'history',sessionId:'A',viewGen:gen,items:[{id:'promoted',role:'user',sourceCommandId:'original-command',text:'EDITED_PENDING',tools:[]}],queue:[]});check(!document.querySelector('#queue-zone .queued'),'promoted queue duplicated');check([...messages.querySelectorAll('.message.user')].length===1,'promoted user message duplicated');reset('B');emit({type:'queue_sync',sessionId:'A',items:[{queueItemId:'old',text:'SHOULD_NOT_RENDER'}]});check(!messages.textContent.includes('SHOULD_NOT_RENDER'),'foreign queue rendered');});
  await test('stop waits for acknowledgement and restores generating on failure',()=>{reset();emit({type:'status',sessionId:'A',status:'running'});document.getElementById('stop-btn').click();check(!document.getElementById('stop-btn').hidden,'stop request prematurely marked completion');emit({type:'status',sessionId:'A',status:'stopping'});const label=document.getElementById('conn-label');check(label.dataset.i18nKey==='正在停止'&&!/[.…]$/.test(label.textContent),'pending stop label missing or punctuated');emit({type:'status',sessionId:'A',status:'running'});check(!document.getElementById('stop-btn').hidden&&!document.getElementById('stop-btn').disabled,'failed stop lost stop button');emit({type:'status',sessionId:'A',status:'completedInterrupted'});check(!sendBtn.classList.contains('stop'),'acknowledged stop did not complete');});
  await test('rejected queued input restores draft without stopping active generation',()=>{reset();emit({type:'status',sessionId:'A',status:'running'});type('REJECTED_QUEUED_DRAFT');sendBtn.click();const commandId=sent.find(m=>m.type==='insert').queueItemId;emit({type:'queue_rejected',commandId,message:'Rejected'});check(!document.querySelector('#queue-zone .queued'),'rejected card remains');check(input.value==='REJECTED_QUEUED_DRAFT','rejected draft lost');check(document.querySelector('.status-dot').classList.contains('busy'),'queue rejection stopped generation');});
@@ -2678,6 +2893,30 @@ $\htmlStyle{position:fixed}{denied}$`;
     check(glass.checked && (getComputedStyle(document.querySelector('.composer-card')).backdropFilter||'').includes('blur'), 'saved glass did not return');
   } finally { document.body.style.width = before; }
  });
+ await test('short viewport keeps open settings menu above the composer',()=>{
+  reset('short-settings');
+  const beforeHeight=document.body.style.height;
+  const settingsBtn=document.getElementById('btn-settings');
+  const settings=document.getElementById('settings-menu');
+  const composer=document.getElementById('composer');
+  try{
+   document.body.style.height='420px';
+   if(settings.hidden)settingsBtn.click();
+   check(!settings.hidden,'settings menu did not open');
+   const sBox=settings.getBoundingClientRect();
+   const cBox=composer.getBoundingClientRect();
+   const ixLeft=Math.max(sBox.left,cBox.left),ixRight=Math.min(sBox.right,cBox.right);
+   const ixTop=Math.max(sBox.top,cBox.top),ixBottom=Math.min(sBox.bottom,cBox.bottom);
+   check(ixRight>ixLeft&&ixBottom>ixTop,'short viewport fixture settings menu did not overlap composer');
+   const hit=document.elementFromPoint((ixLeft+ixRight)/2,(ixTop+ixBottom)/2);
+   check(settings.contains(hit),'composer covered settings menu in short viewport');
+   settingsBtn.click();
+   check(settings.hidden,'settings menu did not close');
+  }finally{
+   if(!settings.hidden)settingsBtn.click();
+   document.body.style.height=beforeHeight;
+  }
+ });
  await test('selecting @ file then immediately sending includes reference without a host acknowledgement',async()=>{
   reset(); input.focus(); type('Explain @main'); input.setSelectionRange(input.value.length,input.value.length); input.dispatchEvent(new Event('input'));
   await new Promise(r=>setTimeout(r,150)); const request=[...sent].reverse().find(item=>item.type==='searchWorkspaceFiles'); check(request,'missing search');
@@ -2749,6 +2988,28 @@ $\htmlStyle{position:fixed}{denied}$`;
   }
  });
 
+ await test('file tools show authoritative diff counts and preserve their patch through late updates',()=>{
+  reset();emit({type:'history',sessionId:'A',items:[{id:'diff-q',role:'user',text:'Edit file'}]});
+  const edit={type:'tool_call',toolCallId:'edit-native',toolName:'Edit'};
+  const fallback={kind:'edit',path:'a.ts',before:'old',after:'new',added:1,removed:1};
+  emit({...edit,status:'running',fileChange:fallback});
+  const card=document.getElementById('tool-edit-native');
+  check(!card.querySelector('.tool-file-stat'),'running edit shows unconfirmed counts');
+  emit({...edit,status:'completed',fileChange:{kind:'edit',path:'/workspace/a.ts',added:8,removed:2,
+    diffPreview:'@@ -1,1 +1,1 @@\n-old\n+<code>new</code>',diffTruncated:true}});
+  const head=card.querySelector('.tool-head');
+  check(head.querySelector('.git-add').textContent==='+8'&&head.querySelector('.git-del').textContent==='-2','header ignored native counts');
+  head.click();
+  check(card.querySelector('.tool-diff').textContent.includes('<code>new</code>')&&!card.querySelector('.tool-diff code'),'patch preview is missing or treated as markup');
+  emit({...edit,status:'completed',fileChange:fallback});
+  check(!card.classList.contains('collapsed')&&head.querySelector('.git-add').textContent==='+8','late fallback replaced the authoritative patch');
+  card.querySelector('[data-diff]').click();
+  check(sent.filter(m=>m.type==='openDiff'&&m.fileChange.path==='/workspace/a.ts').length===1,'diff action was absent or duplicated');
+  emit({type:'tool_call',toolCallId:'diff-bash',toolName:'Bash',status:'completed',inputText:'{"command":"git diff"}',outputText:'+output'});
+  const bash=document.getElementById('tool-diff-bash');
+  check(!bash.querySelector('.tool-file-stat')&&bash.querySelector('.tool-io.out').textContent.includes('+output'),'Bash output was mistaken for edit stats');
+ });
+
  await test('only completed edits contribute local file changes',()=>{
   reset();emit({type:'history',sessionId:'A',items:[{id:'edit-q',role:'user',text:'Edit file'}]});
   const edit={type:'tool_call',toolCallId:'failed-edit',toolName:'Edit',inputText:JSON.stringify({file_path:'/workspace/a.ts',old_string:'old',new_string:'new'}),fileChange:{path:'/workspace/a.ts',before:'old',after:'new',added:1,removed:1,kind:'edit'}};
@@ -2757,6 +3018,23 @@ $\htmlStyle{position:fixed}{denied}$`;
   emit({...edit,toolCallId:'good-edit',status:'running'});
   emit({type:'tool_call',toolCallId:'good-edit',status:'completed',outputText:'success'});check(messages.querySelector('.git-changes'),'completed edit omitted when result omitted input');
  });
+ await test('the local Git summary counts each edit once and yields to the server net diff',()=>{
+  reset();
+  emit({type:'history',sessionId:'A',items:[{id:'git-multi',role:'user',text:'Edit the same file twice'}]});
+  const edit=(id,before,after,path='sample.txt')=>emit({type:'tool_call',toolCallId:id,toolName:'Edit',status:'completed',
+    fileChange:{kind:'edit',path,before,after,added:1,removed:1}});
+  const stats=()=>messages.querySelector('.git-head .git-stat')?.textContent.trim();
+  edit('first','a','b');
+  edit('second','c','d','./sample.txt');
+  edit('second','c','d');
+  check(messages.querySelectorAll('.git-changes').length===1&&stats()==='+2 -2','same-file edits took the last result or counted a repeated result twice');
+  messages.querySelector('.git-head').click();
+  check(messages.querySelectorAll('.git-file').length===1&&!messages.querySelector('[data-git-review]'),'separate snippets offered a fabricated combined diff');
+  emit({type:'conversation_sync',sessionId:'A',editable:null,turns:[{turnId:'git-multi-turn',userText:'Edit the same file twice',
+    fileChanges:{target:{rowId:2,entityId:'git-target'},summary:{files:1,additions:1,deletions:0},canRewind:true}}]});
+  check(!messages.querySelector('.git-changes[data-local="1"]')&&stats()==='+1 -0','server summary did not replace the provisional tally');
+ });
+
  await test('Git files follow target changes and ignore earlier asynchronous responses',()=>{
   reset();emit({type:'history',sessionId:'A',items:[{id:'git-q',role:'user',text:'Change files'}]});
   const turn={turnId:'git-request-turn',userText:'Change files',fileChanges:{target:{rowId:2,entityId:'target-old'},summary:{files:1,additions:1,deletions:0},canRewind:true}};
@@ -3521,6 +3799,119 @@ await test('reply selections survive VS Code clipboard command focus recovery',(
   const after=current().getBoundingClientRect().top;
   check(!messages.querySelector('.work-fold.open'),'completed work did not collapse');
   check(Math.abs(after-before)<=1,`question moved from ${before} to ${after}`);
+ });
+ await test('unmatched @ mentions allow Enter send and avoid empty-state flicker during search',async()=>{
+  reset('mention-enter');
+  input.focus();
+  type('Explain @MissingToken');
+  input.setSelectionRange(input.value.length,input.value.length);
+  input.dispatchEvent(new Event('input'));
+  const popup=document.getElementById('file-mentions');
+  check(!popup.hidden&&popup.textContent.includes('正在搜索文件')&&!popup.textContent.includes('没有匹配的文件或会话'),
+   'loading mention popup showed contradictory empty state');
+  await new Promise(resolve=>setTimeout(resolve,150));
+  const search=[...sent].reverse().find(item=>item.type==='searchWorkspaceFiles');
+  check(search,'mention search did not fire');
+  emit({type:'workspace_files',requestId:search.requestId,sessionId:search.sessionId,files:[]});
+  check(!popup.hidden&&popup.textContent.includes('没有匹配的文件或会话'),'empty mention state missing');
+  input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  check(popup.hidden,'unmatched mention stayed open on Enter');
+  check(sent.some(item=>item.type==='send'&&item.text==='Explain @MissingToken'),'Enter did not submit prompt with unmatched @ token');
+ });
+ await test('queue_rejected cleans up queued zone and immediate bubble meta/rail',()=>{
+  reset('reject-cleanup');
+  emit({type:'status',sessionId:'reject-cleanup',status:'running'});
+  type('Queued message');
+  sendBtn.click();
+  const queueZone=document.getElementById('queue-zone');
+  const queuedCmd=sent.find(item=>item.type==='insert');
+  check(!queueZone.hidden,'queue zone did not appear');
+  emit({type:'queue_rejected',sessionId:'reject-cleanup',commandId:queuedCmd.queueItemId,message:'Rejected'});
+  check(queueZone.hidden&&!queueZone.querySelector('.queued'),'rejected queued send left empty queue zone open');
+  type('Immediate message');
+  input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));
+  const immediateCmd=[...sent].reverse().find(item=>item.type==='insert'&&item.immediate);
+  check(messages.querySelectorAll('.message.user').length===1&&messages.querySelectorAll('.msg-meta.outside').length===1&&document.querySelectorAll('#question-rail-track .q-dot').length===1,
+   'immediate insert did not render bubble, meta, and rail dot');
+  emit({type:'queue_rejected',sessionId:'reject-cleanup',commandId:immediateCmd.queueItemId,message:'Rejected'});
+  check(messages.querySelectorAll('.message.user').length===0&&messages.querySelectorAll('.msg-meta.outside').length===0&&document.querySelectorAll('#question-rail-track .q-dot').length===0,
+   'rejected immediate insert left orphaned meta or rail dot');
+ });
+ await test('pending queued send stays inside queue zone across history redraw',()=>{
+  reset('pending-history-stay');
+  emit({type:'status',sessionId:'pending-history-stay',status:'running'});
+  type('Stay in queue');
+  sendBtn.click();
+  const card=document.querySelector('#queue-zone .queued');
+  check(card&&card.dataset.queuePending==='1','pending queued card missing from queue zone');
+  emit({type:'history',sessionId:'pending-history-stay',viewGen:gen,renderSource:'transcript-sync',items:[
+   {id:'pq1',role:'user',text:'Old question'},
+   {id:'pa1',role:'assistant',text:'Still streaming',running:true},
+  ],activeSince:Date.now()});
+  check(card.parentElement===document.getElementById('queue-zone')&&!messages.contains(card),'pending queued card jumped into transcript on history redraw');
+ });
+ await test('editing a collapsed long question restores fold toggle and updates rail preview',()=>{
+  reset('edit-collapsed-q');
+  const longText='Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6';
+  emit({type:'history',sessionId:'edit-collapsed-q',viewGen:gen,items:[
+   {id:'eq1',role:'user',text:longText},
+   {id:'ea1',role:'assistant',text:'Old answer'},
+  ]});
+  emit({type:'conversation_sync',sessionId:'edit-collapsed-q',editable:{target:{rowId:2,entityId:'eq1'},text:longText,attachments:[]},turns:[]});
+  const bubble=messages.querySelector('.message.user');
+  check(bubble.classList.contains('question-collapsed')&&bubble.nextElementSibling?.querySelector('.question-fold-btn'),'long question did not start collapsed with toggle');
+  messages.querySelector('.turn-edit-btn').click();
+  const editor=bubble.querySelector('.user-edit');
+  editor.value='Updated 1\nUpdated 2\nUpdated 3\nUpdated 4\nUpdated 5\nUpdated 6';
+  bubble.querySelector('[data-uedit="send"]').click();
+  const editCmd=sent.find(item=>item.type==='editLast');
+  emit({...editCmd,type:'query_rewound',text:editor.value,attachments:[]});
+  check(!bubble.classList.contains('editing')&&bubble.nextElementSibling?.querySelector('.question-fold-btn'),'rewound long question lost its fold toggle');
+  const dot=document.querySelector('#question-rail-track .q-dot');
+  check(dot&&dot.dataset.preview.includes('Updated 1'),'question rail preview was not updated after rewind');
+ });
+ await test('question dots activate by keyboard and aborted drag clears capture state',()=>{
+  reset('rail-keyboard-drag');
+  emit({type:'history',sessionId:'rail-keyboard-drag',viewGen:gen,items:[
+   {id:'rk1',role:'user',text:'First'},
+   {id:'ra1',role:'assistant',text:'Answer 1\n\n'.repeat(40)},
+   {id:'rk2',role:'user',text:'Second'},
+   {id:'ra2',role:'assistant',text:'Answer 2\n\n'.repeat(40)},
+  ]});
+  const rail=document.getElementById('question-rail');
+  if(rail.hidden)document.getElementById('rail-toggle').click();
+  const track=document.getElementById('question-rail-track');
+  const firstDot=track.querySelector('.q-dot');
+  firstDot.dispatchEvent(new PointerEvent('pointerdown',{button:0,clientX:20,bubbles:true}));
+  window.dispatchEvent(new PointerEvent('pointerup',{button:0,clientX:20,bubbles:true}));
+  // Unpressed pointermove back over the track must not throw setPointerCapture DOMException or block preview.
+  track.dispatchEvent(new PointerEvent('pointermove',{clientX:50,buttons:0,bubbles:true}));
+  firstDot.dispatchEvent(new PointerEvent('pointerover',{bubbles:true}));
+  check(!document.getElementById('question-preview').hidden,'aborted drag broke question hover preview');
+  firstDot.focus();
+  firstDot.dispatchEvent(new MouseEvent('click',{detail:0,bubbles:true,cancelable:true}));
+  check(document.getElementById('question-preview').hidden,'keyboard click did not jump and hide preview');
+ });
+ await test('slash menu closes when cursor leaves token and hovered tooltip hides on click',async()=>{
+  reset('slash-tooltip');
+  emit({type:'skill_catalog',sessionId:'slash-tooltip',skills:[{name:'alpha',description:'Alpha skill',path:'/alpha/SKILL.md'}]});
+  input.focus();
+  type('@foo /al');
+  input.setSelectionRange(input.value.length,input.value.length);
+  input.dispatchEvent(new Event('input'));
+  const slashMenu=document.getElementById('slash-menu');
+  check(slashMenu.classList.contains('open'),'slash menu did not open');
+  input.setSelectionRange(4,4);
+  input.dispatchEvent(new Event('click'));
+  check(!slashMenu.classList.contains('open'),'slash menu stayed open after cursor moved onto @token');
+
+  const settingsBtn=document.getElementById('btn-settings');
+  settingsBtn.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));
+  await new Promise(resolve=>setTimeout(resolve,300));
+  const tip=document.getElementById('tooltip');
+  check(tip.classList.contains('show'),'tooltip did not appear');
+  document.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+  check(!tip.classList.contains('show'),'tooltip stayed stuck on pointerdown');
  });
  await new Promise(r=>setTimeout(r,30));
  clearInterval(window.auditFrameKeepAlive);

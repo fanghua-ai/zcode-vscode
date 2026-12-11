@@ -184,7 +184,7 @@ export function fileMentions(
         popup.append(button);
       });
     }
-    if (!items.length && !errorState) {
+    if (!items.length && !errorState && !searchPending) {
       const empty = document.createElement("div");
       empty.className = "mention-empty";
       empty.textContent = t("没有匹配的文件或会话");
@@ -237,6 +237,10 @@ export function fileMentions(
         paint();
       }
     } else if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey) {
+      if (!items.length && !errorState && (event.key === "Tab" || !searchPending)) {
+        close();
+        return;
+      }
       if (event.key === "Tab" && !items.length) { close(); return; }
       event.preventDefault(); event.stopImmediatePropagation();
       if (items.length) select(selected);

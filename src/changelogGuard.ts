@@ -44,7 +44,12 @@ export function changelogIssues(text: string, manifest: ManifestIdentity, option
     if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== release[2]) add(start, "invalid release date");
   }
   if (unreleased && options.requireRelease) add(start, "package requires a dated release section instead of Unreleased");
-  if (release && release[1] !== manifest.version) add(start, `release version must match package.json (${manifest.version})`);
+  if (release) {
+    const expected = options.requireRelease ? manifest.version : manifest.version.replace(/-local\.\d+$/, "");
+    if (release[1] !== manifest.version && release[1] !== expected) {
+      add(start, `release version must match package.json (${manifest.version})`);
+    }
+  }
   const sections = new Map<string, { count: number; line: number }>();
   let language: string | undefined;
   let bullet: { index: number; text: string } | undefined;

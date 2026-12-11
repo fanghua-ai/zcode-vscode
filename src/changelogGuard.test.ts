@@ -83,3 +83,10 @@ test("the repository changelog matches its actual build identity", () => {
   assert.deepEqual(changelogIssues(readFileSync("CHANGELOG.md", "utf8"), manifest, { requireRelease: process.env.ZCODE_RELEASE_CHECK === "1" }), [],
     "Fix the newest CHANGELOG section: keep Chinese and English user-facing notes, and date/version the release before packaging.");
 });
+
+test("local development builds accept a dated release section matching their base version", () => {
+  const localManifest = { version: "2.3.1-local.202612062256" };
+  assert.deepEqual(changelogIssues(notes(undefined, "## 2.3.1 — 2026-12-07"), localManifest), []);
+  assert.match(changelogIssues(notes(undefined, "## 2.3.0 — 2026-11-27"), localManifest)[0].reason, /match package.json/);
+  assert.match(changelogIssues(notes(undefined, "## 2.3.1 — 2026-12-07"), localManifest, { requireRelease: true })[0].reason, /match package.json/);
+});

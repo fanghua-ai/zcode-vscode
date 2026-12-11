@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
-import { createStartupStartPlanCheck, type V2Provider, hasPlanOAuthToken, usesProjectTokens, usesLegacyPlanKeys, tryPlanOAuth, fetchPlanQuota, readStartPlanAuth, readStartPlanAccess, readConfiguredProviderApiKey, readCredentialsWithRetry, readStoredPlanApiKeyWithRetry, readV2ConfigWithRetry, resolveApiKey, pickOrgAndProject, planAuthErrorDetails } from "./credentials";
+import { createStartupStartPlanCheck, type V2Provider, hasPlanOAuthToken, usesProjectTokens, usesLegacyPlanKeys, tryPlanOAuth, fetchPlanQuota, readStartPlanAuth, readStartPlanAccess, readConfiguredProviderApiKey, readCredentialsWithRetry, readStoredPlanApiKeyWithRetry, readV2ConfigWithRetry, resolveApiKey, pickOrgAndProject, planAuthErrorDetails, invalidatePlanAuth } from "./credentials";
 import { readDesktopJsonWithRetry } from "./desktopJson";
 import { createStartupPlanChecks, isSessionModelAvailable, mergeDesktopApiProviders, syncCliConfig, resolveProviderRequestAuth, resolveRuntime, resolveRuntimeForSession } from "./desktop";
 import { ZCodeClient } from "./zcodeClient";
@@ -836,14 +836,14 @@ test("Start model names use desktop canonical IDs, deduplicate case-insensitivel
   api.respond(() => ({ payload: { code: 0, data: {
     plans: [{ user_plan_id: "start", plan_id: "zcode-v3-start-plan", status: "active" }],
     balances: [
-      { user_plan_id: "start", capabilities: ["model:glm-5.3-flash", "model:GLM-5.3-Flash", "model:gLm-4.7-fLaShX", "model:glm-Next-Preview"] },
+      { user_plan_id: "start", capabilities: ["model:glm-5.4", "model:glm-5.3-flash", "model:GLM-5.3-Flash", "model:gLm-4.7-fLaShX", "model:glm-Next-Preview"] },
       { user_plan_id: "start", show_name: "GLM-5.3-FLASH" },
       { user_plan_id: "start", capabilities: ["model:GLM-NEXT-PREVIEW", "model:CustomMODEL", "model:custommodel"] },
       { user_plan_id: "start", show_name: "UnKnown-Display-Name" },
     ],
   } } }));
   assert.deepEqual((await readStartPlanAccess("bigmodel"))?.models,
-    ["GLM-5.3-Flash", "GLM-4.7-FlashX", "glm-Next-Preview", "CustomMODEL", "UnKnown-Display-Name"]);
+    ["GLM-5.4", "GLM-5.3-Flash", "GLM-4.7-FlashX", "glm-Next-Preview", "CustomMODEL", "UnKnown-Display-Name"]);
 });
 
 test("Start Plan request headers use the current desktop login and stop after sign-out", async t => {
@@ -2077,6 +2077,36 @@ test("API-key mode selects the configured provider instance over the legacy alia
     assert.equal((await resolveRuntime({ preferredProviderId: providerId, preferredModelId: modelId,
       strictPreferredProvider: true })).runtime?.apiKey, "TEST-CURRENT");
   }
+});
+
+test("invalidatePlanAuth during an in-flight PAT refresh preserves the pending refresh", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ "oauth:bigmodel:access_token": "TEST-OAUTH" }));
+  let issueCount = 0;
+  let releaseIssue!: () => void;
+  const issueGate = new Promise<void>(resolve => { releaseIssue = resolve; });
+  const api = mockPlanQuotaApi(t);
+  api.hold(async (_method, requestPath) => {
+    if (requestPath.endsWith("/access_tokens") && issueCount === 1) await issueGate;
+  });
+  api.respond(requestPath => {
+    if (!requestPath.endsWith("/access_tokens")) return undefined as unknown as { payload: unknown };
+    issueCount++;
+    return { payload: { code: 200, data: {
+      enable: true, accessToken: issueCount === 1 ? "TEST-PAT-OLD" : "TEST-PAT-NEW",
+      tokenType: "Bearer", expiresIn: 600, expiresAt: Date.now() / 1000 + 600,
+    } } };
+  });
+  assert.equal((await tryPlanOAuth("bigmodel", undefined, "3.16.2"))?.apiKey, "TEST-PAT-OLD");
+  const originalNow = Date.now;
+  Date.now = () => originalNow() + 500_000;
+  t.after(() => { Date.now = originalNow; });
+  const refreshing = tryPlanOAuth("bigmodel", undefined, "3.16.2");
+  await new Promise(resolve => setTimeout(resolve, 20));
+  invalidatePlanAuth("TEST-PAT-OLD");
+  releaseIssue();
+  const refreshed = await refreshing;
+  assert.equal(refreshed?.apiKey, "TEST-PAT-NEW");
 });
 
 test("4.2.0 stale linked BigModel snapshot falls back to primary OAuth token on 401 and caches primary PAT", async t => {

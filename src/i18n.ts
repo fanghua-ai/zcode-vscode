@@ -11,6 +11,12 @@ export function resolveUiLanguage(setting: unknown, vscodeLanguage: string): UiL
 }
 
 export const messages: Record<string, string> = {
+  "按工具调用统计": "Counts from tool calls",
+  "Diff 预览已截断": "Diff preview truncated",
+  "任务清单": "Tasks",
+  "后台活动": "Background",
+  "已运行 {0}": "Running for {0}",
+  "待处理": "Pending",
   "引用内容过长，请减少选择的内容。": "The reference is too long. Select less content and try again.",
   "无法读取终端选区，请重新选择后重试。": "Could not read the terminal selection. Select the text and try again.",
   "请先在终端中选中要加入对话的文本。": "Select the terminal text you want to add to chat.",

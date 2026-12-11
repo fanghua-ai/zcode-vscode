@@ -1,5 +1,11 @@
 // Fixed UI translations, reviewed from an OpenCC s2twp draft. No runtime conversion.
 export const traditionalMessages: Record<string, string> = {
+  "按工具调用统计": "按工具呼叫統計",
+  "Diff 预览已截断": "Diff 預覽已截斷",
+  "任务清单": "工作清單",
+  "后台活动": "背景活動",
+  "已运行 {0}": "已執行 {0}",
+  "待处理": "待處理",
   "引用内容过长，请减少选择的内容。": "引用內容過長，請減少選取的內容。",
   "无法读取终端选区，请重新选择后重试。": "無法讀取終端機的選取內容，請重新選取後再試。",
   "请先在终端中选中要加入对话的文本。": "請先在終端機選取要加入對話的文字。",

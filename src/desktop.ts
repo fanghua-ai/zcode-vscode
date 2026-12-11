@@ -703,7 +703,7 @@ export function listStoredProviderModels(): Array<{
   const custom: Array<{ providerId: string; modelId: string }> = [];
   const builtin: Array<{ providerId: string; modelId: string }> = [];
   for (const [providerId, provider] of Object.entries(providers)) {
-    if (provider.enabled === false) continue;
+    if (!isProviderEnabledInConfig(providerId, provider)) continue;
     const modelId = pickModelId(provider);
     if (!modelId) continue;
     const row = { providerId, modelId };

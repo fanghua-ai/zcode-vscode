@@ -43,7 +43,7 @@
 
 **Linux** 已测试，目前使用基本正常；**Windows** 已由作者实际测试，但仍发现过会话互不可见的适配问题；**macOS ARM64 和 Intel** 已通过 GitHub CI 的类型检查、完整单元测试、构建和打包检查，以及 VS Code 最低支持版 1.106.0 与当前稳定版中的 SQLite 扩展宿主回归。macOS 的真实账号登录、端到端聊天和界面体验仍待验证。[完整验证记录](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917427) · [SQLite 宿主验证记录](https://github.com/fanghua-ai/zcode-vscode/actions/runs/41789711444)
 
-常规兼容范围为 **ZCode 桌面端 3.12.3–3.19.1**。已验证 3.12.3、3.14.4 和 3.16.3；3.14.4 已完成真实会话切换与停止回归，3.16.2 起适配了会话列表协议变化。另已在 Windows 上验证 **3.17.1** 的 BigModel 免费 Start Plan 登录、模型选择和发送消息；3.17.2 的 Coding Plan 登录协议已与官方开源源码对照，尚未用真实账号验证。在 Linux 上，3.18.2 已用真实 BigModel 团队套餐验证登录与发送，3.19 系列已用真实团队套餐验证登录与会话恢复。3.19 的个人套餐和 Start Plan 关联账号场景有自动化覆盖。
+常规兼容范围为 **ZCode 桌面端 3.12.3–4.2.0**。已验证 3.12.3、3.14.4 和 3.16.3；3.14.4 已完成真实会话切换与停止回归，3.16.2 起适配了会话列表协议变化。另已在 Windows 上验证 **3.17.1** 的 BigModel 免费 Start Plan 登录、模型选择和发送消息；3.17.2 的 Coding Plan 登录协议已与官方开源源码对照，尚未用真实账号验证。在 Linux 上，3.18.2、3.19 系列及 **4.2.0** 已用真实 BigModel 团队套餐验证登录、会话恢复与发送，3.19 关联账号及 4.x 个人 Coding Plan 兼容场景已通过自动化验证（真实 4.x 个人套餐仍欢迎反馈）。
 
 2.0.2 进一步适配桌面端 **3.16.2** 的 Coding Plan 鉴权和自定义 API 配置。3.16.2 已通过隔离配置下的真实运行时会话切换、停止和附件回归；Z.AI 个人套餐仍需真实账号验证；macOS 的 CI 验证不包含桌面端真实账号聊天。
 
@@ -58,7 +58,7 @@
 | # | 条件 | 如何确认 |
 |---|------|----------|
 | 1 | VS Code **1.106 或更高**，已安装本扩展并 **Reload Window** | 帮助 → 关于 |
-| 2 | 已安装 **ZCode 桌面端 3.12.3–3.19.1**，且能找到 `zcode.cjs` | 见下方[探测路径](#zcodecjs-探测顺序) |
+| 2 | 已安装 **ZCode 桌面端 3.12.3–4.2.0**，且能找到 `zcode.cjs` | 见下方[探测路径](#zcodecjs-探测顺序) |
 | 3 | 桌面端 **已经登录过** | 存在 `~/.zcode/v2/setting.json` 和 `~/.zcode/v2/credentials.json` |
 | 4 | 当前桌面选择里有 **还能用的模型凭据**（个人或团队项目，且有额度） | 桌面端能正常开一个新对话 |
 
@@ -313,7 +313,7 @@ For development and contributions, see [CONTRIBUTING.md](CONTRIBUTING.md). This 
 
 **Linux** has been tested and is currently working well. **Windows** has been tested by the author, but session visibility issues have still been found. **macOS ARM64 and Intel** have passed type checks, the full unit suite, builds and package checks in GitHub CI, plus SQLite regression tests inside real VS Code extension hosts on the minimum supported version 1.106.0 and the current stable version. Real-account sign-in, end-to-end chat and the UI experience on macOS still need verification. [Full verification](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917427) · [SQLite host verification](https://github.com/fanghua-ai/zcode-vscode/actions/runs/41789711444)
 
-The general compatibility range is **ZCode desktop 3.12.3–3.19.1**. Versions 3.12.3, 3.14.4, and 3.16.3 have been verified. Session switching and stopping were tested on 3.14.4, and the extension handles the session-list protocol change introduced in 3.16.2. Sign-in, model selection, and messaging with a free BigModel Start Plan were also verified on **3.17.1** on Windows. Coding Plan sign-in for 3.17.2 has been checked against the official open-source code but not yet with a real account. On Linux, sign-in and messaging were verified on 3.18.2 with a real BigModel Team Plan, and sign-in and chat restoration were verified on the 3.19 series with a real team plan. Automated tests cover linked accounts with Individual Coding Plan and Start Plan on 3.19.
+The general compatibility range is **ZCode desktop 3.12.3–4.2.0**. Versions 3.12.3, 3.14.4, and 3.16.3 have been verified. Session switching and stopping were tested on 3.14.4, and the extension handles the session-list protocol change introduced in 3.16.2. Sign-in, model selection, and messaging with a free BigModel Start Plan were also verified on **3.17.1** on Windows. Coding Plan sign-in for 3.17.2 has been checked against the official open-source code but not yet with a real account. On Linux, sign-in, chat restoration, and messaging were verified on 3.18.2, the 3.19 series, and **4.2.0** with a real BigModel Team Plan. Automated scenarios cover 3.19 linked-account flows as well as 4.x Individual Coding Plan compatibility.
 
 Version 2.0.2 also adapts Coding Plan authentication and custom API configuration for desktop **3.16.2**. Its actual runtime has passed session-switching, stop, and attachment regressions with isolated fixtures. Z.AI personal plans still need real-account validation; macOS CI does not cover real-account desktop chat.
 
@@ -328,7 +328,7 @@ Before starting a chat, check the following:
 | # | Requirement | How to check |
 |---|-------------|--------------|
 | 1 | VS Code **1.106 or newer**, with this extension installed and the window reloaded | Help → About |
-| 2 | **ZCode desktop 3.12.3–3.19.1**, with `zcode.cjs` found | See [discovery order](#zcodecjs-discovery-order) below |
+| 2 | **ZCode desktop 3.12.3–4.2.0**, with `zcode.cjs` found | See [discovery order](#zcodecjs-discovery-order) below |
 | 3 | You have **signed in to the desktop app at least once** | `~/.zcode/v2/setting.json` and `~/.zcode/v2/credentials.json` exist |
 | 4 | The current desktop selection has **usable model credentials** (an individual or team project that still has quota) | The desktop app can start a new chat |
 

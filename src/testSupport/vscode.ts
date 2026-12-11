@@ -93,6 +93,9 @@ export function setTestLanguage(setting: string, vscodeLanguage = "zh-CN"): void
   env.language = vscodeLanguage;
 }
 export const QuickPickItemKind = { Separator: -1 };
+export const languages = {
+  getDiagnostics: () => [] as Array<[unknown, unknown[]]>,
+};
 
 export const setTestConfirmation = (confirm: boolean) => { confirmWarning = confirm; };
 
