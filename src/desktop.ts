@@ -1186,6 +1186,14 @@ export async function resolveRuntime(opts?: {
     if (providerId.startsWith("account:")) return true;
     const provider = providers[providerId];
     if (provider?.enabled !== false) return true;
+    // ZCode 4.x disables plan providers from its own cached entitlement verdict
+    // ("coding_plan_not_entitled"), which can lag behind the account's real
+    // state: on 4.2.0 hasPersonalCodingPlan() answered true while the provider
+    // stayed disabled. Trusting that flag made every model unselectable, so the
+    // plan path verifies entitlement itself in resolveOauth() and the flag must
+    // not block it here. Other reasons (e.g. "oauth_provider_inactive") still
+    // mean the family was never signed in, and stay disabled.
+    if (provider?.systemDisabledReason === "coding_plan_not_entitled") return true;
     return pickerResolution.providerInventoryAuthoritative
       && managedProviderIds.has(providerId)
       && picker.some(model => model.providerId === providerId && model.hasKey && !model.disabledReason);

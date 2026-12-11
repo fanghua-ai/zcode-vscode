@@ -48,12 +48,19 @@ function linkedBigModelToken(credentials: Record<string, string>): string | unde
 
 function planBusinessToken(family: PlanFamily, credentials: Record<string, string>): string | undefined {
   const active = credentials[CRED_KEYS.activeProvider];
+  const primary = credentials[family === "bigmodel" ? CRED_KEYS.bigmodelAccessToken : CRED_KEYS.zaiAccessToken];
   if (family === "bigmodel") {
+    // The desktop keeps the plain access token refreshed, while
+    // oauth:linked_bigmodel is a snapshot taken when the account was linked and
+    // can stay stale: on ZCode 4.2.0 it still carried a token whose session had
+    // already expired, and preferring it made customer_info answer 401 while the
+    // primary token worked. Only fall back to it when there is no primary token.
+    if (primary?.trim()) return primary;
     const linked = linkedBigModelToken(credentials);
     if (linked) return linked;
   }
   if (active && active !== family) return;
-  return credentials[family === "bigmodel" ? CRED_KEYS.bigmodelAccessToken : CRED_KEYS.zaiAccessToken];
+  return primary;
 }
 
 export type PlanFamily = "bigmodel" | "zai";
@@ -71,6 +78,12 @@ export interface V2Provider {
   kind?: string;
   enabled?: boolean;
   source?: string;
+  /**
+   * Why the desktop switched this provider off. ZCode 4.x records its own
+   * entitlement verdict here (e.g. "coding_plan_not_entitled",
+   * "oauth_provider_inactive"); it is a cached judgement, not a stable contract.
+   */
+  systemDisabledReason?: string;
   options?: {
     apiKey?: string;
     baseURL?: string;
