@@ -79,6 +79,7 @@ const LAST_SESSION_KEY = "zcode.lastSessionId";
 const LAST_BINARY_KEY = "zcode.lastBinaryPath";
 const SESSION_MODELS_KEY = "zcode.sessionModels";
 const NEW_SESSION_DEFAULTS_KEY = "newSessionDefaults";
+const PLAN_RECOVERY_MODEL_KEY = "zcode.planRecoveryModel";
 const DEFENDER_NOTICE_KEY = "zcode.defenderNoticeDismissed";
 const START_PLAN_PROVIDER = /^(?:account|builtin):(?:bigmodel|zai)-start-plan$/;
 
@@ -436,11 +437,22 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   private recoveringAccountPlan = false;
   private recoveryModel?: SessionModelChoice;
 
+  private persistedRecoveryModel(): SessionModelChoice | undefined {
+    const raw = this.context.globalState?.get<unknown>(PLAN_RECOVERY_MODEL_KEY);
+    const model = normalizeNewSessionDefaults({ model: raw }).model;
+    return model && !isAccountPlanProvider(model.providerId) ? model : undefined;
+  }
+
+  private setRecoveryModel(model: SessionModelChoice | undefined): void {
+    this.recoveryModel = model;
+    void this.context.globalState?.update?.(PLAN_RECOVERY_MODEL_KEY, model);
+  }
+
   private setResolvedRuntime(runtime: ResolvedRuntime): void {
     this.runtime = runtime;
     if (isAccountPlanProvider(runtime.providerId)) {
       this.recoveringAccountPlan = false;
-      this.recoveryModel = undefined;
+      this.setRecoveryModel(undefined);
     }
     this.startPlanModelProvider = registeredStartPlanProvider(this.appServerPath, runtime.providerId);
   }
@@ -2395,6 +2407,9 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       await client.setModel(providerId, modelId);
       if (!isCurrent()) return false;
       this.currentModel = { providerId, modelId };
+      if (this.recoveringAccountPlan && !isAccountPlanProvider(providerId)) {
+        this.setRecoveryModel(this.currentModel);
+      }
       this.rememberSessionModel(client.currentSessionId, this.currentModel);
       this.indexCurrentSession();
       await this.pushModels();
@@ -2671,6 +2686,9 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     recordDiagnosticEvent("desktop_version", desktopVersion);
     startupChecks = createStartupPlanChecks();
     const planChecks = () => startupChecks;
+    const remembered =
+      opts?.resumeSessionId ||
+      (opts?.createNew ? undefined : this.context.workspaceState?.get<string>(LAST_SESSION_KEY));
     const loginRequest = {
       ...startupChecks,
       appVersion: this.desktopAppVersion,
@@ -2681,13 +2699,24 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     };
     const overlapLogin = localLoginCanOverlapSpawn(loginRequest);
     if (overlapLogin) timing.note("loginOverlap", true);
-    const loginPromise = this.settleStartupLogin(loginRequest);
+    const loginPromise = this.settleStartupLogin(loginRequest, {
+      newSessionDefault:
+        !opts?.preferredProviderId && !modelOverride && defaults.model && !isAccountPlanProvider(defaults.model.providerId)
+          ? defaults.model
+          : undefined,
+      rememberedModel:
+        !opts?.preferredProviderId && !modelOverride && remembered
+          ? this.sessionModelFor(remembered)
+          : undefined,
+      allowPersistedRecovery:
+        !opts?.preferredProviderId && !modelOverride && !opts?.strictPreferredProvider,
+    });
     if (overlapLogin) {
       await this.startWhileLoginRuns(timing, loginStarted, loginPromise, {
         binaryPath,
         nodePath,
         workspacePath,
-        remembered: opts?.resumeSessionId || (opts?.createNew ? undefined : this.context.workspaceState.get<string>(LAST_SESSION_KEY)),
+        remembered,
         createNew: opts?.createNew,
         newSessionDefaults: defaults,
         requiredModel,
@@ -2725,10 +2754,6 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     }
 
     this.disposeClient();
-
-    const remembered =
-      opts?.resumeSessionId ||
-      (opts?.createNew ? undefined : this.context.workspaceState.get<string>(LAST_SESSION_KEY));
 
     this.beginStartupPhase(remembered ? "restoring" : "starting");
 
@@ -2769,7 +2794,9 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       if (this.client.currentSessionId) {
         this.rememberSession(this.client.currentSessionId);
       }
-      if (requiredModel && this.recoveringAccountPlan && !isAccountPlanProvider(requiredModel.providerId)) this.recoveryModel = requiredModel;
+      if (requiredModel && this.recoveringAccountPlan && !isAccountPlanProvider(requiredModel.providerId)) {
+        this.setRecoveryModel(requiredModel);
+      }
       await this.pushSessionState({ startupList: client.takeStartupSessions() });
     } catch (e) {
       if (this.client !== client) return;
@@ -2791,10 +2818,57 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async settleStartupLogin(request: NonNullable<Parameters<typeof resolveRuntime>[0]>): Promise<ResolveResult> {
+  private async settleStartupLogin(
+    request: NonNullable<Parameters<typeof resolveRuntime>[0]>,
+    recoveryContext?: {
+      newSessionDefault?: SessionModelChoice;
+      rememberedModel?: SessionModelChoice;
+      allowPersistedRecovery?: boolean;
+    }
+  ): Promise<ResolveResult> {
     let resolved = await resolveRuntime(request);
     if (resolved.ok && resolved.runtime) return resolved;
     logWarn("Could not reuse desktop defaults", resolved.reason);
+    if (
+      (resolved.planUnavailable || resolved.accountPlanUnavailable) &&
+      !request.strictPreferredProvider &&
+      !request.preferredProviderId &&
+      !request.modelOverride
+    ) {
+      const seen = new Set<string>();
+      const candidates: SessionModelChoice[] = [];
+      for (const candidate of [
+        recoveryContext?.newSessionDefault,
+        recoveryContext?.allowPersistedRecovery !== false ? this.persistedRecoveryModel() : undefined,
+        recoveryContext?.rememberedModel,
+      ]) {
+        if (!candidate || isAccountPlanProvider(candidate.providerId)) continue;
+        const key = `${candidate.providerId}\0${candidate.modelId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        candidates.push(candidate);
+      }
+      for (const candidate of candidates) {
+        const fallback = await resolveRuntime({
+          appVersion: request.appVersion,
+          preferredProviderId: candidate.providerId,
+          preferredModelId: candidate.modelId,
+          strictPreferredProvider: true,
+        });
+        if (fallback.ok && fallback.runtime) {
+          this.recoveringAccountPlan = true;
+          this.setRecoveryModel({
+            providerId: fallback.runtime.providerId,
+            modelId: fallback.runtime.modelId,
+          });
+          logWarn("Desktop plan unavailable; reusing user-selected API-key model", {
+            providerId: fallback.runtime.providerId,
+            modelId: fallback.runtime.modelId,
+          });
+          return { ...fallback, exchangedLogin: resolved.exchangedLogin || fallback.exchangedLogin };
+        }
+      }
+    }
     if (resolved.planUnavailable || request.strictPreferredProvider) return resolved;
     if (resolved.accountPlanUnavailable) {
       const settings = readV2Settings();
@@ -2826,7 +2900,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   private showLoginSetup(resolved: ResolveResult, retainedViewGen?: number, recoveryStage?: RecoveryStage): void {
-    this.recoveryModel = undefined;
+    this.setRecoveryModel(undefined);
     if (resolved.accountPlanUnavailable) this.recoveringAccountPlan = true;
     const picker = resolved.picker.filter(model =>
       model.access === "api-key" && model.hasKey && !model.disabledReason && model.modelId !== "(default)"

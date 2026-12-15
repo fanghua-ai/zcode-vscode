@@ -2544,3 +2544,131 @@ test("pushSessionState replays live state on forceHistory and recovers dead clie
     { resumeSessionId: "B", resetClient: true },
   ]);
 });
+
+test("settleStartupLogin persists and reuses explicit API-key recovery models across reloads", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-recovery-persist-"));
+  const originalHome = nodeOs.homedir;
+  nodeOs.homedir = () => root;
+  t.after(() => {
+    nodeOs.homedir = originalHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const dir = path.join(root, ".zcode/v2");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+    providerFamilyDomain: "bigmodel",
+    providerFamilyConnectionSelections: { bigmodel: { kind: "start-plan" } },
+  }));
+  fs.writeFileSync(path.join(dir, "credentials.json"), "{}");
+  const writeProviders = (includeCustom: boolean) => {
+    fs.writeFileSync(path.join(dir, "provider_config.json"), JSON.stringify({ config: {
+      providerConfigRules: { providerRules: [
+        ...(includeCustom ? [{
+          providerId: "custom-ok",
+          providerName: "Custom OK",
+          config: {
+            access: { type: "api-key", apiKey: "TEST-CUSTOM" },
+            api: { type: "openai-chat-completions", baseUrl: "https://custom.example.test" },
+            modelOrder: ["custom-model"],
+          },
+        }] : []),
+        {
+          providerId: "other-paid",
+          providerName: "Other Paid",
+          config: {
+            access: { type: "api-key", apiKey: "TEST-OTHER" },
+            api: { type: "openai-chat-completions", baseUrl: "https://other.example.test" },
+            modelOrder: ["other-model"],
+          },
+        },
+      ] },
+    } }));
+  };
+  writeProviders(true);
+
+  const globalStore = new Map<string, unknown>();
+  const makeView = () => {
+    const p = new ZCodeViewProvider({
+      extensionUri: "file:///unused",
+      extensionPath: "/unused",
+      subscriptions: [],
+      workspaceState: { get: () => undefined, update: async () => {} },
+      globalState: {
+        get: (key: string) => globalStore.get(key),
+        update: async (key: string, value: unknown) => {
+          if (value === undefined) globalStore.delete(key);
+          else globalStore.set(key, value);
+        },
+      },
+    } as unknown as vscode.ExtensionContext);
+    t.after(() => p.dispose());
+    return p as unknown as {
+      recoveringAccountPlan: boolean;
+      setResolvedRuntime: (runtime: ResolvedRuntime) => void;
+      showLoginSetup: (result: import("./desktop").ResolveResult) => void;
+      settleStartupLogin: (
+        request: Record<string, unknown>,
+        recoveryContext?: {
+          newSessionDefault?: { providerId: string; modelId: string };
+          rememberedModel?: { providerId: string; modelId: string };
+          allowPersistedRecovery?: boolean;
+        }
+      ) => Promise<import("./desktop").ResolveResult>;
+    };
+  };
+
+  const deniedRequest = {
+    appVersion: "4.2.0",
+    personalPlanEntitlement: async () => false,
+    startPlanAccess: async () => "unavailable" as const,
+  };
+
+  // 1. Reuses newSessionDefault when desktop plan is unavailable and persists recovery model.
+  const view1 = makeView();
+  const r1 = await view1.settleStartupLogin(deniedRequest, {
+    newSessionDefault: { providerId: "custom-ok", modelId: "custom-model" },
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.runtime?.providerId, "custom-ok");
+  assert.equal(r1.runtime?.modelId, "custom-model");
+  assert.equal(view1.recoveringAccountPlan, true);
+  assert.deepEqual(globalStore.get("zcode.planRecoveryModel"), { providerId: "custom-ok", modelId: "custom-model" });
+
+  // 2. Across reload (fresh view), persisted recovery model is reused even without newSessionDefault.
+  const view2 = makeView();
+  const r2 = await view2.settleStartupLogin(deniedRequest, { allowPersistedRecovery: true });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.runtime?.providerId, "custom-ok");
+  assert.equal(view2.recoveringAccountPlan, true);
+
+  // 3. Removing the persisted recovery provider fails loudly instead of falling back to another paid provider.
+  writeProviders(false);
+  const view3 = makeView();
+  const r3 = await view3.settleStartupLogin(deniedRequest, { allowPersistedRecovery: true });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.planUnavailable, true);
+  view3.showLoginSetup(r3);
+  assert.equal(globalStore.has("zcode.planRecoveryModel"), false);
+
+  // 4. Reuses rememberedModel from the workspace session if available.
+  const r4 = await view3.settleStartupLogin(deniedRequest, {
+    rememberedModel: { providerId: "other-paid", modelId: "other-model" },
+  });
+  assert.equal(r4.ok, true);
+  assert.equal(r4.runtime?.providerId, "other-paid");
+  assert.deepEqual(globalStore.get("zcode.planRecoveryModel"), { providerId: "other-paid", modelId: "other-model" });
+
+  // 5. Restoring an account plan clears recoveringAccountPlan and persisted recovery model.
+  view3.setResolvedRuntime({
+    providerId: "account:bigmodel-individual-coding-plan",
+    providerName: "Coding Plan",
+    modelId: "GLM-5.4",
+    models: { "GLM-5.4": {} },
+    kind: "anthropic",
+    apiKey: "TEST-PAT",
+    baseURL: "https://example.test",
+    source: "desktop-personal-oauth",
+  });
+  assert.equal(view3.recoveringAccountPlan, false);
+  assert.equal(globalStore.has("zcode.planRecoveryModel"), false);
+});

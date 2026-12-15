@@ -60,9 +60,11 @@ if (isOfficial) {
 
 const require = createRequire(import.meta.url);
 const vsceDir = dirname(require.resolve("@vscode/vsce/package.json"));
+const env = { ...process.env };
+if (isOfficial) env.ZCODE_RELEASE_CHECK = "1";
 const result = spawnSync(process.execPath, [resolve(vsceDir, "vsce"), "package",
   "--no-dependencies", "--no-rewrite-relative-links", "--allow-missing-repository",
-  ...args], { stdio: "inherit", env: { ...process.env, ZCODE_RELEASE_CHECK: "1" } });
+  ...args], { stdio: "inherit", env });
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status ?? 1);
 

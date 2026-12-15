@@ -6041,8 +6041,8 @@ function showSetup(reason: string, hint: string, picker: PickerModel[], planUnav
   setUiLabel(setupTitle, planUnavailable ? "当前套餐不可用" : guidance.title);
   setUiLabel(setupHint, planUnavailable
     ? apiModels.length
-      ? "可以使用已配置的 API Key，或在 ZCode 桌面端选用可用套餐后重新读取登录。"
-      : "请在 ZCode 桌面端选用可用套餐或配置 API Key，再重新读取登录。"
+      ? "点击下方“使用 API Key”即可改用已配置的供应商，或在 ZCode 桌面端确认账号套餐与默认模型后重新读取登录。"
+      : "请在 ZCode 桌面端确认账号套餐状态或配置 API Key 供应商，再重新读取登录。"
     : guidance.hint);
   const recovery = document.getElementById("setup-recovery")!;
   const actions = [["retry", "重新读取登录"], ["copyDiagnostics", "复制诊断信息"], ["showLog", "打开日志"], ["community", "社区提问"]];

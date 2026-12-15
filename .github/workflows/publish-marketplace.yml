@@ -1,0 +1,215 @@
+name: Publish to VS Code Marketplace
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: Release branch to build and publish from
+        type: choice
+        required: true
+        default: main
+        options:
+          - main
+          - preview
+      dry_run:
+        description: Build and verify the VSIX without uploading to Marketplace
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish-marketplace-${{ inputs.target_branch }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & verify VSIX
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      vsix_name: ${{ steps.meta.outputs.vsix_name }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - name: Validate trigger and target branch
+        env:
+          GITHUB_REF_VALUE: ${{ github.ref }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_VALUE" != "refs/heads/main" && "$GITHUB_REF_VALUE" != "refs/heads/preview" ]]; then
+            echo "::error::Workflow must be dispatched from main or preview (got $GITHUB_REF_VALUE)."
+            exit 1
+          fi
+          if [[ "$TARGET_BRANCH" != "main" && "$TARGET_BRANCH" != "preview" ]]; then
+            echo "::error::Invalid target_branch '$TARGET_BRANCH'; expected 'main' or 'preview'."
+            exit 1
+          fi
+
+      - name: Checkout target release branch
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/${{ inputs.target_branch }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Validate package identity and channel
+        id: meta
+        env:
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const fs = require('node:fs');
+
+          const targetBranch = process.env.TARGET_BRANCH;
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+
+          if (pkg.publisher !== 'fanghua') {
+            throw new Error(`Expected publisher 'fanghua', got '${pkg.publisher}'.`);
+          }
+          if (pkg.name !== 'zcode-desktop-chat') {
+            throw new Error(`Expected official package name 'zcode-desktop-chat', got '${pkg.name}'.`);
+          }
+
+          const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(pkg.version || ''));
+          if (!match) {
+            throw new Error(`Expected plain X.Y.Z version, got '${pkg.version}'.`);
+          }
+
+          const minor = Number(match[2]);
+          const isPreRelease = minor % 2 === 1;
+          if (targetBranch === 'main' && isPreRelease) {
+            throw new Error(`Stable branch 'main' must have an even minor version (got '${pkg.version}').`);
+          }
+          if (targetBranch === 'preview' && !isPreRelease) {
+            throw new Error(`Preview branch 'preview' must have an odd minor version (got '${pkg.version}').`);
+          }
+
+          const vsixName = `${pkg.name}-${pkg.version}.vsix`;
+          const outputPath = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(
+            outputPath,
+            `version=${pkg.version}\nvsix_name=${vsixName}\nis_prerelease=${isPreRelease}\n`
+          );
+          EOF
+
+      - name: Package and verify official VSIX
+        id: package
+        env:
+          VSIX_NAME: ${{ steps.meta.outputs.vsix_name }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-vsix
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            npm run package -- --pre-release --out "release-vsix/${VSIX_NAME}"
+          else
+            npm run package -- --out "release-vsix/${VSIX_NAME}"
+          fi
+          sha256="$(sha256sum "release-vsix/${VSIX_NAME}" | awk '{print $1}')"
+          echo "sha256=${sha256}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-vsix
+          path: release-vsix/${{ steps.meta.outputs.vsix_name }}
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish to Marketplace (OIDC)
+    needs: build
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-vsix
+          path: release-vsix
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify VSIX checksum and manifest
+        env:
+          VSIX_NAME: ${{ needs.build.outputs.vsix_name }}
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          actual_sha256="$(sha256sum "release-vsix/${VSIX_NAME}" | awk '{print $1}')"
+          if [[ "$actual_sha256" != "$EXPECTED_SHA256" ]]; then
+            echo "::error::SHA-256 mismatch: expected ${EXPECTED_SHA256}, got ${actual_sha256}."
+            exit 1
+          fi
+          node - <<'EOF'
+          const { execFileSync } = require('node:child_process');
+
+          const vsixPath = `release-vsix/${process.env.VSIX_NAME}`;
+          const expectedVersion = process.env.EXPECTED_VERSION;
+          const expectPreRelease = process.env.EXPECTED_PRERELEASE === 'true';
+
+          const manifest = execFileSync('unzip', ['-p', vsixPath, 'extension.vsixmanifest'], {
+            encoding: 'utf8',
+          });
+
+          const identityMatch = /<Identity\b[^>]*>/i.exec(manifest);
+          if (!identityMatch) {
+            throw new Error('Missing <Identity> element in extension.vsixmanifest.');
+          }
+          const identityTag = identityMatch[0];
+          if (!/\bPublisher=["']fanghua["']/i.test(identityTag)) {
+            throw new Error(`Unexpected publisher in Identity: ${identityTag}`);
+          }
+          if (!/\bId=["']zcode-desktop-chat["']/i.test(identityTag)) {
+            throw new Error(`Unexpected extension Id in Identity: ${identityTag}`);
+          }
+          const expectedVersionAttr = new RegExp(`\\bVersion=["']${expectedVersion.replace(/\./g, '\\.')}["']`, 'i');
+          if (!expectedVersionAttr.test(identityTag)) {
+            throw new Error(`Unexpected version in Identity (expected ${expectedVersion}): ${identityTag}`);
+          }
+
+          const hasPreReleaseTrue = /<Property\b[^>]*Id=["']Microsoft\.VisualStudio\.Code\.PreRelease["'][^>]*Value=["']true["']/i.test(manifest);
+          if (hasPreReleaseTrue !== expectPreRelease) {
+            throw new Error(`PreRelease property mismatch: got ${hasPreReleaseTrue}, expected ${expectPreRelease}.`);
+          }
+          if (!expectPreRelease && /Microsoft\.VisualStudio\.Code\.PreRelease/i.test(manifest)) {
+            throw new Error('Stable VSIX must not contain Microsoft.VisualStudio.Code.PreRelease property.');
+          }
+          EOF
+
+      - name: Install pinned @vscode/vsce
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/vsce"
+          npm install --prefix "$RUNNER_TEMP/vsce" --no-audit --no-fund --ignore-scripts @vscode/vsce@4.0.0
+
+      - name: Publish VSIX via Trusted Publishing (OIDC)
+        env:
+          VSIX_NAME: ${{ needs.build.outputs.vsix_name }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            "$RUNNER_TEMP/vsce/node_modules/.bin/vsce" publish --oidc --pre-release --packagePath "release-vsix/${VSIX_NAME}"
+          else
+            "$RUNNER_TEMP/vsce/node_modules/.bin/vsce" publish --oidc --packagePath "release-vsix/${VSIX_NAME}"
+          fi

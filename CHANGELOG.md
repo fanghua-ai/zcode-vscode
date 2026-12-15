@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## 2.4.1 — 2026-12-15
+
+### 中文
+- 修复 ZCode 4.2.0 桌面端移除 `modelProviderFamilyModes` 后自定义 API Key 供应商持续报错 `当前套餐不可用 / The current plan is unavailable` 的问题：优先识别桌面端 `defaultModelSelection` 与迁移后未选择套餐的设置，并在重载窗口或启动时持久化并优先沿用用户在扩展内已选的 API Key 模型；同步更新不可用提示文案。
+
+### English
+- Fix custom API-key providers persistently failing with `The current plan is unavailable` on ZCode desktop 4.2.0 after `modelProviderFamilyModes` was dropped: honor `defaultModelSelection` and migrated settings without an active plan selection, persist and reuse user-selected API-key recovery/default models across startup and `Reload Window`, and update the unavailable-plan guidance text.
+
 ## 2.4.0 — 2026-12-11
 
 本版本汇总并正式发布 2.3.0–2.3.1 预览版中经过验证的改进，并新增对 ZCode 4.x 桌面端（至 4.2.0）的兼容支持。以下为相较上一稳定版 2.2.9 的主要变化。

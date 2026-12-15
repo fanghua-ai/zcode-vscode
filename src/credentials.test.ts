@@ -2203,3 +2203,104 @@ test("4.x coding_plan_not_entitled allows verified Coding Plan providers while k
   assert.equal(await isSessionModelAvailable({ providerId: "builtin:bigmodel-coding-plan", modelId }), false);
   assert.equal(await resolveRuntimeForSession({ providerId: "builtin:bigmodel-coding-plan", modelId }, "4.2.0", entitledChecks), false);
 });
+
+test("4.x defaultModelSelection resolves custom and standard API-key providers without modelProviderFamilyModes", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+    providerFamilyDomain: "bigmodel",
+    providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
+  }));
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "bigmodel",
+    "oauth:bigmodel:access_token": "TEST-OAUTH",
+  }));
+  const api = mockPlanQuotaApi(t);
+
+  fs.writeFileSync(path.join(dir, "provider_config.json"), JSON.stringify({ config: {
+    defaultModelSelection: { providerId: "custom-api", modelId: "custom-model" },
+    providerConfigRules: { providerRules: [{
+      providerId: "custom-api",
+      providerName: "Custom API",
+      config: {
+        access: { type: "api-key", apiKey: "TEST-CUSTOM" },
+        api: { type: "openai-chat-completions", baseUrl: "https://custom.example.test" },
+        modelOrder: ["custom-model"],
+      },
+    }] },
+  } }));
+  const custom = await resolveRuntime({ appVersion: "4.2.0" });
+  assert.equal(custom.ok, true);
+  assert.equal(custom.runtime?.providerId, "custom-api");
+  assert.equal(custom.runtime?.modelId, "custom-model");
+  assert.equal(custom.runtime?.apiKey, "TEST-CUSTOM");
+  assert.equal(custom.runtime?.source, "custom-provider");
+  assert.equal(api.requests.length, 0);
+
+  fs.writeFileSync(path.join(dir, "provider_config.json"), JSON.stringify({ config: {
+    defaultModelSelection: { providerId: "migrated-bigmodel", modelId: "GLM-5.4" },
+    providerConfigRules: { providerRules: [{
+      providerId: "migrated-bigmodel",
+      templateId: "bigmodel-standard-api",
+      config: { access: { type: "api-key", apiKey: "TEST-STD" }, modelOrder: ["GLM-5.4"] },
+    }] },
+  } }));
+  const standard = await resolveRuntime({ appVersion: "4.2.0" });
+  assert.equal(standard.ok, true);
+  assert.equal(standard.runtime?.providerId, "migrated-bigmodel");
+  assert.equal(standard.runtime?.modelId, "GLM-5.4");
+  assert.equal(standard.runtime?.apiKey, "TEST-STD");
+  assert.equal(standard.runtime?.source, "desktop-apikey");
+  assert.equal(api.requests.length, 0);
+});
+
+test("4.x migrated setting.json without plan selection falls back to custom API-key provider when plan is unavailable", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+    providerFamilyDomain: "bigmodel",
+    providerFamilyConnectionSelections: {},
+  }));
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "bigmodel",
+    "oauth:bigmodel:access_token": "TEST-OAUTH",
+  }));
+  fs.writeFileSync(path.join(dir, "provider_config.json"), JSON.stringify({ config: {
+    providerConfigRules: { providerRules: [{
+      providerId: "deepseek",
+      providerName: "DeepSeek",
+      config: {
+        access: { type: "api-key", apiKey: "TEST-DEEPSEEK" },
+        api: { type: "openai-chat-completions", baseUrl: "https://deepseek.example.test" },
+        modelOrder: ["deepseek-chat"],
+      },
+    }] },
+  } }));
+  mockPlanQuotaApi(t);
+  const deniedChecks = { personalPlanEntitlement: async () => false, startPlanAccess: async () => "unavailable" as const };
+
+  const migrated = await resolveRuntime({ appVersion: "4.2.0", ...deniedChecks });
+  assert.equal(migrated.ok, true);
+  assert.equal(migrated.runtime?.providerId, "deepseek");
+  assert.equal(migrated.runtime?.source, "custom-provider");
+
+  // Explicit oauth mode with empty selection map still surfaces planUnavailable instead of silently using paid providers.
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+    providerFamilyDomain: "bigmodel",
+    modelProviderFamilyModes: { bigmodel: "oauth" },
+    providerFamilyConnectionSelections: {},
+  }));
+  const explicitOauth = await resolveRuntime({ appVersion: "4.2.0", ...deniedChecks });
+  assert.equal(explicitOauth.ok, false);
+  assert.equal(explicitOauth.planUnavailable, true);
+
+  // Migrated empty selection map without any configured API key still reports planUnavailable.
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+    providerFamilyDomain: "bigmodel",
+    providerFamilyConnectionSelections: {},
+  }));
+  fs.writeFileSync(path.join(dir, "provider_config.json"), JSON.stringify({ config: {
+    providerConfigRules: { providerRules: [] },
+  } }));
+  const noKeys = await resolveRuntime({ appVersion: "4.2.0", ...deniedChecks });
+  assert.equal(noKeys.ok, false);
+  assert.equal(noKeys.planUnavailable, true);
+});
