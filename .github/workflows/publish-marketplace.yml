@@ -200,7 +200,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/vsce"
-          npm install --prefix "$RUNNER_TEMP/vsce" --no-audit --no-fund --ignore-scripts @vscode/vsce@4.0.0
+          npm install --prefix "$RUNNER_TEMP/vsce" --no-audit --no-fund --ignore-scripts @vscode/vsce@4.1.1
 
       - name: Publish VSIX via Trusted Publishing (OIDC)
         env:
