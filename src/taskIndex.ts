@@ -1,4 +1,5 @@
 import { syncDesktopProject } from "./desktopProjects";
+import { cliDir, v2Dir } from "./credentials";
 import { sameWorkspacePath } from "./workspacePath";
 import { LocalizedError } from "./i18n";
 import * as fs from "fs";
@@ -67,11 +68,11 @@ export function listWorkspacePathVariants(workspacePath: string): string[] {
 }
 
 function tasksIndexPath(): string {
-  return path.join(os.homedir(), ".zcode", "v2", "tasks-index.sqlite");
+  return path.join(v2Dir(), "tasks-index.sqlite");
 }
 
 function sessionDbPath(): string {
-  return path.join(os.homedir(), ".zcode", "cli", "db", "db.sqlite");
+  return path.join(cliDir(), "db", "db.sqlite");
 }
 
 export interface SessionQuestion {

@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import {
+  CRED_KEYS,
   OrgProject,
   PlanAuth,
   usesLegacyPlanKeys,
@@ -12,6 +13,7 @@ import {
   V2Provider,
   V2Settings,
   cliDir,
+  dataBaseDir,
   hasPlanOAuthToken,
   maybeDecryptSecret,
   readStoredPlanApiKey,
@@ -25,9 +27,12 @@ import {
   createStartupStartPlanCheck,
   readStartPlanAuth,
   startPlanAuthFromCredentials,
+  startPlanFamilyFromActiveProvider,
   readCredentials,
   hasPersonalCodingPlan,
+  hasTeamCodingPlan,
   planAuthErrorDetails,
+  v2Dir,
   zcodeDir,
 } from "./credentials";
 import { readDesktopJson, readDesktopJsonWithRetry } from "./desktopJson";
@@ -165,7 +170,7 @@ function findBundledBuiltinProvider(binaryPath: string): string | undefined {
 }
 
 function findActiveBuiltinProvider(): string | undefined {
-  const root = path.join(os.homedir(), ".zcode", "v2", "runtime", "provider");
+  const root = path.join(v2Dir(), "runtime", "provider");
   if (!fs.existsSync(root)) return undefined;
   const found: { file: string; mtime: number }[] = [];
   const walk = (dir: string) => {
@@ -196,11 +201,13 @@ function findActiveBuiltinProvider(): string | undefined {
 export function appServerEnv(binaryPath: string): Record<string, string> {
   const bundled = findBundledBuiltinProvider(binaryPath);
   const active = findActiveBuiltinProvider() ?? bundled;
-  const personal = path.join(os.homedir(), ".zcode", "v2", "provider_config.json");
+  const personal = path.join(v2Dir(), "provider_config.json");
   const env: Record<string, string> = {};
   if (active) env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = active;
   if (bundled) env.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE = bundled;
   env.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = personal;
+  const base = dataBaseDir();
+  if (path.resolve(base) !== path.resolve(os.homedir())) env.ZCODE_DATA_BASE_DIR = base;
   return env;
 }
 
@@ -273,6 +280,20 @@ function loadModelWindowRules(file: string): ModelWindowRule[] {
   }
 }
 
+function inferredStartPlanFamily(
+  settings: V2Settings | null,
+  credentials?: Record<string, string> | null
+): PlanFamily | null {
+  if (settings?.providerFamilyDomain?.trim()) return null;
+  let creds = credentials;
+  if (creds === undefined) {
+    try { creds = readCredentials(); } catch { return null; }
+  }
+  if (!creds) return null;
+  const family = startPlanFamilyFromActiveProvider(creds[CRED_KEYS.activeProvider]);
+  return family && startPlanAuthFromCredentials(family, creds) ? family : null;
+}
+
 function currentAccountProviderId(): string {
   const settings = readV2Settings();
   const domain = settings?.providerFamilyDomain || "";
@@ -287,9 +308,13 @@ function currentAccountProviderId(): string {
   ) {
     return `account:${domain}-${kind}`;
   }
+  if (!domain) {
+    const inferred = inferredStartPlanFamily(settings);
+    if (inferred) return `account:${inferred}-start-plan`;
+  }
   try {
     const cli = JSON.parse(
-      fs.readFileSync(path.join(os.homedir(), ".zcode", "cli", "config.json"), "utf8")
+      fs.readFileSync(path.join(cliDir(), "config.json"), "utf8")
     ) as { model?: string };
     const m = String(cli.model || "");
     const slash = m.lastIndexOf("/");
@@ -440,7 +465,7 @@ export function desktopFamilyFingerprint(settings = readV2Settings()): string {
   const selected =
     (domain && settings?.modelProviderFamilySelectedKeys?.[domain]) || "";
   const selection = settings?.providerFamilyConnectionSelections?.[domain];
-  return JSON.stringify([domain, mode, selected, selection?.kind, selection?.productId, selection?.organizationId, selection?.projectId]);
+  return JSON.stringify([domain, mode, selected, selection?.kind, selection?.productId, selection?.organizationId, selection?.projectId, settings?.dataBaseDir || ""]);
 }
 
 /**
@@ -448,9 +473,19 @@ export function desktopFamilyFingerprint(settings = readV2Settings()): string {
  * `null` means API-key mode, a custom provider, or a plan this extension does not quota.
  * An empty kind on an oauth family is the personal coding plan.
  */
-export function readPlanSelection(settings: V2Settings | null = readV2Settings()): PlanSelection | null {
+export function readPlanSelection(
+  settings: V2Settings | null = readV2Settings(),
+  credentials?: Record<string, string> | null
+): PlanSelection | null {
   const domain = settings?.providerFamilyDomain;
-  if (!isPlanFamily(domain)) return null;
+  if (!isPlanFamily(domain)) {
+    const inferred = inferredStartPlanFamily(settings, credentials);
+    return inferred ? {
+      family: inferred,
+      kind: "start-plan",
+      providerId: builtinPlanProviderId(inferred, "start-plan"),
+    } : null;
+  }
   const mode = desktopFamilyMode(settings, domain);
   if (mode === "apiKey") return null;
   const selection = settings?.providerFamilyConnectionSelections?.[domain];
@@ -544,7 +579,7 @@ export function localLoginCanOverlapSpawn(opts?: {
   const explicit = opts?.preferredProviderId
     || parseModelOverride(opts?.modelOverride ?? "")?.providerId
     || "";
-  const plan = readPlanSelection(settings);
+  const plan = readPlanSelection(settings, credentials);
   const family = explicit
     ? (isAccountPlanProvider(explicit) || explicit.startsWith("account:") ? familyOfProvider(explicit) : undefined)
     : plan?.family;
@@ -773,7 +808,8 @@ export function buildPicker(config: RuntimeConfig | null): PickerModel[] {
     );
   }
 
-  const oauthReady = isPlanFamily(domain) && hasPlanOAuthToken(domain);
+  const inferred = inferredStartPlanFamily(settings);
+  const oauthReady = (isPlanFamily(domain) && hasPlanOAuthToken(domain)) || !!inferred;
   const activeAccount = currentAccountProviderId();
   if (mode !== "apiKey" && oauthReady && activeAccount) {
     for (const rule of loadBuiltinProviderRules(resolveBinaryPath())) {
@@ -1177,10 +1213,12 @@ export async function isSessionModelAvailable(model: { providerId: string; model
 type RuntimePlanChecks = {
   startPlanAccess?: typeof checkStartPlanAccess;
   personalPlanEntitlement?: typeof hasPersonalCodingPlan;
+  teamPlanEntitlement?: typeof hasTeamCodingPlan;
 };
 
 export function createStartupPlanChecks(): Required<RuntimePlanChecks> {
   const confirmed = new Map<PlanFamily, { apiKey: string; until: number }>();
+  const confirmedTeam = new Map<string, number>();
   return {
     startPlanAccess: createStartupStartPlanCheck(),
     async personalPlanEntitlement(family, apiKey) {
@@ -1189,6 +1227,15 @@ export function createStartupPlanChecks(): Required<RuntimePlanChecks> {
       confirmed.delete(family);
       const entitled = await hasPersonalCodingPlan(family, apiKey);
       if (entitled === true) confirmed.set(family, { apiKey, until: Date.now() + 5_000 });
+      return entitled;
+    },
+    async teamPlanEntitlement(family, team) {
+      const key = `${family}:${team.organizationId}:${team.projectId}`;
+      const until = confirmedTeam.get(key);
+      if (until && Date.now() < until) return true;
+      confirmedTeam.delete(key);
+      const entitled = await hasTeamCodingPlan(family, team);
+      if (entitled === true) confirmedTeam.set(key, Date.now() + 5_000);
       return entitled;
     },
   };
@@ -1311,7 +1358,7 @@ export async function resolveRuntime(opts?: {
     providerInventoryAuthoritative: pickerResolution.providerInventoryAuthoritative,
     exchangedLogin,
     accountPlanUnavailable: !!target || (
-      isPlanFamily(domain)
+      (isPlanFamily(domain) || !!explicitPlan)
       && mode !== "apiKey"
       && !desktopDefaultIsApiKey
       && (!opts?.preferredProviderId || isOauthCodingPlan(opts.preferredProviderId))
@@ -1386,7 +1433,16 @@ export async function resolveRuntime(opts?: {
     const modelId = pickSelectableModelId(providerId, provider, preferredModel);
     if (modelId === null) return null;
     const entitled = async (apiKey: string) => {
-      if (prefer) return true;
+      if (prefer) {
+        try {
+          const teamPlanAbsent = (await (opts?.teamPlanEntitlement ?? hasTeamCodingPlan)(family, prefer)) === false;
+          if (teamPlanAbsent) unavailablePlans.add(planKey);
+          return !teamPlanAbsent;
+        } catch (error) {
+          logWarn("Team Coding Plan entitlement unavailable; keeping resolved credentials", planAuthErrorDetails(error));
+          return true;
+        }
+      }
       // Keep a resolved personal credential when the subscription service
       // cannot confirm entitlement. The model endpoint still enforces access.
       try {
@@ -1602,6 +1658,27 @@ export async function resolveRuntime(opts?: {
         checked
       );
     }
+  } else if (explicitPlan) {
+    const { picked, checked } = await resolveSelectedPlan(explicitPlan);
+    if (picked) {
+      logInfo("Reusing ZCode desktop OAuth selection", {
+        domain: explicitPlan.family,
+        kind: explicitPlan.kind,
+        providerId: picked.providerId,
+        modelId: picked.modelId,
+      });
+      return finish(picked);
+    }
+    const fallback = tryCustomProviders();
+    if (fallback) {
+      logInfo("Using enabled custom provider", fallback.providerId);
+      return finish(fallback);
+    }
+    return fail(
+      "Could not reuse the desktop plan login",
+      "Open the ZCode desktop app, stay signed in with the same account or team, then Retry. You can also switch to a custom provider from the model chip.",
+      checked
+    );
   }
 
   // Enabled custom / third-party providers

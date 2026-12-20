@@ -23,7 +23,7 @@ export function formulaToken(source: string, block = false): FormulaToken | unde
   if (end < 0) return;
   const text = source.slice(begin, end);
   if (!text.trim() || !display && text.includes("\n")) return;
-  if (open === "$" && (/\s$/.test(text) || /[\d$]/.test(source[end + 1] ?? ""))) return;
+  if (open === "$" && (/\s$/.test(text) || /[\d$]/.test(source[end + 1] ?? "") || text.includes("`"))) return;
   let length = end + close.length;
   if (block) {
     const rest = source.slice(length);

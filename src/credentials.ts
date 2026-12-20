@@ -53,9 +53,11 @@ function normalizePlanToken(token: string | undefined): string {
 function planBusinessTokens(family: PlanFamily, credentials: Record<string, string>): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
+  const zcodeJwt = family === "bigmodel" ? normalizePlanToken(credentials[CRED_KEYS.zcodeJwtToken]) : "";
   const add = (candidate: string | undefined) => {
     const normalized = normalizePlanToken(candidate);
     if (!candidate || !normalized || seen.has(normalized)) return;
+    if (zcodeJwt && normalized === zcodeJwt) return;
     seen.add(normalized);
     out.push(candidate);
   };
@@ -72,6 +74,13 @@ function hasMatchingPlanBusinessToken(family: PlanFamily, credentials: Record<st
 }
 
 export type PlanFamily = "bigmodel" | "zai";
+
+export function startPlanFamilyFromActiveProvider(activeProvider?: string | null): PlanFamily | null {
+  const normalized = activeProvider?.trim();
+  if (normalized === "bigmodel" || normalized === "zai_cn") return "bigmodel";
+  if (normalized === "zai") return "zai";
+  return null;
+}
 
 const PLAN_HOST: Record<PlanFamily, string> = {
   bigmodel: "https://bigmodel.cn",
@@ -106,6 +115,7 @@ export interface V2Config {
 }
 
 export interface V2Settings {
+  dataBaseDir?: string;
   recentProjects?: string[];
   providerFamilyDomain?: string;
   modelProviderFamilyModes?: Record<string, string>;
@@ -239,50 +249,87 @@ export function setDesktopCredentialBinary(binary: string): void {
   desktopCredentialBinary = binary;
 }
 
+type KeyringEntryCtor = new (
+  service: string,
+  account: string,
+  options?: { linux?: { store?: string } }
+) => { getPassword(): string | null };
+const keyringEntryCtors = new Map<string, KeyringEntryCtor>();
+const cachedSystemKeys = new Map<string, { key: Buffer; fingerprint: string }>();
+
 function readSystemCredentialKey(): Buffer {
-  const candidates = [desktopCredentialBinary, ...defaultCandidatePaths(process.platform, process.env, os.homedir())];
-  const nativeRequire = createRequire(__filename);
-  const platformPrefix = `keyring-${process.platform}-${process.arch}`;
   const account = crypto.createHash("sha256").update(path.resolve(v2Dir(), "credentials.json")).digest("hex");
+  const candidates = [desktopCredentialBinary, ...defaultCandidatePaths(process.platform, process.env, os.homedir())];
   for (const binary of candidates) {
     if (!binary) continue;
-    const modules = path.resolve(path.dirname(binary), "..", "app.asar.unpacked", "node_modules", "@napi-rs");
-    let packages: string[];
-    try { packages = fs.readdirSync(modules); } catch { continue; }
-    for (const name of packages) {
-      if (name !== platformPrefix && !name.startsWith(platformPrefix + "-")) continue;
-      try {
-        const directory = path.join(modules, name);
-        const binding = fs.readdirSync(directory).find(file => /^keyring\..+\.node$/.test(file));
-        if (!binding) continue;
-        const { Entry } = nativeRequire(path.join(directory, binding));
-        const password = new Entry("ZCode Credential Encryption", account, { linux: { store: "secret-service" } }).getPassword();
-        if (typeof password === "string" && /^[A-Za-z0-9_-]{43}$/.test(password)) return Buffer.from(password, "base64url");
-      } catch { /* Try the next installed binding. */ }
+    let Entry = keyringEntryCtors.get(binary);
+    if (!Entry) {
+      const modules = path.resolve(path.dirname(binary), "..", "app.asar.unpacked", "node_modules", "@napi-rs");
+      const platformPrefix = `keyring-${process.platform}-${process.arch}`;
+      let packages: string[];
+      try { packages = fs.readdirSync(modules); } catch { continue; }
+      const nativeRequire = createRequire(__filename);
+      for (const name of packages) {
+        if (name !== platformPrefix && !name.startsWith(platformPrefix + "-")) continue;
+        try {
+          const directory = path.join(modules, name);
+          const binding = fs.readdirSync(directory).find(file => /^keyring\..+\.node$/.test(file));
+          if (!binding) continue;
+          const loaded = nativeRequire(path.join(directory, binding)) as { Entry?: KeyringEntryCtor };
+          if (typeof loaded?.Entry === "function") {
+            Entry = loaded.Entry;
+            keyringEntryCtors.set(binary, Entry);
+            break;
+          }
+        } catch { /* Try the next installed binding. */ }
+      }
     }
+    if (!Entry) continue;
+    try {
+      const password = new Entry("ZCode Credential Encryption", account, { linux: { store: "secret-service" } }).getPassword();
+      if (typeof password === "string" && /^[A-Za-z0-9_-]{43}$/.test(password)) return Buffer.from(password, "base64url");
+    } catch { /* Try the next installed binding. */ }
   }
   throw new Error("ZCode system credential store unavailable");
 }
 
-function decryptDesktopValue(value: string, env: NodeJS.ProcessEnv, keyFor: (source: string) => Buffer): string {
+function decryptDesktopValue(
+  value: string,
+  env: NodeJS.ProcessEnv,
+  keyFor: (source: string, expectedFingerprint?: string) => Buffer
+): string {
   if (!value.startsWith("enc:v2:")) return decryptValue(value, deriveCipherKey(resolveCredentialSecret(env)));
   const match = /^enc:v2:(os|env):([a-f0-9]{24}):([A-Za-z0-9_.-]+)$/.exec(value);
   if (!match) throw new Error("Invalid ZCode credential envelope");
   const [, source, fingerprint, payload] = match;
-  const key = keyFor(source);
+  const key = keyFor(source, fingerprint);
   if (crypto.createHash("sha256").update(key).digest("hex").slice(0, 24) !== fingerprint) {
     throw new Error("ZCode credential key mismatch");
   }
   return decryptValue(ENC_PREFIX + payload, key);
 }
 
-function desktopKeyReader(env: NodeJS.ProcessEnv): (source: string) => Buffer {
+function desktopKeyReader(env: NodeJS.ProcessEnv): (source: string, expectedFingerprint?: string) => Buffer {
   const keys = new Map<string, Buffer | null>();
-  return source => {
+  const credPath = path.resolve(v2Dir(), "credentials.json");
+  const loadOsKey = () => {
+    cachedSystemKeys.delete(credPath);
+    const key = readSystemCredentialKey();
+    const fingerprint = crypto.createHash("sha256").update(key).digest("hex").slice(0, 24);
+    cachedSystemKeys.set(credPath, { key, fingerprint });
+    return key;
+  };
+  return (source, expectedFingerprint) => {
     if (!keys.has(source)) {
       keys.set(source, null);
-      if (source === "os") keys.set(source, readSystemCredentialKey());
-      else {
+      if (source === "os") {
+        const cached = cachedSystemKeys.get(credPath);
+        if (cached && (!expectedFingerprint || cached.fingerprint === expectedFingerprint)) {
+          keys.set(source, cached.key);
+        } else {
+          keys.set(source, loadOsKey());
+        }
+      } else {
         const explicit = env.ZCODE_CREDENTIAL_SECRET;
         const configured = env.ZCODE_CREDENTIAL_SECRET_FILE;
         if (explicit && configured) throw new Error("Conflicting ZCode credential secret sources");
@@ -298,6 +345,11 @@ function desktopKeyReader(env: NodeJS.ProcessEnv): (source: string) => Buffer {
           keys.set(source, deriveCipherKey(secret));
         }
       }
+    } else if (source === "os" && expectedFingerprint) {
+      const existing = keys.get(source);
+      if (existing && crypto.createHash("sha256").update(existing).digest("hex").slice(0, 24) !== expectedFingerprint) {
+        keys.set(source, loadOsKey());
+      }
     }
     const key = keys.get(source);
     if (!key) throw new Error("ZCode credential key unavailable");
@@ -305,8 +357,34 @@ function desktopKeyReader(env: NodeJS.ProcessEnv): (source: string) => Buffer {
   };
 }
 
+export function bootstrapZcodeDir(): string {
+  return path.join(process.env.ZCODE_DESKTOP_HOME_DIR?.trim() || os.homedir(), ".zcode");
+}
+
+export function bootstrapV2Dir(): string {
+  return path.join(bootstrapZcodeDir(), "v2");
+}
+
+export function dataBaseDir(): string {
+  const bootstrapHome = process.env.ZCODE_DESKTOP_HOME_DIR?.trim() || os.homedir();
+  try {
+    const p = path.join(bootstrapV2Dir(), "setting.json");
+    if (fs.existsSync(p)) {
+      const raw = readDesktopJson<V2Settings>(p);
+      const base = typeof raw?.dataBaseDir === "string" ? raw.dataBaseDir.trim() : "";
+      if (base) {
+        const resolved = path.resolve(base);
+        if (fs.existsSync(resolved) || fs.existsSync(path.join(resolved, ".zcode"))) return resolved;
+      }
+    }
+  } catch { /* fall back to env or bootstrap home */ }
+  const envBase = process.env.ZCODE_DATA_BASE_DIR?.trim();
+  if (envBase) return path.resolve(envBase);
+  return bootstrapHome;
+}
+
 export function zcodeDir(): string {
-  return path.join(os.homedir(), ".zcode");
+  return path.join(dataBaseDir(), ".zcode");
 }
 
 export function v2Dir(): string {
@@ -314,7 +392,7 @@ export function v2Dir(): string {
 }
 
 export function cliDir(): string {
-  return path.join(zcodeDir(), "cli");
+  return path.join(bootstrapZcodeDir(), "cli");
 }
 
 export function readV2Config(): V2Config | null {
@@ -328,7 +406,7 @@ export function readV2Config(): V2Config | null {
 }
 
 export function readV2Settings(): V2Settings | null {
-  const p = path.join(v2Dir(), "setting.json");
+  const p = path.join(bootstrapV2Dir(), "setting.json");
   if (!fs.existsSync(p)) return null;
   try {
     return readDesktopJson<V2Settings>(p);
@@ -342,7 +420,7 @@ export async function readV2ConfigWithRetry(): Promise<V2Config | null> {
 }
 
 export async function readV2SettingsWithRetry(): Promise<V2Settings | null> {
-  try { return await readDesktopJsonWithRetry<V2Settings>(path.join(v2Dir(), "setting.json")); } catch { return null; }
+  try { return await readDesktopJsonWithRetry<V2Settings>(path.join(bootstrapV2Dir(), "setting.json")); } catch { return null; }
 }
 
 export async function readCredentialsWithRetry(env: NodeJS.ProcessEnv = process.env): Promise<Record<string, string>> {
@@ -387,15 +465,29 @@ function decryptCredentials(raw: Record<string, string>, env: NodeJS.ProcessEnv)
 export async function desktopLoginCredentialIssue(family: PlanFamily, startPlan: boolean): Promise<string | undefined> {
   try {
     const raw = await readDesktopJsonWithRetry<Record<string, string>>(path.join(v2Dir(), "credentials.json"));
-    const key = startPlan ? CRED_KEYS.zcodeJwtToken
+    const primaryKey = startPlan ? CRED_KEYS.zcodeJwtToken
       : family === "bigmodel" ? CRED_KEYS.bigmodelAccessToken : CRED_KEYS.zaiAccessToken;
-    const value = raw[key];
-    if (typeof value !== "string" || !isEncrypted(value)) return;
-    if (!value.startsWith(ENC_PREFIX) && !/^enc:v2:(os|env):/.test(value)) {
-      return "ZCODE_CREDENTIAL_FORMAT_UNSUPPORTED";
+    const inspect = (key: string): "ok" | "missing" | "ZCODE_CREDENTIAL_FORMAT_UNSUPPORTED" | "ZCODE_CREDENTIAL_KEYCHAIN_UNAVAILABLE" => {
+      const value = raw[key];
+      if (typeof value !== "string" || !value.trim()) return "missing";
+      if (!isEncrypted(value)) return "ok";
+      if (!value.startsWith(ENC_PREFIX) && !/^enc:v2:(os|env):/.test(value)) {
+        return "ZCODE_CREDENTIAL_FORMAT_UNSUPPORTED";
+      }
+      if (/^enc:v2:(os|env):/.test(value) && !maybeDecryptSecret(value)) {
+        return "ZCODE_CREDENTIAL_KEYCHAIN_UNAVAILABLE";
+      }
+      return "ok";
+    };
+    const primary = inspect(primaryKey);
+    if (primary === "ZCODE_CREDENTIAL_FORMAT_UNSUPPORTED" || primary === "ZCODE_CREDENTIAL_KEYCHAIN_UNAVAILABLE") {
+      return primary;
     }
-    if (value.startsWith("enc:v2:os:") && !maybeDecryptSecret(value)) {
-      return "ZCODE_CREDENTIAL_KEYCHAIN_UNAVAILABLE";
+    if (primary === "missing" && family === "bigmodel" && !startPlan) {
+      const linked = inspect("oauth:linked_bigmodel");
+      if (linked === "ZCODE_CREDENTIAL_FORMAT_UNSUPPORTED" || linked === "ZCODE_CREDENTIAL_KEYCHAIN_UNAVAILABLE") {
+        return linked;
+      }
     }
   } catch { /* Keep the original login failure if the file cannot be inspected. */ }
 }
@@ -451,7 +543,7 @@ export function planAuthErrorDetails(error: unknown) {
     resultCode: resultCode(response?.code ?? value?.resultCode),
     responseReason: error instanceof JsonRequestError ? error.responseReason : undefined,
     stage: error instanceof PlanAuthError ? error.stage
-      : typeof value?.stage === "string" && ["customer_info", "list_keys", "create_key", "copy_secret", "issue_project_token", "subscription_list", "start_plan_balance", "quota"].includes(value.stage) ? value.stage : undefined,
+      : typeof value?.stage === "string" && ["customer_info", "list_keys", "create_key", "copy_secret", "issue_project_token", "subscription_list", "team_plan_entitlement", "start_plan_balance", "quota"].includes(value.stage) ? value.stage : undefined,
   };
 }
 
@@ -460,6 +552,7 @@ function requestStage(url: string, method: string): string {
   return pathname.endsWith("getCustomerInfo") ? "customer_info"
     : pathname.endsWith("/access_tokens") ? "issue_project_token"
     : pathname.endsWith("/subscription/list") ? "subscription_list"
+    : pathname.endsWith("/querySubscribeDetail") ? "team_plan_entitlement"
     : pathname.endsWith("/zcode-plan/billing/balance") ? "start_plan_balance"
     : pathname.includes("/copy/") ? "copy_secret"
     : pathname.endsWith("/api_keys") ? (method === "POST" ? "create_key" : "list_keys") : "quota";
@@ -781,6 +874,7 @@ export interface PlanAuth {
 type CachedPlanToken = {
   scope: string;
   value?: PlanAuth;
+  location?: { organizationId: string; projectId: string; apiKeyId: string };
   refreshAt?: number;
   expiresAt?: number;
   pending?: Promise<PlanAuth>;
@@ -799,6 +893,7 @@ export function invalidatePlanAuth(apiKey: string): void {
       if (entry.value?.apiKey !== apiKey) continue;
       if (entry.pending) {
         entry.value = undefined;
+        entry.location = undefined;
         entry.refreshAt = undefined;
         entry.expiresAt = undefined;
       } else {
@@ -819,9 +914,15 @@ function legacyPlanKeyScope(family: PlanFamily, oauth: string, prefer?: OrgProje
   ])).digest("hex");
 }
 
-function projectTokenScope(family: PlanFamily, oauth: string, version: string, prefer?: OrgProject): string {
+function projectTokenScope(
+  family: PlanFamily,
+  oauth: string,
+  version: string,
+  prefer?: OrgProject,
+  zcodeJwt = ""
+): string {
   return crypto.createHash("sha256").update(JSON.stringify([
-    zcodeDir(), family, oauth, prefer?.organizationId, prefer?.projectId, version,
+    zcodeDir(), family, oauth, prefer?.organizationId, prefer?.projectId, version, zcodeJwt,
   ])).digest("hex");
 }
 
@@ -873,11 +974,45 @@ async function resolveLegacyPlanKey(family: PlanFamily, oauth: string, prefer?: 
   finally { current.pending = undefined; }
 }
 
+function stableAccountScope(
+  family: PlanFamily,
+  creds: Record<string, string>,
+  oauth: string,
+  prefer?: OrgProject
+): string {
+  const active = creds[CRED_KEYS.activeProvider]?.trim() || family;
+  const zcodeJwt = creds[CRED_KEYS.zcodeJwtToken]?.trim() || null;
+  let userId: string | null = null;
+  try {
+    const profile = JSON.parse(creds[`oauth:${active}:user_info`] ?? "null") as { id?: unknown; user_id?: unknown } | null;
+    const rawId = typeof profile?.id === "string" ? profile.id.trim()
+      : typeof profile?.user_id === "string" ? profile.user_id.trim() : "";
+    if (rawId) userId = rawId;
+  } catch { /* ignore */ }
+  let linkedCustomerId: string | null = null;
+  if (family === "bigmodel") {
+    try {
+      const linked = JSON.parse(creds["oauth:linked_bigmodel"] ?? "null") as { userId?: unknown; customerId?: unknown } | null;
+      if (userId && linked?.userId === userId && typeof linked?.customerId === "string" && linked.customerId.trim()) {
+        linkedCustomerId = linked.customerId.trim();
+      }
+    } catch { /* ignore */ }
+  }
+  const kindPart = prefer ? "team-coding-plan" : "individual-coding-plan";
+  const teamPart = prefer ? [prefer.organizationId, prefer.projectId] : null;
+  const identityParts = (zcodeJwt || userId || linkedCustomerId)
+    ? [zcodeJwt, linkedCustomerId, userId]
+    : [oauth];
+  return crypto.createHash("sha256").update(JSON.stringify([
+    zcodeDir(), family, kindPart, teamPart, ...identityParts,
+  ])).digest("hex");
+}
+
 async function resolveProjectToken(
   family: PlanFamily, oauth: string, version: string, prefer?: OrgProject,
-  rejectedFingerprint?: string
+  rejectedFingerprint?: string, zcodeJwt = ""
 ): Promise<PlanAuth> {
-  const scope = projectTokenScope(family, oauth, version, prefer);
+  const scope = projectTokenScope(family, oauth, version, prefer, zcodeJwt);
   let entry = planTokens.get(scope);
   if (!entry || entry.scope !== scope) {
     entry = { scope };
@@ -886,40 +1021,80 @@ async function resolveProjectToken(
   if (rejectedFingerprint && entry.value &&
       crypto.createHash("sha256").update(entry.value.apiKey).digest("hex") === rejectedFingerprint) {
     entry.value = undefined;
+    entry.location = undefined;
   }
   if (entry.value && Date.now() < entry.refreshAt!) return entry.value;
   if (entry.pending) return entry.pending;
   const current = entry;
   current.pending = (async () => {
     const login = oauth.trim().replace(/^Bearer\s+/i, "");
-    const info = await httpGetJson(`${PLAN_HOST[family]}/api/biz/customer/getCustomerInfo`, { Authorization: login });
-    const data = projectTokenData(info, "customer_info") as { organizations?: Organization[] };
-    const location = pickOrgAndProject(data, prefer);
-    if (!location || (prefer && !data.organizations?.some(org =>
-      org.organizationId === prefer.organizationId && org.projects?.some(project => project.projectId === prefer.projectId)
-    ))) throw new PlanAuthError("select_project", "project_unavailable", info);
-    if (prefer) logDebug("Plan team project selected", { stage: "select_project",
-      organizationHash: authHash(prefer.organizationId), projectHash: authHash(prefer.projectId) });
-    const url = `${PLAN_HOST[family]}/api/biz/v1/organization/${encodeURIComponent(location.organizationId)}/projects/${encodeURIComponent(location.projectId)}/api_keys`;
-    const headers = bizHeaders(!prefer && family === "zai" ? `Bearer ${login}` : login, prefer);
-    const keysResponse = await httpGetJson(url, headers);
-    const keys = projectTokenData(keysResponse, "list_keys");
-    if (!Array.isArray(keys)) throw new PlanAuthError("list_keys", "invalid_response", keysResponse);
-    const name = prefer ? ZCODE_TEAM_API_KEY_NAME : ZCODE_API_KEY_NAME;
-    const candidate = keys.find(key => key && typeof key === "object" &&
-      "name" in key && key.name === name && (!prefer || ("keyType" in key && key.keyType === TEAM_PLAN_KEY_TYPE)));
-    const key = candidate ?? projectTokenData(await httpPostJson(url, headers, {
-      name, ...(prefer ? { keyType: TEAM_PLAN_KEY_TYPE } : {}), usageScene: 1,
-    }), "create_key");
-    if (!key || typeof key !== "object" || !("apiKey" in key) ||
-        typeof key.apiKey !== "string" || !key.apiKey.trim() ||
-        (prefer && (!("name" in key) || key.name !== name || !("keyType" in key) || key.keyType !== TEAM_PLAN_KEY_TYPE))) throw new PlanAuthError(candidate ? "list_keys" : "create_key", "key_unavailable");
-    const apiKeyId = key.apiKey.trim();
-    logDebug("Plan project key available", { stage: candidate ? "list_keys" : "create_key",
-      family, team: !!prefer, keyHash: authHash(apiKeyId) });
-    const started = Date.now();
-    const tokenResponse = await httpPostJson(`${url}/${encodeURIComponent(apiKeyId)}/access_tokens`,
-      { Authorization: `Bearer ${login}` }, { clientType: "zcode", clientVersion: version });
+    const resolveLocation = async () => {
+      const info = await httpGetJson(`${PLAN_HOST[family]}/api/biz/customer/getCustomerInfo`, { Authorization: login });
+      const data = projectTokenData(info, "customer_info") as { organizations?: Organization[] };
+      const location = pickOrgAndProject(data, prefer);
+      if (!location || (prefer && !data.organizations?.some(org =>
+        org.organizationId?.trim() === prefer.organizationId.trim()
+        && org.projects?.some(project => project.projectId?.trim() === prefer.projectId.trim())
+      ))) throw new PlanAuthError("select_project", "project_unavailable", info);
+      if (prefer) logDebug("Plan team project selected", { stage: "select_project",
+        organizationHash: authHash(prefer.organizationId), projectHash: authHash(prefer.projectId) });
+      const url = `${PLAN_HOST[family]}/api/biz/v1/organization/${encodeURIComponent(location.organizationId)}/projects/${encodeURIComponent(location.projectId)}/api_keys`;
+      const headers = bizHeaders(!prefer && family === "zai" ? `Bearer ${login}` : login, prefer);
+      const keysResponse = await httpGetJson(url, headers);
+      const keys = projectTokenData(keysResponse, "list_keys");
+      if (!Array.isArray(keys)) throw new PlanAuthError("list_keys", "invalid_response", keysResponse);
+      const name = prefer ? ZCODE_TEAM_API_KEY_NAME : ZCODE_API_KEY_NAME;
+      const candidate = keys.find(key => key && typeof key === "object" &&
+        "name" in key && key.name === name && (!prefer || ("keyType" in key && key.keyType === TEAM_PLAN_KEY_TYPE)));
+      const key = candidate ?? projectTokenData(await httpPostJson(url, headers, {
+        name, ...(prefer ? { keyType: TEAM_PLAN_KEY_TYPE } : {}), usageScene: 1,
+      }), "create_key");
+      if (!key || typeof key !== "object" || !("apiKey" in key) ||
+          typeof key.apiKey !== "string" || !key.apiKey.trim() ||
+          (prefer && (!("name" in key) || key.name !== name || !("keyType" in key) || key.keyType !== TEAM_PLAN_KEY_TYPE))) throw new PlanAuthError(candidate ? "list_keys" : "create_key", "key_unavailable");
+      const apiKeyId = key.apiKey.trim();
+      logDebug("Plan project key available", { stage: candidate ? "list_keys" : "create_key",
+        family, team: !!prefer, keyHash: authHash(apiKeyId) });
+      current.location = { ...location, apiKeyId };
+      return current.location;
+    };
+
+    const issueAccessToken = async (loc: { organizationId: string; projectId: string; apiKeyId: string }) => {
+      const tokenUrl = `${PLAN_HOST[family]}/api/biz/v1/organization/${encodeURIComponent(loc.organizationId)}/projects/${encodeURIComponent(loc.projectId)}/api_keys/${encodeURIComponent(loc.apiKeyId)}/access_tokens`;
+      const hasValidFallback = () => Boolean(current.value && Date.now() < current.expiresAt!);
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await httpPostJson(tokenUrl, { Authorization: `Bearer ${login}` }, { clientType: "zcode", clientVersion: version });
+        } catch (error) {
+          const status = error instanceof JsonRequestError ? error.status : undefined;
+          if (attempt >= 2 || !isTransientPlanError(error) || hasValidFallback()) throw error;
+          if (status === 429) await new Promise(resolve => setTimeout(resolve, 250));
+          if (planTokens.get(scope) !== current) throw new Error("project_token_account_changed");
+        }
+      }
+    };
+
+    let loc = current.location ?? await resolveLocation();
+    let started = Date.now();
+    let tokenResponse: PlanResponse;
+    try {
+      tokenResponse = await issueAccessToken(loc);
+    } catch (error) {
+      const isMissingKey = (error instanceof JsonRequestError && error.code === "HTTP_STATUS" && error.status === 404)
+        || (error instanceof PlanAuthError && Number(error.response?.code) === 404);
+      if (!isMissingKey) throw error;
+      current.location = undefined;
+      loc = await resolveLocation();
+      started = Date.now();
+      tokenResponse = await issueAccessToken(loc);
+    }
+    if (Number(tokenResponse.code) === 404) {
+      current.location = undefined;
+      loc = await resolveLocation();
+      started = Date.now();
+      tokenResponse = await issueAccessToken(loc);
+    }
+    const apiKeyId = loc.apiKeyId;
     const token = projectTokenData(tokenResponse, "issue_project_token") as {
         enable?: boolean; accessToken?: string; tokenType?: string; expiresAt?: number; expiresIn?: number;
       };
@@ -937,7 +1112,8 @@ async function resolveProjectToken(
         !hasMatchingPlanBusinessToken(family, latest, oauth)) {
       throw new Error("project_token_account_changed");
     }
-    current.value = { apiKey: token.accessToken.trim(), apiKeyId, accountScope: scope };
+    const accountScope = stableAccountScope(family, latest, oauth, prefer);
+    current.value = { apiKey: token.accessToken.trim(), apiKeyId, accountScope };
     current.expiresAt = expiresAt;
     current.refreshAt = expiresAt - Math.min(120_000, (expiresAt - started) / 5);
     logInfo("Plan login resolved", { family, team: !!prefer, stage: "exchange_project_token", credentialHash: authHash(token.accessToken.trim()) });
@@ -992,11 +1168,12 @@ export async function tryPlanOAuth(
       logWarn("Desktop OAuth token is unavailable", { family });
       return storedPersonalAuth(creds);
     }
+    const zcodeJwt = creds[CRED_KEYS.zcodeJwtToken]?.trim() || "";
     const projectVersion = protocol === "project_token" ? appVersion! : PROJECT_TOKEN_FALLBACK_VERSION;
     const ordered = candidates.length <= 1 ? candidates : [...candidates].sort((left, right) => {
-      const leftCached = (protocol !== "legacy" && hasFreshCachedAuth(planTokens, projectTokenScope(family, left, projectVersion, prefer), rejectedFingerprint))
+      const leftCached = (protocol !== "legacy" && hasFreshCachedAuth(planTokens, projectTokenScope(family, left, projectVersion, prefer, zcodeJwt), rejectedFingerprint))
         || (protocol !== "project_token" && hasFreshCachedAuth(legacyPlanKeys, legacyPlanKeyScope(family, left, prefer), rejectedFingerprint));
-      const rightCached = (protocol !== "legacy" && hasFreshCachedAuth(planTokens, projectTokenScope(family, right, projectVersion, prefer), rejectedFingerprint))
+      const rightCached = (protocol !== "legacy" && hasFreshCachedAuth(planTokens, projectTokenScope(family, right, projectVersion, prefer, zcodeJwt), rejectedFingerprint))
         || (protocol !== "project_token" && hasFreshCachedAuth(legacyPlanKeys, legacyPlanKeyScope(family, right, prefer), rejectedFingerprint));
       return Number(rightCached) - Number(leftCached);
     });
@@ -1010,7 +1187,7 @@ export async function tryPlanOAuth(
           stage = "exchange_project_token";
           try {
             const auth = await resolveProjectToken(family, accessToken,
-              projectVersion, prefer, rejectedFingerprint);
+              projectVersion, prefer, rejectedFingerprint, zcodeJwt);
             return { ...auth, activeProvider: activeProvider ?? family };
           } catch (error) {
             if (protocol !== "unknown") throw error;
@@ -1400,6 +1577,50 @@ export async function hasPersonalCodingPlan(family: PlanFamily, apiKey: string):
   }
   logDebug("Personal Coding Plan entitlement resolved", { stage: "personal_plan_entitlement", family, code: resultCode(response.code), entitled });
   return entitled;
+}
+
+/** Null means the service did not establish whether the team subscription exists. */
+export async function hasTeamCodingPlan(family: PlanFamily, team: OrgProject): Promise<boolean | null> {
+  let creds: Record<string, string>;
+  try {
+    creds = await readCredentialsWithRetry();
+  } catch {
+    return null;
+  }
+  const tokens = planBusinessTokens(family, creds);
+  if (!tokens.length) return null;
+  const host = PLAN_HOST[family];
+  const url = `${host}/api/biz/team/subscribe/product/querySubscribeDetail`;
+  for (let index = 0; index < tokens.length; index++) {
+    const login = tokens[index].trim().replace(/^Bearer\s+/i, "");
+    const authorization = family === "zai" ? `Bearer ${login}` : login;
+    try {
+      const response = await httpGetJson(url, bizHeaders(authorization, team));
+      if (!bizOk(response)) {
+        if (index < tokens.length - 1 && [401, 403].includes(Number(response.code))) continue;
+        return null;
+      }
+      const data = response.data as {
+        hasSubscription?: unknown;
+        status?: unknown;
+        memberGrantStatus?: unknown;
+      } | null;
+      if (!data || typeof data.hasSubscription !== "boolean") return null;
+      let entitled: boolean | null = null;
+      if (data.hasSubscription === false) entitled = false;
+      else if (data.status === "EXPIRED") entitled = false;
+      else if (data.status === "EFFECTIVE" && data.memberGrantStatus === "UNASSIGNED") entitled = false;
+      else if (data.status === "EFFECTIVE" && data.memberGrantStatus === "VALID") entitled = true;
+      logDebug("Team Coding Plan entitlement resolved", {
+        stage: "team_plan_entitlement", family, code: resultCode(response.code), entitled,
+      });
+      return entitled;
+    } catch (error) {
+      if (index < tokens.length - 1 && isPlanAuthRejection(error)) continue;
+      throw error;
+    }
+  }
+  return null;
 }
 
 function finiteNonNegative(value: unknown): number | null {

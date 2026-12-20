@@ -14,7 +14,7 @@ test("formulas support inline and block delimiters without markdown eating subsc
 });
 
 test("streaming incomplete math and code or currency stay outside the math renderer", () => {
-  for (const source of [String.raw`$x_1`, String.raw`\[x`, "cost $3 and $5", "`$x$`", "```latex\n$x$\n```", String.raw`escaped \$x\$`]) {
+  for (const source of [String.raw`$x_1`, String.raw`\[x`, "cost $3 and $5", "`$x$`", "Use $HOME in `echo $PATH`", "```latex\n$x$\n```", String.raw`escaped \$x\$`]) {
     assert.doesNotMatch(parser.parse(source) as string, /class="katex"/);
   }
   assert.match(parser.parse(String.raw`$x_1$`) as string, /class="katex"/);

@@ -294,7 +294,15 @@ export function showImagePreview(dataUrl: string): void {
   overlay.onclick = event => { if (event.target === overlay) dismiss(); };
   overlay.onkeydown = event => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismiss(); }
-    else if (event.key === "Tab") { event.preventDefault(); close.focus(); }
+    else if (event.key === "Tab") {
+      event.preventDefault();
+      const focusable = [close, zoomOut, zoomIn, zoomFit, copyBtn];
+      const current = focusable.indexOf(document.activeElement as HTMLButtonElement);
+      const next = current < 0
+        ? (event.shiftKey ? focusable.length - 1 : 0)
+        : (current + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length;
+      focusable[next].focus();
+    }
   };
   image.addEventListener("load", paint);
   overlay.append(image, close, controls);

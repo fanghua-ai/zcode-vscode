@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
-import { createStartupStartPlanCheck, type V2Provider, hasPlanOAuthToken, usesProjectTokens, usesLegacyPlanKeys, tryPlanOAuth, fetchPlanQuota, readStartPlanAuth, readStartPlanAccess, readConfiguredProviderApiKey, readCredentialsWithRetry, readStoredPlanApiKeyWithRetry, readV2ConfigWithRetry, resolveApiKey, pickOrgAndProject, planAuthErrorDetails, invalidatePlanAuth } from "./credentials";
+import { cliDir, createStartupStartPlanCheck, type V2Provider, desktopLoginCredentialIssue, hasPlanOAuthToken, usesProjectTokens, usesLegacyPlanKeys, tryPlanOAuth, fetchPlanQuota, readStartPlanAuth, readStartPlanAccess, readConfiguredProviderApiKey, readCredentialsWithRetry, readStoredPlanApiKeyWithRetry, readV2ConfigWithRetry, readV2Settings, resolveApiKey, pickOrgAndProject, planAuthErrorDetails, invalidatePlanAuth, v2Dir, zcodeDir } from "./credentials";
 import { readDesktopJsonWithRetry } from "./desktopJson";
-import { createStartupPlanChecks, isSessionModelAvailable, mergeDesktopApiProviders, syncCliConfig, resolveProviderRequestAuth, resolveRuntime, resolveRuntimeForSession } from "./desktop";
+import { appServerEnv, createStartupPlanChecks, desktopFamilyFingerprint, isSessionModelAvailable, localLoginCanOverlapSpawn, mergeDesktopApiProviders, readPlanSelection, syncCliConfig, resolveProviderRequestAuth, resolveRuntime, resolveRuntimeForSession } from "./desktop";
 import { ZCodeClient } from "./zcodeClient";
 import { ZCodeViewProvider } from "./extension";
 import type { ExtensionContext } from "vscode";
@@ -390,6 +390,8 @@ function mockPlanQuotaApi(t: TestContext, issueToken?: () => unknown, listedKeys
       payload = { code: 0, data: { plans: [], balances: [] } };
     } else if (requestPath === "/api/biz/subscription/list") {
       payload = { code: 200, data: [{ productName: "Coding Plan", status: "VALID", inCurrentPeriod: true }] };
+    } else if (requestPath === "/api/biz/team/subscribe/product/querySubscribeDetail") {
+      payload = { code: 200, data: { hasSubscription: true, status: "EFFECTIVE", memberGrantStatus: "VALID" } };
     } else if (requestPath.endsWith("/api_keys")) {
       const isTeam = headers["bigmodel-organization"] === "org-current";
       payload = { code: 200, data: [{ name: isTeam ? "zcode-team-api-key" : "zcode-api-key", keyType: isTeam ? 2 : 1, apiKey: isTeam ? "TEST-TEAM-KEY-ID" : "TEST-PERSONAL-KEY-ID" }] };
@@ -2303,4 +2305,285 @@ test("4.x migrated setting.json without plan selection falls back to custom API-
   const noKeys = await resolveRuntime({ appVersion: "4.2.0", ...deniedChecks });
   assert.equal(noKeys.ok, false);
   assert.equal(noKeys.planUnavailable, true);
+});
+
+test("unlinked zai_cn account with empty providerFamilyDomain resolves Start Plan", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "telemetry-state.json"), JSON.stringify({ deviceMid: "a383f8b6-2933-48c1-b7da-b3e7faf51a51" }));
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: "" }));
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "zai_cn",
+    "oauth:zai_cn:access_token": "TEST-CN-OAUTH",
+    "oauth:zai_cn:user_info": JSON.stringify({ user_id: "cn-person" }),
+    zcodejwttoken: "TEST-START-JWT",
+  }));
+  assert.equal(readPlanSelection()?.family, "bigmodel");
+  assert.equal(readPlanSelection()?.kind, "start-plan");
+  assert.equal(localLoginCanOverlapSpawn(), true);
+
+  let activePlan = true;
+  const api = mockPlanQuotaApi(t);
+  api.respond((requestPath, payload) => requestPath.includes("billing/balance") ? {
+    payload: {
+      code: 0,
+      data: {
+        server_time: 2000000000,
+        plans: activePlan ? [{ user_plan_id: "start", plan_id: "zcode-v3-start-plan", status: "active" }] : [],
+        balances: activePlan ? [{ user_plan_id: "start", capabilities: ["model:glm-5.3-flash"], total_units: 100, remaining_units: 90 }] : [],
+      },
+    },
+  } : { payload });
+
+  const resolved = await resolveRuntime({ appVersion: "4.2.0" });
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.runtime?.providerId, "builtin:bigmodel-start-plan");
+  assert.equal(resolved.runtime?.modelId, "GLM-5.3-Flash");
+  assert.equal(resolved.runtime?.apiKey, "TEST-START-JWT");
+
+  activePlan = false;
+  const denied = await resolveRuntime({ appVersion: "4.2.0" });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.planUnavailable, true);
+  assert.equal(denied.failedStartPlanFamily, "bigmodel");
+});
+
+test("accountScope remains stable across OAuth/linked token rotation and changes across account or team switch", async t => {
+  const dir = fixture(t);
+  const credFile = path.join(dir, "credentials.json");
+  let creds: Record<string, string> = {
+    "oauth:active_provider": "bigmodel",
+    "oauth:bigmodel:access_token": "TEST-PRIMARY-1",
+    "oauth:bigmodel:user_info": JSON.stringify({ id: "user-1" }),
+    "oauth:linked_bigmodel": JSON.stringify({ userId: "user-1", customerId: "cust-1", accessToken: "TEST-LINKED-1" }),
+    zcodejwttoken: "TEST-JWT-1",
+  };
+  const write = () => fs.writeFileSync(credFile, JSON.stringify(creds));
+  write();
+  mockPlanQuotaApi(t);
+
+  const first = await tryPlanOAuth("bigmodel", undefined, "4.2.0");
+  assert.ok(first?.accountScope);
+
+  // Rotating linked_bigmodel token preserves accountScope for the same account.
+  creds = {
+    ...creds,
+    "oauth:linked_bigmodel": JSON.stringify({ userId: "user-1", customerId: "cust-1", accessToken: "TEST-LINKED-2" }),
+  };
+  write();
+  const rotatedLinked = await tryPlanOAuth("bigmodel", undefined, "4.2.0");
+  assert.equal(rotatedLinked?.accountScope, first.accountScope);
+
+  // Changing JWT (new login lifecycle) changes accountScope.
+  creds = { ...creds, zcodejwttoken: "TEST-JWT-2" };
+  write();
+  const reLogged = await tryPlanOAuth("bigmodel", undefined, "4.2.0");
+  assert.notEqual(reLogged?.accountScope, first.accountScope);
+
+  // Team selection includes team project identity in accountScope.
+  const teamAuth = await tryPlanOAuth("bigmodel", { organizationId: "org-current", projectId: "project-current" }, "4.2.0");
+  assert.ok(teamAuth?.accountScope);
+  assert.notEqual(teamAuth.accountScope, reLogged?.accountScope);
+});
+
+test("custom dataBaseDir and ZCODE_DESKTOP_HOME_DIR redirect credentials and provider config while keeping bootstrap setting.json", async t => {
+  const bootstrapDir = fixture(t);
+  const bootstrapHome = path.dirname(path.dirname(bootstrapDir));
+  const customRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-custom-data-"));
+  const customV2 = path.join(customRoot, ".zcode", "v2");
+  fs.mkdirSync(customV2, { recursive: true });
+  t.after(() => fs.rmSync(customRoot, { recursive: true, force: true }));
+
+  fs.writeFileSync(path.join(bootstrapDir, "setting.json"), JSON.stringify({
+    dataBaseDir: customRoot,
+    providerFamilyDomain: "bigmodel",
+    providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
+  }));
+  fs.writeFileSync(path.join(customV2, "provider_config.json"), JSON.stringify({
+    config: {
+      defaultModelSelection: { providerId: "custom-dir-api", modelId: "custom-model" },
+      providerConfigRules: {
+        providerRules: [{
+          providerId: "custom-dir-api",
+          providerName: "Custom Dir API",
+          config: {
+            access: { type: "api-key", apiKey: "TEST-CUSTOM-DIR-KEY" },
+            api: { type: "openai-chat-completions", baseUrl: "https://dir.example.test" },
+            modelOrder: ["custom-model"],
+          },
+        }],
+      },
+    },
+  }));
+
+  assert.equal(zcodeDir(), path.join(path.resolve(customRoot), ".zcode"));
+  assert.equal(v2Dir(), path.join(path.resolve(customRoot), ".zcode", "v2"));
+  assert.equal(cliDir(), path.join(path.resolve(bootstrapHome), ".zcode", "cli"));
+  assert.equal(appServerEnv("/bin/zcode").ZCODE_DATA_BASE_DIR, path.resolve(customRoot));
+  assert.equal(readV2Settings()?.providerFamilyDomain, "bigmodel");
+  assert.notEqual(
+    desktopFamilyFingerprint({ providerFamilyDomain: "bigmodel", dataBaseDir: "/a" }),
+    desktopFamilyFingerprint({ providerFamilyDomain: "bigmodel", dataBaseDir: "/b" })
+  );
+
+  const resolved = await resolveRuntime({ appVersion: "4.2.0" });
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.runtime?.providerId, "custom-dir-api");
+  assert.equal(resolved.runtime?.apiKey, "TEST-CUSTOM-DIR-KEY");
+
+  const envHome = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-env-home-"));
+  fs.mkdirSync(path.join(envHome, ".zcode", "v2"), { recursive: true });
+  fs.writeFileSync(path.join(envHome, ".zcode", "v2", "setting.json"), JSON.stringify({ providerFamilyDomain: "zai" }));
+  const prevEnv = process.env.ZCODE_DESKTOP_HOME_DIR;
+  const prevDataBaseEnv = process.env.ZCODE_DATA_BASE_DIR;
+  process.env.ZCODE_DESKTOP_HOME_DIR = envHome;
+  delete process.env.ZCODE_DATA_BASE_DIR;
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.ZCODE_DESKTOP_HOME_DIR;
+    else process.env.ZCODE_DESKTOP_HOME_DIR = prevEnv;
+    if (prevDataBaseEnv === undefined) delete process.env.ZCODE_DATA_BASE_DIR;
+    else process.env.ZCODE_DATA_BASE_DIR = prevDataBaseEnv;
+    fs.rmSync(envHome, { recursive: true, force: true });
+  });
+  assert.equal(zcodeDir(), path.join(envHome, ".zcode"));
+  assert.equal(readV2Settings()?.providerFamilyDomain, "zai");
+});
+
+test("custom non-empty providerFamilyDomain does not infer Start Plan and unentitled inferred Start Plan falls back to custom provider", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "zai_cn",
+    zcodejwttoken: "TEST-UNLINKED-JWT",
+  }));
+  fs.writeFileSync(path.join(dir, "provider_config.json"), JSON.stringify({
+    config: {
+      defaultModelSelection: { providerId: "custom-fallback", modelId: "custom-model" },
+      providerConfigRules: {
+        providerRules: [{
+          providerId: "custom-fallback",
+          providerName: "Custom Fallback",
+          config: {
+            access: { type: "api-key", apiKey: "TEST-FALLBACK-KEY" },
+            api: { type: "openai-chat-completions", baseUrl: "https://fallback.example.test" },
+            modelOrder: ["custom-model"],
+          },
+        }],
+      },
+    },
+  }));
+
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({ providerFamilyDomain: "custom.example" }));
+  assert.equal(readPlanSelection(), null);
+
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({}));
+  const fallback = await resolveRuntime({
+    appVersion: "4.2.0",
+    startPlanAccess: async () => "unavailable",
+  });
+  assert.equal(fallback.ok, true);
+  assert.equal(fallback.runtime?.providerId, "custom-fallback");
+  assert.equal(fallback.runtime?.apiKey, "TEST-FALLBACK-KEY");
+});
+
+test("stale zcodejwttoken in oauth:bigmodel:access_token is filtered and unreadable enc:v2:env is diagnosed", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "bigmodel",
+    "oauth:bigmodel:access_token": "Bearer TEST-SAME-JWT",
+    zcodejwttoken: "TEST-SAME-JWT",
+  }));
+  const api = mockPlanQuotaApi(t);
+  assert.equal(await tryPlanOAuth("bigmodel", undefined, "4.2.0"), null);
+  assert.equal(api.requests.length, 0);
+
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "bigmodel",
+    "oauth:bigmodel:access_token": "enc:v2:env:000000000000000000000000:aabbcc.ddeeff.112233",
+  }));
+  assert.equal(await desktopLoginCredentialIssue("bigmodel", false), "ZCODE_CREDENTIAL_KEYCHAIN_UNAVAILABLE");
+});
+
+test("Team Plan subscription entitlement rejects expired or unassigned teams and keeps transient failures", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "setting.json"), JSON.stringify({
+    providerFamilyDomain: "bigmodel",
+    providerFamilyConnectionSelections: {
+      bigmodel: { kind: "team-coding-plan", productId: "prod-1", organizationId: "org-current", projectId: "project-current" },
+    },
+  }));
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "bigmodel",
+    "oauth:bigmodel:access_token": "TEST-OAUTH",
+  }));
+
+  let detailResponse: { status?: number; payload: unknown } = {
+    payload: { code: 200, data: { hasSubscription: true, status: "EFFECTIVE", memberGrantStatus: "VALID" } },
+  };
+  const api = mockPlanQuotaApi(t);
+  api.respond((requestPath, payload) =>
+    requestPath === "/api/biz/team/subscribe/product/querySubscribeDetail" ? detailResponse : { payload }
+  );
+
+  const valid = await resolveRuntime({ appVersion: "4.2.0" });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.runtime?.source, "desktop-team-oauth");
+
+  for (const data of [
+    { hasSubscription: false },
+    { hasSubscription: true, status: "EXPIRED", memberGrantStatus: "VALID" },
+    { hasSubscription: true, status: "EFFECTIVE", memberGrantStatus: "UNASSIGNED" },
+  ]) {
+    detailResponse = { payload: { code: 200, data } };
+    const denied = await resolveRuntime({ appVersion: "4.2.0" });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.planUnavailable, true);
+  }
+
+  detailResponse = { status: 503, payload: { code: 503 } };
+  const outage = await resolveRuntime({ appVersion: "4.2.0" });
+  assert.equal(outage.ok, true);
+});
+
+test("PAT location cache skips redundant api_keys discovery, retries transient 503 once on initial issue, and recovers on 404", async t => {
+  const dir = fixture(t);
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({
+    "oauth:active_provider": "bigmodel",
+    "oauth:bigmodel:access_token": "TEST-PAT-CACHE-OAUTH",
+  }));
+  let issued = 0;
+  let tokenOverride: ((attempt: number) => { status?: number; payload: unknown }) | undefined;
+  let tokenAttempts = 0;
+  const api = mockPlanQuotaApi(t);
+  api.respond((requestPath, payload) => {
+    if (!requestPath.endsWith("/access_tokens")) return { payload };
+    tokenAttempts++;
+    if (tokenOverride) return tokenOverride(tokenAttempts);
+    return { payload: { code: 200, data: { accessToken: `TEST-PAT-${++issued}`, tokenType: "Bearer", expiresIn: 600, expiresAt: Date.now() / 1000 + 600 } } };
+  });
+
+  // Initial issue fails 503 once, retries once without valid fallback, and succeeds.
+  tokenOverride = attempt => attempt === 1
+    ? { status: 503, payload: { code: 503 } }
+    : { payload: { code: 200, data: { accessToken: `TEST-PAT-${++issued}`, tokenType: "Bearer", expiresIn: 600, expiresAt: Date.now() / 1000 + 600 } } };
+  const first = await tryPlanOAuth("bigmodel", undefined, "4.2.0");
+  assert.equal(first?.apiKey, "TEST-PAT-1");
+  assert.equal(api.requests.filter(r => r.path.endsWith("/api_keys")).length, 1);
+
+  // Routine pre-expiry refresh reuses cached location without calling getCustomerInfo or api_keys again.
+  const originalNow = Date.now;
+  t.after(() => { Date.now = originalNow; });
+  Date.now = () => originalNow() + 500_000;
+  tokenOverride = undefined;
+  const second = await tryPlanOAuth("bigmodel", undefined, "4.2.0");
+  assert.equal(second?.apiKey, "TEST-PAT-2");
+  assert.equal(api.requests.filter(r => r.path.endsWith("/api_keys")).length, 1);
+
+  // Next refresh hits 404 on /access_tokens -> clears cached location and re-discovers api_keys once.
+  Date.now = () => originalNow() + 1_000_000;
+  tokenAttempts = 0;
+  tokenOverride = attempt => attempt === 1
+    ? { status: 404, payload: { code: 404 } }
+    : { payload: { code: 200, data: { accessToken: `TEST-PAT-${++issued}`, tokenType: "Bearer", expiresIn: 600, expiresAt: Date.now() / 1000 + 600 } } };
+  const recovered = await tryPlanOAuth("bigmodel", undefined, "4.2.0");
+  assert.equal(recovered?.apiKey, "TEST-PAT-3");
+  assert.equal(api.requests.filter(r => r.path.endsWith("/api_keys")).length, 2);
 });

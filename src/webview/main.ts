@@ -1540,10 +1540,16 @@ function renderUsagePanel(): void {
   applyUsageVisibility();
 }
 
+let toastTimer = 0;
+
 function showToast(text: string): void {
   toastEl.textContent = text;
   toastEl.classList.add("show");
-  setTimeout(() => toastEl.classList.remove("show"), 1400);
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastEl.classList.remove("show");
+    toastTimer = 0;
+  }, 1400);
 }
 
 let greetingTimer = 0;
@@ -7209,14 +7215,17 @@ function addExplicitChip(chip: ContextChip): boolean {
   return true;
 }
 
-function addExplicitSessionReference(reference: SessionReference): void {
-  if (referenceSessions.some(session => session.sessionId === reference.sessionId)) {
-    const remaining = explicitSessionRefs.filter(item => item.sessionId !== reference.sessionId);
-    if (remaining.length >= MAX_MESSAGE_REFERENCES) { showToast(t("每条消息最多添加 {0} 个会话引用。", { 0: MAX_MESSAGE_REFERENCES })); return; }
-    explicitSessionRefs = [...remaining, { sessionId: reference.sessionId, title: reference.title }];
-    renderComposerChips();
-    persistComposerDraft();
+function addExplicitSessionReference(reference: SessionReference): boolean {
+  if (!referenceSessions.some(session => session.sessionId === reference.sessionId)) return false;
+  const remaining = explicitSessionRefs.filter(item => item.sessionId !== reference.sessionId);
+  if (remaining.length >= MAX_MESSAGE_REFERENCES) {
+    showToast(t("每条消息最多添加 {0} 个会话引用。", { 0: MAX_MESSAGE_REFERENCES }));
+    return false;
   }
+  explicitSessionRefs = [...remaining, { sessionId: reference.sessionId, title: reference.title }];
+  renderComposerChips();
+  persistComposerDraft();
+  return true;
 }
 
 function activeChips(): ContextChip[] { return [...explicitChips]; }
@@ -7514,8 +7523,7 @@ const mentions = fileMentions(input, document.getElementById("composer")!, compo
     if (sessionId !== composerDraftKey() || (holdStreams && !startupWait)) return false;
     if (choice.kind === "session") {
       if (!sessionConnected) return false;
-      addExplicitSessionReference(choice.session);
-      return;
+      return addExplicitSessionReference(choice.session);
     }
     const file = choice.file;
     if (/\.(png|jpe?g|webp|gif)$/i.test(file.path)) {
@@ -8199,6 +8207,7 @@ input.addEventListener("focus", () => renderSlashMenu());
 
 titleEl.addEventListener("focus", () => beginTitleEdit());
 titleEl.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === "Enter") {
     e.preventDefault();
     e.stopPropagation();
@@ -8537,6 +8546,7 @@ overlay.addEventListener("click", (e) => {
 });
 overlaySearch.addEventListener("input", () => rebuildOverlay(overlaySearch.value, true));
 overlaySearch.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
     e.stopPropagation();
@@ -8561,6 +8571,7 @@ connStatus.addEventListener("keydown", (event) => {
 document.getElementById("setup-close")!.addEventListener("click", hideSetup);
 
 window.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key !== "Escape") return;
   if (!settingsMenu.hidden) {
     if (settingsMenu.contains(document.activeElement)) return;
@@ -9004,6 +9015,7 @@ window.addEventListener("message", (event) => {
       if (typeof msg.viewGen === "number") viewGen = msg.viewGen;
       sessionConnected = false;
       workspaceRequired = false;
+      setGenerating(false);
       clearStartupWait();
       setStatus("warn", msg.planUnavailable ? t("当前套餐不可用") : msg.reason || t("Setup needed"));
       showSetup(msg.reason || t("Setup needed"), msg.hint || "", msg.picker || [], msg.planUnavailable === true, msg.recoveryStage);
@@ -9014,6 +9026,7 @@ window.addEventListener("message", (event) => {
       workspaceRequired = msg.pathBlocked ? "path" : "folder";
       lastSetup = null;
       sessionConnected = false;
+      setGenerating(false);
       clearStartupWait();
       hideSetup();
       setConnStatus("warn", t(msg.pathBlocked ? "工作区路径需要确认" : "请先打开文件夹"));
@@ -9061,6 +9074,7 @@ window.addEventListener("message", (event) => {
       }
       else if (msg.status === "connecting" || msg.status === "resolving_credentials") {
         sessionConnected = false;
+        setGenerating(false);
         if (msg.phase === "starting" || msg.phase === "restoring") beginStartupWait(msg.phase, Number(msg.waitedSeconds) || 0);
         else {
           clearStartupWait();

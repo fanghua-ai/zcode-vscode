@@ -140,6 +140,7 @@ export const messages: Record<string, string> = {
   "适应窗口": "Fit to window",
   "复制图片": "Copy image",
   "图片已复制": "Image copied",
+  "复制图片失败": "Failed to copy image",
   "模型已切换": "Model switched",
   "切换到模型": "Switched to model",
   "模型已切换 {0} → {1}": "Model switched {0} → {1}",

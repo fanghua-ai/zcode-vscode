@@ -54,7 +54,7 @@ import { materializeGitDiff, type StructuredPatch } from "./conversation";
 import { DiffDocuments } from "./diffDocuments";
 import { sameWorkspacePath, preferredWorkspacePath } from "./workspacePath";
 import { normalizeNewSessionDefaults, type NewSessionDefaults, type SessionModelChoice } from "./newSessionDefaults";
-import { desktopLoginCredentialIssue, readConfiguredProviderApiKey, readStartPlanAuth, readV2Config, readV2Settings, setDesktopCredentialBinary, v2Dir } from "./credentials";
+import { bootstrapV2Dir, desktopLoginCredentialIssue, readConfiguredProviderApiKey, readStartPlanAuth, readV2Config, readV2Settings, setDesktopCredentialBinary, v2Dir } from "./credentials";
 import { BUILTIN_QUOTA_ADAPTERS, buildQuotaAdapterRegistry, fetchQuotaAdapter, quotaSecretStorageKey, type QuotaAdapterConfig } from "./quotaAdapters";
 import {
   loadTaskFlags,
@@ -370,25 +370,44 @@ function watchDirectory(dir: string, onName: (name: string) => void, logLabel: s
 }
 
 function watchDesktopFamily(onChange: () => void): vscode.Disposable {
-  const dir = v2Dir();
+  const bootstrapDir = bootstrapV2Dir();
+  const resolvedBootstrap = path.resolve(bootstrapDir);
+  let watchedDataDir = "";
+  let dataWatcher: vscode.Disposable | null = null;
   let last = desktopFamilyFingerprint();
   let timer: NodeJS.Timeout | undefined;
+  const syncDataWatcher = () => {
+    const resolvedData = path.resolve(v2Dir());
+    const target = resolvedData === resolvedBootstrap ? "" : resolvedData;
+    if (target === watchedDataDir) return;
+    dataWatcher?.dispose();
+    dataWatcher = null;
+    watchedDataDir = target;
+    if (target) {
+      dataWatcher = watchDirectory(target, (name) => {
+        if (!name || name === "config.json") fire();
+      }, "Could not watch ZCode desktop data directory");
+    }
+  };
   const fire = () => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
+      syncDataWatcher();
       const next = desktopFamilyFingerprint();
       if (next === last) return;
       last = next;
       onChange();
     }, 400);
   };
-  const watching = watchDirectory(dir, (name) => {
-    if (!name || name === "setting.json" || name === "config.json") fire();
+  const bootstrapWatcher = watchDirectory(bootstrapDir, (name) => {
+    if (!name || name === "setting.json" || (!watchedDataDir && name === "config.json")) fire();
   }, "Could not watch ZCode desktop settings");
+  syncDataWatcher();
   return {
     dispose: () => {
       if (timer) clearTimeout(timer);
-      watching.dispose();
+      bootstrapWatcher.dispose();
+      dataWatcher?.dispose();
     },
   };
 }

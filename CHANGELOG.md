@@ -1,5 +1,33 @@
 # 更新日志 / Changelog
 
+## 2.4.2 — 2026-12-20
+
+### 中文
+- 进一步加固 ZCode 桌面端登录与套餐认证兼容性：
+  - 支持未关联 BigModel 的国内新账号（`zai_cn`）在未写入 `providerFamilyDomain` 时直接使用 Start Plan，并在套餐不可用时允许回退至已启用的自定义供应商；
+  - 统一 `accountScope` 为稳定账号与团队身份，避免桌面端后台轮换 OAuth 或关联令牌时导致进行中的请求误判账号变更；
+  - 支持桌面端自定义数据目录（`dataBaseDir` / `ZCODE_DATA_BASE_DIR` / `ZCODE_DESKTOP_HOME_DIR`）与动态目录切换监听，同步读取自定义目录下的任务索引，并缓存系统钥匙串读取、过滤误存入的旧版 `zcodejwttoken`、补充本地凭据加密失败诊断；
+  - 新增团队 Coding Plan 订阅与席位有效性校验，支持项目令牌位置复用及首次换证临时错误自动重试。
+- 修复多项界面与交互问题：
+  - 为会话重命名、搜索浮窗与全局快捷键补充输入法组合输入（IME）保护，避免选词时误触发确认、取消或关闭浮窗；
+  - 修复行内 `$...$` 公式解析可能跨越反引号代码段的问题；
+  - 在重连、进入登录引导或等待打开工作区时自动复位生成状态，避免停止按钮与计时器残留；
+  - 修复连续提示（toast）互相提前关闭的问题，完善图片预览弹窗的 `Tab` 焦点循环，并补齐“复制图片失败”的多语言文案；
+  - 修复引用会话达到上限时仍清除输入草稿的问题。
+
+### English
+- Harden ZCode desktop sign-in and plan authentication compatibility:
+  - Support unlinked `zai_cn` accounts using Start Plan even when `providerFamilyDomain` is unset, and allow falling back to an enabled custom provider if the inferred plan is unavailable;
+  - Keep `accountScope` anchored to stable account and team identities so background OAuth or linked-token rotations no longer interrupt active turns;
+  - Support custom ZCode desktop data directories (`dataBaseDir` / `ZCODE_DATA_BASE_DIR` / `ZCODE_DESKTOP_HOME_DIR`) with dynamic directory watching and task-index path alignment, cache OS keyring reads, filter mis-stored legacy `zcodejwttoken` values, and expand credential diagnostics;
+  - Validate Team Coding Plan subscription and seat entitlement, reuse project key locations across PAT refreshes, and retry transient initial PAT-issue errors once.
+- Fix UI and interaction bugs:
+  - Guard session rename, search overlay, and global `Escape` handlers during IME composition so candidate confirmation does not prematurely submit, cancel, or close overlays;
+  - Prevent inline `$...$` math parsing from scanning across backtick code spans;
+  - Reset the generating state when entering setup, workspace-required, or connecting states so the stop button and activity timer do not get stuck;
+  - Clear overlapping toast timers, cycle `Tab` focus properly inside the image preview dialog, and add missing translations for failed image copy notifications;
+  - Preserve mention query text when adding a session reference fails or exceeds the per-message limit.
+
 ## 2.4.1 — 2026-12-15
 
 ### 中文
