@@ -16,6 +16,6 @@
 
 问题与功能建议请提交到 [GitHub Issues](https://github.com/fanghua-ai/zcode-vscode/issues)，也可使用 [Marketplace Q&A](https://marketplace.visualstudio.com/items?itemName=fanghua.zcode-desktop-chat#qna)。附上系统、VS Code／扩展／桌面端版本、操作步骤和脱敏日志。不要公开凭据文件、令牌、API Key、带签名的图片地址、私有源码或完整会话库；诊断信息也需自行检查后再分享。
 
-项目代码使用 [MIT 许可证](LICENSE)，Lucide 图标的第三方许可见同一文件。发布包另含 [第三方声明](THIRD-PARTY-NOTICES.txt)，附上实际打包依赖的许可原文；公式资源仍保留其许可证。ZCode 桌面端、运行时、账号和商标不属于本仓库，不随开源一并授权或分发。
+项目代码使用 [MITNC-1.0 许可证](LICENSE)（MIT + No Claude License）；向本仓库提交贡献即视为同意按仓库当前许可证发布。发布包另含 [第三方声明](THIRD-PARTY-NOTICES.txt)，附上 Lucide 图标及实际打包依赖的许可原文；公式资源仍保留其许可证。ZCode 桌面端、运行时、账号和商标不属于本仓库，不随仓库一并授权或分发。
 
 回归样例只保留复现所需的结构和边界条件。会话编号、标题、工作区路径、供应商名称、业务正文及数字均应改为虚构数据；URL 使用示例域名或本机假服务，图片使用合成素材。不得直接复制真实会话段落或公司资料，也不要把待拦截的真实秘密再次写进测试断言或公开审计记录。涉及中文、路径大小写、编码、特殊标点的缺陷，脱敏时仍须保留这些触发条件和对应断言。
