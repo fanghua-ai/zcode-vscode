@@ -3965,6 +3965,51 @@ await test('reply selections survive VS Code clipboard command focus recovery',(
   check(compactReq&&!compactReq.planMode,'/compact unexpectedly carried planMode: true');
   check(!document.getElementById('plan-indicator').hidden,'/compact unexpectedly cleared the active plan chip');
  });
+ await test('narrow composer respects fold/icon switches, re-folding collapses controls, language updates thought labels, and empty context meter hides',()=>{
+  reset('chrome-switches');
+  const beforeWidth=document.body.style.width;
+  try{
+   document.body.style.width='340px';
+   emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+   emit({type:'session_controls',mode:'build',baseMode:'build',thoughtEnabled:true,thoughtLevel:'high',thoughtLevels:[{value:'low',label:'低'},{value:'high',label:'高'}]});
+   const foldBox=document.getElementById('fold-session-controls');
+   const iconBox=document.getElementById('session-controls-icons');
+   const toggle=document.getElementById('controls-toggle');
+   const modeChip=document.getElementById('mode-chip');
+   const thoughtChip=document.getElementById('thought-chip');
+   check(document.documentElement.dataset.foldSessionControls==='false','narrow width forced fold on');
+   check(document.documentElement.dataset.sessionControlsIcons==='false','narrow width forced icons on');
+   check(getComputedStyle(modeChip).display!=='none','mode chip hidden while fold is off');
+   foldBox.click();
+   check(document.documentElement.dataset.foldSessionControls==='true'&&getComputedStyle(modeChip).display==='none','fold switch did not fold controls');
+   toggle.click();
+   check(document.documentElement.dataset.sessionControlsOpen==='true'&&getComputedStyle(modeChip).display!=='none','toggle did not expand controls');
+   foldBox.click();
+   check(document.documentElement.dataset.foldSessionControls==='false','fold switch did not unfold controls');
+   foldBox.click();
+   check(document.documentElement.dataset.sessionControlsOpen==='false'&&getComputedStyle(modeChip).display==='none','re-enabling fold stayed expanded instead of folding');
+   foldBox.click();
+   iconBox.click();
+   check(document.documentElement.dataset.sessionControlsIcons==='true'&&modeChip.classList.contains('icon-chip'),'icon switch did not enable icon mode');
+   iconBox.click();
+   check(document.documentElement.dataset.sessionControlsIcons==='false'&&!modeChip.classList.contains('icon-chip'),'icon switch did not restore text mode');
+
+   emit({type:'ui_language',language:'en',setting:'en'});
+   thoughtChip.click();
+   const labels=[...document.querySelectorAll('#popover-list .oi-title')].map(el=>el.textContent||'');
+   check(labels.some(text=>text.includes('High'))&&!labels.some(text=>text.includes('高')),'thought picker kept stale Chinese labels after switching to English: '+labels.join(', '));
+   document.body.dispatchEvent(new MouseEvent('mousedown',{bubbles:true}));
+   emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+
+   emit({type:'context_usage',used:10,max:100,quota:[]});
+   emit({type:'composer_chrome',chrome:{showUsageChevron:false,showContextRing:false,showFiveHourRing:true}});
+   check(document.getElementById('context-meter').hidden,'context meter remained visible when chevron and context ring are off and no five-hour ring exists');
+   emit({type:'composer_chrome',chrome:{showUsageChevron:true,showContextRing:true,showFiveHourRing:true}});
+   check(!document.getElementById('context-meter').hidden,'context meter did not reappear');
+  }finally{
+   document.body.style.width=beforeWidth;
+  }
+ });
  await new Promise(r=>setTimeout(r,30));
  clearInterval(window.auditFrameKeepAlive);
  const pre=document.createElement('pre');pre.id='audit-results';pre.textContent=JSON.stringify({tests,errors:window.browserErrors || []});document.body.appendChild(pre);if(tests.some(t=>!t.pass)) document.body.setAttribute('data-smoke','failed');

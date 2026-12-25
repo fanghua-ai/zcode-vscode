@@ -1185,9 +1185,10 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         if (!key || !(key in current) || typeof msg.enabled !== "boolean") break;
         try {
           await this.context.globalState.update("composerChrome", { ...current, [key]: msg.enabled });
-          this.pushChrome();
         } catch (e) {
           logWarn("composer chrome save failed", e);
+        } finally {
+          this.pushChrome();
         }
         break;
       }
@@ -1195,9 +1196,10 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         const defaults = normalizeNewSessionDefaults(msg.defaults);
         try {
           await this.context.globalState.update(NEW_SESSION_DEFAULTS_KEY, defaults);
-          this.pushNewSessionDefaults();
         } catch (error) {
           logWarn("new-session defaults save failed", error);
+        } finally {
+          this.pushNewSessionDefaults();
         }
         break;
       }

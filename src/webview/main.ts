@@ -1286,6 +1286,9 @@ function applyUsageVisibility(): void {
   contextMeter.title = enabled ? label : "";
   contextMeter.setAttribute("aria-label", label);
   contextMeter.setAttribute("aria-expanded", String(enabled && usagePanelOpen));
+  const showContext = document.documentElement.dataset.showContextRing !== "false";
+  const showFiveHour = document.documentElement.dataset.showFiveHourRing !== "false" && !fiveHourRingTip.hidden;
+  contextMeter.hidden = !enabled && !showContext && !showFiveHour;
 }
 
 function tipLines(lines: Array<string | undefined>): string {
@@ -8477,49 +8480,34 @@ modelInitialsOnlyInput?.addEventListener("change", () => {
   post({ type: "setModelInitialsOnly", enabled: modelInitialsOnlyInput.checked });
 });
 function applyComposerChrome(chrome: {
+  frostedGlass?: boolean;
   showQuestionJump?: boolean;
   showUsageChevron?: boolean;
   showContextRing?: boolean;
   showFiveHourRing?: boolean;
   showConnectionStatus?: boolean;
+  sessionControlsIcons?: boolean;
+  foldSessionControls?: boolean;
 }): void {
   for (const input of settingsMenu.querySelectorAll<HTMLInputElement>("input[data-chrome]")) {
     const key = input.dataset.chrome as keyof typeof chrome;
-    const on = chrome[key] !== false;
+    if (typeof chrome[key] !== "boolean") continue;
+    const on = chrome[key]!;
     document.documentElement.dataset[key] = String(on);
     input.checked = on;
   }
   applyQuestionRailVisibility();
   applyUsageVisibility();
   applyControlFold();
-  applyNarrowComposer();
 }
 const controlsToggle = document.getElementById("controls-toggle") as HTMLButtonElement;
 let sessionControlsOpen = vscode.getState()?.sessionControlsOpen === true;
-let narrowComposer = false;
-let narrowControlsOpen = sessionControlsOpen;
-function savedControlFlag(id: string): boolean {
-  return (document.getElementById(id) as HTMLInputElement | null)?.checked === true;
-}
-function applyNarrowComposer(): void {
-  const width = composerEl.clientWidth;
-  const narrow = width > 0 && width < 420;
-  const icons = narrow ? "true" : String(savedControlFlag("session-controls-icons"));
-  const fold = narrow ? "true" : String(savedControlFlag("fold-session-controls"));
-  const root = document.documentElement;
-  const changed = narrow !== narrowComposer || root.dataset.sessionControlsIcons !== icons || root.dataset.foldSessionControls !== fold;
-  if (!changed) return;
-  if (narrow && !narrowComposer) {
-    narrowControlsOpen = sessionControlsOpen;
-    sessionControlsOpen = false;
-  } else if (!narrow && narrowComposer) sessionControlsOpen = narrowControlsOpen;
-  narrowComposer = narrow;
-  root.dataset.sessionControlsIcons = icons;
-  root.dataset.foldSessionControls = fold;
-  applyControlFold();
-}
 function applyControlFold(): void {
   const fold = document.documentElement.dataset.foldSessionControls === "true";
+  if (!fold && sessionControlsOpen) {
+    sessionControlsOpen = false;
+    vscode.setState({ ...(vscode.getState() ?? {}), sessionControlsOpen: false });
+  }
   const open = fold && sessionControlsOpen;
   document.documentElement.dataset.sessionControlsOpen = String(open);
   const label = open ? t("收起权限和推理") : t("展开权限和推理");
@@ -8531,17 +8519,19 @@ function applyControlFold(): void {
 controlsToggle.addEventListener("click", (event) => {
   event.stopPropagation();
   sessionControlsOpen = !sessionControlsOpen;
-  if (narrowComposer) narrowControlsOpen = sessionControlsOpen;
   vscode.setState({ ...(vscode.getState() ?? {}), sessionControlsOpen });
   applyControlFold();
 });
 for (const input of settingsMenu.querySelectorAll<HTMLInputElement>("input[data-chrome]")) {
   input.addEventListener("change", () => {
     document.documentElement.dataset[input.dataset.chrome!] = String(input.checked);
+    if (input.dataset.chrome === "foldSessionControls") {
+      sessionControlsOpen = false;
+      vscode.setState({ ...(vscode.getState() ?? {}), sessionControlsOpen: false });
+    }
     applyQuestionRailVisibility();
     applyUsageVisibility();
     applyControlFold();
-    applyNarrowComposer();
     post({ type: "setChrome", chromeKey: input.dataset.chrome, enabled: input.checked });
   });
 }
@@ -8604,7 +8594,7 @@ function applyInterfaceLanguage(language: string, setting: LanguageSetting): voi
     time.textContent = messageClock(Number(time.dataset.sentAt));
     time.title = new Date(Number(time.dataset.sentAt)).toLocaleString(getUiLanguage(), { hour12: false });
   }
-  applySessionControls({ mode: currentMode });
+  applyControlFold();
   refreshModelChipLabel();
   renderNewSessionSettings();
   updateComposerActions();
@@ -8646,7 +8636,7 @@ document.getElementById("btn-retry")!.addEventListener("click", () => {
 modelChip.addEventListener("click", () => openOverlay("models"));
 modeChip.addEventListener("click", () => openOverlay("mode"));
 thoughtChip.addEventListener("click", () => openOverlay("thought"));
-new ResizeObserver(() => { placePicker(); applyNarrowComposer(); }).observe(composerEl);
+new ResizeObserver(() => placePicker()).observe(composerEl);
 document.addEventListener("mousedown", (e) => {
   if (!popover.classList.contains("open")) return;
   const t = e.target as Node;
