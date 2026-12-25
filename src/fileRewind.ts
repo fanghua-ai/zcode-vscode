@@ -6,6 +6,20 @@ export type FileRewindPlan =
   | { action: "error"; reason: "stale" | "missing" };
 
 /**
+ * Decide whether a file recorded by the turn was newly created, for runtimes
+ * or preview responses that did not supply an explicit rewind action. A new
+ * empty file has no hunks, so the all-additions test alone would miss it.
+ */
+export function inferCreatedFileRewind(
+  file: { additions: number; deletions: number; patches: readonly StructuredPatch[] },
+  current: string | null,
+): boolean {
+  if (current === null) return false;
+  if (!file.patches.length) return current === "" && file.additions === 0 && file.deletions === 0;
+  return file.patches.every(hunk => hunk.oldStart === 0 && hunk.oldLines === 0);
+}
+
+/**
  * Plan a single-file rewind from the current disk text and the turn's patches.
  * `delete` is chosen by the backend checkpoint preview for files the turn created.
  */

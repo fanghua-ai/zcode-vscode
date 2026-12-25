@@ -3,12 +3,12 @@
 ## 未发布 / Unreleased
 
 ### 中文
-- 文件改动卡片的每个文件新增「撤销」：按该文件的补丁单独恢复或删除本轮新建文件，其他文件保持不变；文件已被外部修改、由终端命令修改或记录不完整时拒绝并提示，整轮撤销仍可用。
+- 文件改动卡片的每个文件新增「撤销」：按该文件的补丁单独恢复或删除本轮新建文件（含 0 字节空文件），其他文件保持不变；文件已被外部修改、由终端命令修改或记录不完整时拒绝并提示。撤销单个文件后顶部统一撤销按钮仍保留，可继续撤销本轮剩余文件；全部文件撤销后才隐藏。
 - 支持在资源管理器右键文件夹（含多选）选择 **ZCode: 把文件夹加入对话**，以路径引用加入对话而不读取目录内容；文件夹引用显示在输入框上方，可单独移除，并随草稿和发送失败恢复保留。`@` 搜索也会列出匹配的文件夹。
 - 在扩展设置和聊天设置「输入区」中新增「模型名称仅显示首字母」开关：开启后输入框上方显示带「模型：」前缀的首字母（如 deepseek 显示为 模型：D），模型下拉列表仍显示完整名称。
 
 ### English
-- Add a per-file **Revert** action to the changed-files card: restore or delete only that file from its recorded patches while keeping other files in the turn unchanged; externally modified files, terminal-modified files, and incomplete records are refused with a message, and full-turn revert remains available.
+- Add a per-file **Revert** action to the changed-files card: restore or delete only that file from its recorded patches while keeping other files in the turn unchanged, including empty 0-byte files; externally modified files, terminal-modified files, and incomplete records are refused with a message. The top unified revert remains available after an individual file revert to revert the remaining files in the turn, and is hidden only after all files are reverted.
 - Add **ZCode: Add Folder to Chat** to the Explorer context menu (including multi-selection) to reference a folder path without reading its contents. Folder chips appear above the composer, can be removed individually, and persist with drafts and rejected-send recovery. `@` search now lists matching folders too.
 - Add a "Show only the first letter of the model name" switch to the extension settings and the Input section of the chat settings menu: the model label above the composer shows the uppercased first letter with a localized model prefix (for example, `Model: D`) while the model picker still lists full names.
 

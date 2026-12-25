@@ -51,7 +51,7 @@ const FIELD_KINDS = {
   immediate: "boolean", keepDraft: "boolean", queueItemId: "string",
   beforeQueueItemId: "nullableString", commandId: "string", oldestId: "string",
   messageId: "string", rowId: "number", entityId: "string", workspaceMode: "string",
-  turnId: "string", patches: "patches", reverted: "boolean",
+  turnId: "string", patches: "patches", reverted: "boolean", skipPaths: "stringList",
 } as const satisfies { [K in keyof WebviewIn]-?: Kind };
 
 const MAX_STRING = 64 * 1024;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planFileRewind } from "./fileRewind";
+import { inferCreatedFileRewind, planFileRewind } from "./fileRewind";
 
 test("single-file rewind restores modified files and rejects external edits", () => {
   const patches = [{ oldStart: 2, oldLines: 1, newStart: 2, newLines: 1, lines: ["-b", "+B"] }];
@@ -12,6 +12,15 @@ test("single-file rewind restores modified files and rejects external edits", ()
 test("single-file rewind deletes files created by the turn", () => {
   assert.deepEqual(planFileRewind("delete", "hello\n", []), { action: "delete" });
   assert.deepEqual(planFileRewind("delete", null, []), { action: "error", reason: "missing" });
+});
+
+test("created-file inference recognizes empty new files with no hunks", () => {
+  assert.equal(inferCreatedFileRewind({ additions: 0, deletions: 0, patches: [] }, ""), true);
+  assert.equal(inferCreatedFileRewind({ additions: 0, deletions: 0, patches: [] }, "changed"), false);
+  assert.equal(inferCreatedFileRewind({ additions: 0, deletions: 0, patches: [] }, null), false);
+  assert.equal(inferCreatedFileRewind({ additions: 1, deletions: 0, patches: [
+    { oldStart: 0, oldLines: 0, newStart: 1, newLines: 1, lines: ["+created"] },
+  ] }, "created\n"), true);
 });
 
 test("single-file rewind rebuilds a deleted file only from a complete deletion", () => {

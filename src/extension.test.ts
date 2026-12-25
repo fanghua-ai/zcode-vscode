@@ -2756,6 +2756,76 @@ test("single-file rewind deletes files the turn created", async t => {
   assert.equal(f.posted.some(message => message.type === "file_reverted"), true);
 });
 
+test("single-file rewind deletes empty files the turn created without a preview", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-empty-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "empty.txt");
+  fs.writeFileSync(file, "");
+  const f = fixture();
+  t.after(f.dispose);
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  const client = f.state.client as unknown as { conversationFileChanges: () => Promise<unknown>; conversationFileRewindPreview: () => Promise<unknown> };
+  client.conversationFileChanges = async () => [{
+    path: "empty.txt", additions: 0, deletions: 0, patches: [],
+  }];
+  client.conversationFileRewindPreview = async () => { throw new Error("unsupported"); };
+  await f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "empty.txt" });
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(f.posted.filter(message => message.type === "file_reverted"), [
+    { type: "file_reverted", sessionId: "A", turnId: "turn-A", path: "empty.txt" },
+  ]);
+});
+
+test("unified rewind after a per-file revert restores only the remaining files", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-remaining-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const modified = path.join(root, "a.ts");
+  const empty = path.join(root, "empty.txt");
+  const already = path.join(root, "done.ts");
+  fs.writeFileSync(modified, "after\n");
+  fs.writeFileSync(empty, "");
+  fs.writeFileSync(already, "before\n");
+  const f = fixture();
+  t.after(f.dispose);
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  let backendRewinds = 0;
+  const client = f.state.client as unknown as {
+    conversationFileChanges: () => Promise<unknown>;
+    conversationFileRewindPreview: () => Promise<unknown>;
+    rewindTurnFiles: () => Promise<void>;
+  };
+  client.rewindTurnFiles = async () => { backendRewinds++; };
+  client.conversationFileChanges = async () => [{
+    path: "a.ts", additions: 1, deletions: 1,
+    patches: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-before", "+after"] }],
+  }, {
+    path: "empty.txt", additions: 0, deletions: 0, patches: [],
+  }, {
+    path: "done.ts", additions: 1, deletions: 1,
+    patches: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-before", "+after"] }],
+  }];
+  client.conversationFileRewindPreview = async () => ({
+    canApply: true,
+    safeFiles: [
+      { path: "a.ts", action: "restore" },
+      { path: "empty.txt", action: "delete" },
+    ],
+    unsafeFiles: [{ path: "done.ts", reason: "external_modified" }],
+    ignoredFiles: [],
+  });
+  await f.state.onWebviewMessage({
+    type: "rewindFiles", sessionId: "A", rowId: 8, entityId: "turn-A", turnId: "turn-A", skipPaths: ["done.ts"],
+  });
+  assert.equal(backendRewinds, 0);
+  assert.equal(fs.readFileSync(modified, "utf8"), "before\n");
+  assert.equal(fs.existsSync(empty), false);
+  assert.equal(fs.readFileSync(already, "utf8"), "before\n");
+  assert.deepEqual(f.posted.filter(message => message.type === "files_reverted"), [
+    { type: "files_reverted", sessionId: "A", turnId: "turn-A", paths: ["a.ts", "empty.txt"] },
+  ]);
+  assert.equal(f.posted.some(message => message.type === "toast" && String(message.text).includes("已撤销")), true);
+});
+
 test("single-file rewind refuses files changed by another operation", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-stale-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -430,6 +430,7 @@ export const messages: Record<string, string> = {
   "已撤销": "Reverted",
   "撤销": "Revert",
   "撤销这些文件改动？ ": "Revert these file changes? ",
+  "撤销剩余文件改动？ ": "Revert the remaining file changes? ",
   "撤销对该文件的改动？": "Revert this file's changes?",
   "已撤销该文件的改动": "Reverted this file's changes",
   "无法撤销工作区外的文件改动。": "Cannot revert a file outside the workspace.",

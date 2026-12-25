@@ -178,6 +178,13 @@ test("per-file rewind messages carry a turn path and row identity", () => {
     message: { type: "rewindFile", sessionId: "A", rowId: 7, entityId: "turn-A", turnId: "turn-A", path: "src/a.ts" },
   });
   assert.equal(parseWebviewMessage({ type: "rewindFile", sessionId: "A", path: "src/a\0.ts" }).ok, false);
+  assert.deepEqual(parseWebviewMessage({
+    type: "rewindFiles", sessionId: "A", rowId: 8, entityId: "turn-A", turnId: "turn-A", skipPaths: ["src/a.ts"],
+  }), {
+    ok: true,
+    message: { type: "rewindFiles", sessionId: "A", rowId: 8, entityId: "turn-A", turnId: "turn-A", skipPaths: ["src/a.ts"] },
+  });
+  assert.equal(parseWebviewMessage({ type: "rewindFiles", skipPaths: [1] }).ok, false);
 });
 
 test("model initials-only setting messages accept only boolean enabled flags", () => {

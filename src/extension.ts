@@ -51,7 +51,7 @@ import { defenderExclusionCommand, isSlowWindowsStartup, pluginScanFolders } fro
 import { SendTiming } from "./sendTiming";
 import { locateAppServer } from "./serverPath";
 import { materializeGitDiff, type FileRewindPreview, type StructuredPatch } from "./conversation";
-import { planFileRewind } from "./fileRewind";
+import { inferCreatedFileRewind, planFileRewind } from "./fileRewind";
 import { DiffDocuments } from "./diffDocuments";
 import { sameWorkspacePath, preferredWorkspacePath } from "./workspacePath";
 import { normalizeNewSessionDefaults, type NewSessionDefaults, type SessionModelChoice } from "./newSessionDefaults";
@@ -1575,12 +1575,19 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           const client = this.client;
           const sessionId = msg.sessionId;
           const isCurrent = this.viewScope();
+          const target = { rowId: msg.rowId, entityId: msg.entityId };
+          const skipPaths = msg.skipPaths ?? [];
           try {
-            await client.rewindTurnFiles({
-              rowId: msg.rowId,
-              entityId: msg.entityId,
-            });
-            if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
+            if (skipPaths.length) {
+              // A prior per-file revert changed disk state, so the backend's
+              // whole-turn plan would reject it as externally modified.
+              const reverted = await this.rewindRemainingFiles(client, target, skipPaths);
+              if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
+              if (reverted.length) this.post({ type: "files_reverted", sessionId, turnId: msg.turnId, paths: reverted });
+            } else {
+              await client.rewindTurnFiles(target);
+              if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
+            }
             this.post({ type: "toast", text: t("已撤销这些文件改动") });
           } catch (e) {
             if (!isCurrent()) break;
@@ -2113,62 +2120,124 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     target: { rowId: number; entityId: string },
     filePath: string
   ): Promise<void> {
-    const resolved = resolveFileTarget(this.workspaceRoots(), filePath);
-    if (!resolved || !resolved.insideWorkspace) throw new Error(t("无法撤销工作区外的文件改动。"));
-    const pathsEqual = (candidatePath: string) => {
-      const candidate = resolveFileTarget(this.workspaceRoots(), candidatePath);
-      return !!candidate && sameWorkspacePath(candidate.absolute, resolved.absolute);
+    const prepared = await this.prepareFileRewinds(client, target, [filePath]);
+    if (!prepared.length) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+    await this.applyFileRewinds(prepared);
+  }
+
+  /** Rewind every file in the turn that has not already been reverted locally. */
+  private async rewindRemainingFiles(
+    client: ZCodeClient,
+    target: { rowId: number; entityId: string },
+    skipPaths: readonly string[]
+  ): Promise<string[]> {
+    const prepared = await this.prepareFileRewinds(client, target, null, skipPaths);
+    await this.applyFileRewinds(prepared);
+    return prepared.map(item => item.path);
+  }
+
+  private async prepareFileRewinds(
+    client: ZCodeClient,
+    target: { rowId: number; entityId: string },
+    selectedPaths: readonly string[] | null,
+    skipPaths: readonly string[] = []
+  ): Promise<Array<{ path: string; absolute: string; current: string | null; plan: ReturnType<typeof planFileRewind> }>> {
+    const roots = this.workspaceRoots();
+    const pathsEqual = (leftPath: string, rightPath: string) => {
+      const left = resolveFileTarget(roots, leftPath);
+      const right = resolveFileTarget(roots, rightPath);
+      return !!left && !!right && sameWorkspacePath(left.absolute, right.absolute);
     };
-    const file = (await client.conversationFileChanges(target)).find(candidate => pathsEqual(candidate.path));
-    if (!file) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
-    if (file.discontinuous) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
-    const dirty = (vscode.workspace.textDocuments ?? []).some(document =>
-      document.uri.scheme === "file" && document.isDirty && sameWorkspacePath(document.uri.fsPath, resolved.absolute));
-    if (dirty) throw new Error(t("文件在编辑器中有未保存修改，请先处理后再单文件撤销。"));
+    const allFiles = await client.conversationFileChanges(target);
+    const files = allFiles.filter(file =>
+      !skipPaths.some(skip => pathsEqual(file.path, skip)) &&
+      (!selectedPaths || selectedPaths.some(selected => pathsEqual(file.path, selected)))
+    );
+    if (!files.length) return [];
     let preview: FileRewindPreview | null = null;
     try {
       preview = await client.conversationFileRewindPreview(target);
     } catch (e) {
       logWarn("file rewind preview failed", e);
     }
-    let action: "restore" | "delete" | undefined;
-    if (preview) {
-      const safe = preview.safeFiles.find(entry => pathsEqual(entry.path));
-      if (safe) action = safe.action;
-      else if (preview.ignoredFiles.some(entry => pathsEqual(entry.path))) {
-        throw new Error(t("该文件由终端命令修改，无法单文件撤销。"));
-      } else {
-        const unsafe = preview.unsafeFiles.find(entry => pathsEqual(entry.path));
-        throw new Error(t(unsafe?.reason === "external_modified"
+    const prepared: Array<{ path: string; absolute: string; current: string | null; plan: ReturnType<typeof planFileRewind> }> = [];
+    for (const file of files) {
+      const resolved = resolveFileTarget(roots, file.path);
+      if (!resolved || !resolved.insideWorkspace) throw new Error(t("无法撤销工作区外的文件改动。"));
+      if (file.discontinuous) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+      const dirty = (vscode.workspace.textDocuments ?? []).some(document =>
+        document.uri.scheme === "file" && document.isDirty && sameWorkspacePath(document.uri.fsPath, resolved.absolute));
+      if (dirty) throw new Error(t("文件在编辑器中有未保存修改，请先处理后再单文件撤销。"));
+      let action: "restore" | "delete" | undefined;
+      if (preview) {
+        const safe = preview.safeFiles.find(entry => pathsEqual(entry.path, file.path));
+        if (safe) action = safe.action;
+        else if (preview.ignoredFiles.some(entry => pathsEqual(entry.path, file.path))) {
+          throw new Error(t("该文件由终端命令修改，无法单文件撤销。"));
+        } else {
+          const unsafe = preview.unsafeFiles.find(entry => pathsEqual(entry.path, file.path));
+          if (unsafe) {
+            throw new Error(t(unsafe.reason === "external_modified"
+              ? "文件已被其他操作修改，无法单文件撤销。"
+              : "无法恢复该文件的改动，请使用整轮撤销。"));
+          }
+        }
+      }
+      let current: string | null = null;
+      try {
+        const buffer = await fs.promises.readFile(resolved.absolute);
+        if (buffer.includes(0)) throw new Error("binary");
+        current = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+      }
+      if (!action) {
+        // Older desktop runtimes have no fileRewindPreview: infer a created
+        // file from its patch shape, including an empty file with no hunks.
+        action = inferCreatedFileRewind(file, current) ? "delete" : "restore";
+      }
+      if (action === "restore" && !file.patches.length) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+      const plan = planFileRewind(action, current, file.patches);
+      if (plan.action === "error") {
+        throw new Error(t(plan.reason === "stale"
           ? "文件已被其他操作修改，无法单文件撤销。"
           : "无法恢复该文件的改动，请使用整轮撤销。"));
       }
+      prepared.push({ path: file.path, absolute: resolved.absolute, current, plan });
     }
-    let current: string | null = null;
+    return prepared;
+  }
+
+  private async applyFileRewinds(
+    prepared: ReadonlyArray<{ absolute: string; current: string | null; plan: ReturnType<typeof planFileRewind> }>
+  ): Promise<void> {
+    const applied: Array<{ absolute: string; current: string | null }> = [];
     try {
-      const buffer = await fs.promises.readFile(resolved.absolute);
-      if (buffer.includes(0)) throw new Error("binary");
-      current = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
+      for (const item of prepared) {
+        if (item.plan.action === "delete") {
+          await fs.promises.rm(item.absolute, { force: true });
+        } else if (item.plan.action === "write") {
+          await fs.promises.mkdir(path.dirname(item.absolute), { recursive: true });
+          await fs.promises.writeFile(item.absolute, item.plan.content, "utf8");
+        } else {
+          throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+        }
+        applied.push({ absolute: item.absolute, current: item.current });
+      }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
-    }
-    if (!action) {
-      // Older desktop runtimes have no fileRewindPreview: infer a created file from its all-additions patch.
-      action = current !== null && file.patches.length > 0 &&
-        file.patches.every(hunk => hunk.oldStart === 0 && hunk.oldLines === 0) ? "delete" : "restore";
-    }
-    if (action === "restore" && !file.patches.length) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
-    const plan = planFileRewind(action, current, file.patches);
-    if (plan.action === "error") {
-      throw new Error(t(plan.reason === "stale"
-        ? "文件已被其他操作修改，无法单文件撤销。"
-        : "无法恢复该文件的改动，请使用整轮撤销。"));
-    }
-    if (plan.action === "delete") {
-      await fs.promises.rm(resolved.absolute, { force: true });
-    } else {
-      await fs.promises.mkdir(path.dirname(resolved.absolute), { recursive: true });
-      await fs.promises.writeFile(resolved.absolute, plan.content, "utf8");
+      for (const item of applied.reverse()) {
+        try {
+          if (item.current === null) {
+            await fs.promises.rm(item.absolute, { force: true });
+          } else {
+            await fs.promises.mkdir(path.dirname(item.absolute), { recursive: true });
+            await fs.promises.writeFile(item.absolute, item.current, "utf8");
+          }
+        } catch (rollbackError) {
+          logWarn("file rewind rollback failed", rollbackError);
+        }
+      }
+      throw error;
     }
   }
 
@@ -3952,4 +4021,5 @@ export type WebviewIn = {
   turnId?: string;
   patches?: StructuredPatch[];
   reverted?: boolean;
+  skipPaths?: string[];
 };

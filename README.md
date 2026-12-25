@@ -121,7 +121,7 @@ code --install-extension zcode-desktop-chat-<版本>.vsix --force
 
 两项都会添加到草稿，由你确认后发送。等待连接或恢复会话时，也可以先写草稿、用 `@` 加入普通文件引用。
 
-智能体修改文件后，可在对应工具卡片中打开文件或查看 diff。轮次末尾的「N 个文件已更改」卡片可展开逐个文件审查；活动轮次里每个文件还有 **撤销**，只恢复该文件并保留同轮其他文件的改动（按该文件记录的补丁恢复或删除本轮新建文件；文件已被外部修改、由终端命令改动或记录不完整时会拒绝并提示，整轮撤销仍可用）。
+智能体修改文件后，可在对应工具卡片中打开文件或查看 diff。轮次末尾的「N 个文件已更改」卡片可展开逐个文件审查；活动轮次里每个文件还有 **撤销**，只恢复该文件并保留同轮其他文件的改动（按该文件记录的补丁恢复或删除本轮新建文件，包括 0 字节空文件；文件已被外部修改、由终端命令改动或记录不完整时会拒绝并提示）。撤销某个文件后，顶部统一撤销仍会保留，用于撤销本轮剩余文件；全部文件都撤销后按钮才隐藏。
 
 回复支持行内公式 `$…$`、`\(...\)` 和独立公式 `$$…$$`、`\[...\]`。公式离线显示；回复旁的「美化公式」会下载约 260 KB 字体，之后可离线使用。宽公式可横向滚动；不支持的语法保留原文，代码块不做公式转换。
 
@@ -384,7 +384,7 @@ Select one or more folders in VS Code Explorer, then choose **ZCode: Add Folder 
 
 Both actions add content to the draft for you to review and send. While connecting or restoring a chat, you can draft a question and use `@` to add regular file references.
 
-After the agent changes a file, the tool card can open the file or show a diff. Expand the “N files changed” card to review individual files; on an active turn each file also has **Revert** to restore only that file while keeping the other files from the turn unchanged (restoring from the file's recorded patches, or deleting a file created by the turn; files changed externally, modified by a terminal command, or with incomplete records are refused with a message, and full-turn revert remains available).
+After the agent changes a file, the tool card can open the file or show a diff. Expand the “N files changed” card to review individual files; on an active turn each file also has **Revert** to restore only that file while keeping the other files from the turn unchanged (restoring from the file's recorded patches, or deleting a file created by the turn, including empty 0-byte files; files changed externally, modified by a terminal command, or with incomplete records are refused with a message). The top unified revert stays available after an individual file revert to revert the remaining files in the turn, and is hidden only after every file has been reverted.
 
 Replies support inline math with `$…$` or `\(...\)` and display math with `$$…$$` or `\[...\]`. Formulas render offline with system fonts. Choose Improve formulas beside a reply to download the 260 KB font pack once; later formulas keep those fonts offline. Wide formulas scroll horizontally; unsupported syntax remains readable, and code blocks are unchanged.
 

@@ -3049,6 +3049,23 @@ function showTurnPreviews(turnId: string, signature: string, cards: ReplyPreview
   followTranscriptGrowth();
 }
 
+function paintGitCardReverted(card: HTMLElement, reverted: boolean): void {
+  const head = card.querySelector(".git-head");
+  let badge = head?.querySelector<HTMLElement>(".git-reverted");
+  if (reverted) {
+    if (!badge && head) {
+      badge = document.createElement("span");
+      badge.className = "git-reverted";
+      badge.textContent = t("已撤销");
+      head.appendChild(badge);
+    }
+  } else {
+    badge?.remove();
+  }
+  const rewind = card.querySelector<HTMLButtonElement>(".git-rewind");
+  if (rewind) rewind.hidden = reverted || card.dataset.canRewind !== "1";
+}
+
 function upsertGitCard(bubble: HTMLElement, turn: ConversationTurn): void {
   const change = turn.fileChanges;
   if (!change) return;
@@ -3067,13 +3084,21 @@ function upsertGitCard(bubble: HTMLElement, turn: ConversationTurn): void {
   card.dataset.sessionId = bubble.dataset.sessionId;
   card.dataset.rowId = String(change.target.rowId);
   card.dataset.entityId = change.target.entityId;
-  card.dataset.reverted = change.summary.state === "reverted" ? "1" : "0";
+  card.dataset.canRewind = change.canRewind ? "1" : "0";
+  const savedReverted = revertedGitFiles.get(turn.turnId);
+  const allReverted = change.summary.state === "reverted" ||
+    (!!savedReverted && change.summary.files > 0 && savedReverted.size >= change.summary.files);
+  card.dataset.reverted = allReverted ? "1" : "0";
   if (!card.querySelector(".git-head")) {
     card.innerHTML = gitCardHtml(change);
     card.dataset.signature = signature;
+    paintGitCardReverted(card, allReverted);
     return;
   }
-  if (card.dataset.signature === signature) return;
+  if (card.dataset.signature === signature) {
+    paintGitCardReverted(card, allReverted);
+    return;
+  }
   card.dataset.signature = signature;
   const title = card.querySelector(".git-title");
   if (title) setUiLabel(title as HTMLElement, "{0} 个文件已更改", { 0: change.summary.files });
@@ -3081,19 +3106,7 @@ function upsertGitCard(bubble: HTMLElement, turn: ConversationTurn): void {
   const del = card.querySelector(".git-del");
   if (add) add.textContent = `+${change.summary.additions}`;
   if (del) del.textContent = `-${change.summary.deletions}`;
-  let badge = card.querySelector(".git-reverted");
-  if (change.summary.state === "reverted") {
-    if (!badge) {
-      badge = document.createElement("span");
-      badge.className = "git-reverted";
-      badge.textContent = t("已撤销");
-      card.querySelector(".git-head")?.appendChild(badge);
-    }
-  } else {
-    badge?.remove();
-  }
-  const rewind = card.querySelector<HTMLButtonElement>(".git-rewind");
-  if (rewind) rewind.hidden = !change.canRewind || (revertedGitFiles.get(turn.turnId)?.size ?? 0) > 0;
+  paintGitCardReverted(card, allReverted);
   delete card.dataset.fileRequestId;
   gitFileLists.delete(turn.turnId);
   if (card.classList.contains("open")) requestGitFiles(card);
@@ -3142,7 +3155,8 @@ function onGitClick(event: Event): void {
     if (!card.querySelector(".git-confirm")) {
       const bar = document.createElement("div");
       bar.className = "git-confirm";
-      bar.textContent = t("撤销这些文件改动？ ");
+      const revertedCount = revertedGitFiles.get(card.dataset.turnId || "")?.size ?? 0;
+      bar.textContent = t(revertedCount ? "撤销剩余文件改动？ " : "撤销这些文件改动？ ");
       const yes = document.createElement("button");
       yes.type = "button";
       yes.dataset.gitYes = "1";
@@ -3157,11 +3171,15 @@ function onGitClick(event: Event): void {
     return;
   }
   if (btn.dataset.gitYes) {
+    const turnId = card.dataset.turnId || "";
+    const skipPaths = [...(revertedGitFiles.get(turnId) ?? [])];
     post({
       type: "rewindFiles",
       sessionId: card.dataset.sessionId,
       rowId: Number(card.dataset.rowId),
       entityId: card.dataset.entityId,
+      turnId,
+      ...(skipPaths.length ? { skipPaths } : {}),
     });
     card.querySelector(".git-confirm")?.remove();
     return;
@@ -3245,10 +3263,12 @@ function renderGitFiles(card: HTMLElement, files: GitFileChange[]): void {
   const turnId = card.dataset.turnId || "";
   const reverted = revertedGitFiles.get(turnId);
   const turnReverted = card.dataset.reverted === "1";
+  const allReverted = turnReverted || files.every(file => reverted?.has(file.path) === true);
+  if (allReverted) card.dataset.reverted = "1";
   body.innerHTML = files
     .map((file, index) => {
       const fileReverted = reverted?.has(file.path) === true;
-      const rewind = !turnReverted && !fileReverted && !file.discontinuous
+      const rewind = !allReverted && !fileReverted && !file.discontinuous
         ? `<button type="button" data-git-file-rewind="1">${t("撤销")}</button>` : "";
       const badge = fileReverted ? `<span class="git-reverted">${t("已撤销")}</span>` : "";
       return `<div class="git-file" data-index="${index}"${fileReverted ? ' data-reverted="1"' : ""}>
@@ -3262,10 +3282,7 @@ function renderGitFiles(card: HTMLElement, files: GitFileChange[]): void {
       </div>`;
     })
     .join("");
-  if (reverted?.size) {
-    const rewind = card.querySelector<HTMLButtonElement>(".git-rewind");
-    if (rewind) rewind.hidden = true;
-  }
+  paintGitCardReverted(card, allReverted);
 }
 
 function openGitReview(card: HTMLElement, row: HTMLElement | null): void {
@@ -8975,20 +8992,21 @@ window.addEventListener("message", (event) => {
       if (holdStreams) break;
       showGitFiles(String(msg.turnId || ""), msg.files ?? [], msg.error, msg.requestId);
       break;
-    case "file_reverted": {
+    case "file_reverted":
+    case "files_reverted": {
       if (holdStreams) break;
       const turnId = String(msg.turnId || "");
-      const filePath = String(msg.path || "");
-      if ((msg.sessionId && msg.sessionId !== currentSessionId) || !turnId || !filePath) break;
+      const paths: string[] = msg.type === "files_reverted"
+        ? (Array.isArray(msg.paths) ? msg.paths.filter((value: unknown): value is string => typeof value === "string" && !!value) : [])
+        : msg.path ? [String(msg.path)] : [];
+      if ((msg.sessionId && msg.sessionId !== currentSessionId) || !turnId || !paths.length) break;
       const reverted = revertedGitFiles.get(turnId) ?? new Set<string>();
-      reverted.add(filePath);
+      for (const filePath of paths) reverted.add(filePath);
       revertedGitFiles.set(turnId, reverted);
       const card = messagesEl.querySelector<HTMLElement>(`.git-changes[data-turn-id="${CSS.escape(turnId)}"]`);
       const files = gitFileLists.get(turnId);
       if (card && files) renderGitFiles(card, files);
-      const rewind = card?.querySelector<HTMLButtonElement>(".git-rewind");
-      if (rewind) rewind.hidden = true;
-      showToast(t("已撤销该文件的改动"));
+      showToast(t(msg.type === "files_reverted" ? "已撤销这些文件改动" : "已撤销该文件的改动"));
       break;
     }
     case "preview_files":
