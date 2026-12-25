@@ -274,6 +274,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("zcode.language")) provider.pushLanguage();
       if (e.affectsConfiguration("zcode.formulaFonts")) provider.syncMathFonts();
+      if (e.affectsConfiguration("zcode.modelInitialsOnly")) provider.pushModelInitialsOnly();
       if (e.affectsConfiguration("zcode.quotaAdapters")) provider.refreshQuota();
       if (["binaryPath", "nodePath", "model", "allowedDesktopPlugins"].some(key => e.affectsConfiguration(`zcode.${key}`))) {
         logInfo("ZCode settings changed; restarting session");
@@ -564,6 +565,14 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   pushLanguage(): void {
     const language = this.interfaceLanguage();
     this.post({ type: "ui_language", language: language.locale, setting: language.setting });
+  }
+
+  private modelInitialsOnly(): boolean {
+    return vscode.workspace.getConfiguration("zcode").get<boolean>("modelInitialsOnly", false) === true;
+  }
+
+  pushModelInitialsOnly(): void {
+    this.post({ type: "model_initials_only", enabled: this.modelInitialsOnly() });
   }
 
   private currentFormulaFontMode() {
@@ -915,7 +924,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       nonce,
       this.interfaceLanguage(),
       this.composerChrome(),
-      this.allowedDesktopPlugins()
+      this.allowedDesktopPlugins(),
+      this.modelInitialsOnly()
     );
 
     this.viewMessageListener = webviewView.webview.onDidReceiveMessage((raw: unknown) => {
@@ -1110,6 +1120,16 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         if (!LANGUAGE_SETTINGS.includes(msg.language as LanguageSetting)) throw new Error("Unsupported interface language");
         await vscode.workspace.getConfiguration("zcode").update("language", msg.language, vscode.ConfigurationTarget.Global);
         this.pushLanguage();
+        break;
+      }
+      case "setModelInitialsOnly": {
+        if (typeof msg.enabled !== "boolean") break;
+        try {
+          await vscode.workspace.getConfiguration("zcode").update("modelInitialsOnly", msg.enabled, vscode.ConfigurationTarget.Global);
+          this.pushModelInitialsOnly();
+        } catch (error) {
+          logWarn("model initials setting save failed", error);
+        }
         break;
       }
       case "setDesktopPlugins": {

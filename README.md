@@ -148,6 +148,7 @@ code --install-extension zcode-desktop-chat-<版本>.vsix --force
 | `zcode.language` | `auto` | 跟随 VS Code，也可选择简体中文、繁体中文或英文 |
 | `zcode.workspacePath` | 空（当前窗口第一个文件夹） | 发给智能体的工作区根目录。可信工作区可以指定任一已打开文件夹或其子目录。若要使用工作区以外的目录，请打开该目录，或在用户设置中填写对应的绝对路径。 |
 | `zcode.model` | 空（跟桌面默认） | 覆盖项，格式 `providerId/modelId` |
+| `zcode.modelInitialsOnly` | `false` | 选择模型后输入框上方只显示带「模型：」前缀的首字母（如 `deepseek-v4.1-flash` 显示为 `模型：D`）；模型下拉列表仍显示完整名称。也可在聊天右上角设置的「输入区」中切换 |
 | `zcode.allowedDesktopPlugins` | `[]` | 用户级允许列表，工作区不能覆盖。支持 documents、pdf、presentations、spreadsheets、browser-use、computer-use、zcode-site；允许不强制启用桌面端已关闭的插件。浏览器和电脑控制共用 REPL。修改后重启会话 |
 | `zcode.showSuppressedPluginSkills` | `true` | 上述插件关闭时，仍在 `/` 菜单列出文档、PDF、演示文稿、表格和浏览器技能。选中后不发送该技能，可以允许对应插件；选择会记住并重启当前会话 |
 | `zcode.quotaAdapters` | 空 | 自定义供应商额度接口；用 `providerId` 精确匹配，并映射或组合 JSON 返回字段。配置后运行 `ZCode: Set quota API key` 保存密钥。详见[额度适配器说明](docs/quota-adapters.md) |
@@ -412,6 +413,7 @@ Chat settings provide individual controls for Word, PDF, presentations, spreadsh
 | `zcode.language` | `auto` | Follow VS Code, or choose Simplified Chinese, Traditional Chinese, or English |
 | `zcode.workspacePath` | Empty (first folder in the window) | Workspace root sent to the agent. A trusted workspace can select any open folder or one of its subdirectories. To use a directory outside the workspace, open it in VS Code or enter its absolute path in User Settings. |
 | `zcode.model` | Empty (desktop default) | Override as `providerId/modelId` |
+| `zcode.modelInitialsOnly` | `false` | Show only the first letter of the selected model above the composer, prefixed with a model label (for example, `deepseek-v4.1-flash` shows as `Model: D`); the model picker still lists full names. Also toggle it under Input in the chat settings menu |
 | `zcode.allowedDesktopPlugins` | `[]` | User-only allowlist: documents, pdf, presentations, spreadsheets, browser-use, computer-use, zcode-site. Allowing does not force-enable plugins disabled by the desktop. Browser and computer use share the REPL. Changes restart the chat |
 | `zcode.showSuppressedPluginSkills` | `true` | While those plugins are off, still list the document, PDF, presentation, spreadsheet, and browser skills in `/`. Choosing one does not send it. Allowing its plugin is remembered, restarts the chat, and still follows desktop preferences |
 | `zcode.quotaAdapters` | Empty | Custom provider quota endpoints, matched by exact `providerId`, with JSON response fields mapped or combined. Run `ZCode: Set quota API key` to store the secret. See [quota adapter guide](docs/quota-adapters.md). |

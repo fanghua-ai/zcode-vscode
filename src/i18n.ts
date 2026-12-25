@@ -536,6 +536,8 @@ export const messages: Record<string, string> = {
   "生效时间：{0}": "Available from: {0}",
   "显示当前套餐额度圆圈": "Show current plan quota ring",
   "显示连接状态": "Show connection status",
+  "模型名称仅显示首字母": "Show only the first letter of the model name",
+  "模型：{0}": "Model: {0}",
   "权限和推理显示为图标": "Show permission and reasoning as icons",
   "折叠权限和推理": "Fold permission and reasoning",
   "展开权限和推理": "Show permission and reasoning",

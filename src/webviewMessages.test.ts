@@ -179,3 +179,10 @@ test("per-file rewind messages carry a turn path and row identity", () => {
   });
   assert.equal(parseWebviewMessage({ type: "rewindFile", sessionId: "A", path: "src/a\0.ts" }).ok, false);
 });
+
+test("model initials-only setting messages accept only boolean enabled flags", () => {
+  assert.deepEqual(parseWebviewMessage({ type: "setModelInitialsOnly", enabled: true }),
+    { ok: true, message: { type: "setModelInitialsOnly", enabled: true } });
+  assert.deepEqual(parseWebviewMessage({ type: "setModelInitialsOnly", enabled: "true" }),
+    { ok: false, rejection: { reason: "bad-field", field: "enabled" } });
+});
