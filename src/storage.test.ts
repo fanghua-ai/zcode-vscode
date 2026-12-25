@@ -499,14 +499,25 @@ test("snapshots left by dead processes are removed on startup, everything else i
     const deadJournal = "zcode-sqlite-41-1700000000000-ab12.sqlite-journal";
     const live = "zcode-sqlite-42-1700000000000-cd34.sqlite";
     const mine = `zcode-sqlite-${process.pid}-1700000000000-ef56.sqlite`;
+    const linked = "zcode-sqlite-44-1700000000000-bb.sqlite";
     const unrelated = ["zcode-sqlite-notes.txt", "other-41.sqlite", "zcode-sqlite-41-1-zz.sqlite"];
     for (const name of [dead, deadJournal, live, mine, ...unrelated]) fs.writeFileSync(path.join(dir, name), "x");
     fs.mkdirSync(path.join(dir, "zcode-sqlite-43-1700000000000-aa.sqlite"));
-    fs.symlinkSync(path.join(dir, live), path.join(dir, "zcode-sqlite-44-1700000000000-bb.sqlite"));
+    const expected = [live, mine, "zcode-sqlite-43-1700000000000-aa.sqlite", ...unrelated];
+    try {
+      fs.symlinkSync(path.join(dir, live), path.join(dir, linked));
+      expected.push(linked);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== "win32" || (code !== "EPERM" && code !== "EACCES")) throw error;
+      // File symlinks need elevation or Developer Mode on Windows; a junction still exercises the lstat guard.
+      fs.mkdirSync(path.join(dir, "junction-target"));
+      fs.symlinkSync(path.join(dir, "junction-target"), path.join(dir, linked), "junction");
+      expected.push(linked, "junction-target");
+    }
     const removed = await cleanupOrphanedSqliteSnapshots(dir, pid => pid === 42);
     assert.equal(removed, 2);
-    const left = fs.readdirSync(dir).sort();
-    assert.deepEqual(left, [live, mine, "zcode-sqlite-43-1700000000000-aa.sqlite", "zcode-sqlite-44-1700000000000-bb.sqlite", ...unrelated].sort());
+    assert.deepEqual(fs.readdirSync(dir).sort(), expected.sort());
     assert.equal(await cleanupOrphanedSqliteSnapshots(path.join(dir, "missing")), 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
