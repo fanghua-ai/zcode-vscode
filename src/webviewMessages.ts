@@ -115,6 +115,7 @@ const optional = (value: unknown, check: (value: unknown) => boolean) => value =
 
 function isChip(value: unknown): boolean {
   return isRecord(value) && isPath(value.path) && isBoundedString(value.relPath, MAX_PATH) &&
+    optional(value.isDirectory, v => typeof v === "boolean") &&
     optional(value.selectedText, v => isBoundedString(v, MAX_LONG_STRING)) &&
     optional(value.snapshot, v => isBoundedString(v, MAX_LONG_STRING)) &&
     optional(value.selectionStart, isFiniteNumber) && optional(value.selectionEnd, isFiniteNumber);

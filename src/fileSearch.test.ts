@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { rankWorkspaceFiles, workspaceSearchPatterns } from "./fileSearch";
+import * as path from "node:path";
+import { rankWorkspaceFiles, workspaceDirectories, workspaceSearchPatterns } from "./fileSearch";
 test("workspace mentions rank exact names before prefixes and support paths, Unicode and hidden files", () => {
  const files = ["src/main.test.ts","src/main.ts",".vscode/settings.json","文档/说明.md","lib/domain.ts","src/main.tsx"];
  assert.equal(rankWorkspaceFiles(files,"main.ts")[0],"src/main.ts");
@@ -19,4 +20,11 @@ test("fuzzy filenames and recent navigation preserve exact-match priority", () =
  const patterns=workspaceSearchPatterns("src/m[1].ts");assert.equal(patterns.length,3);assert.ok(patterns[0].includes('[[]1[]]'));assert.ok(patterns[1].includes('/**/'));
  assert.deepEqual(workspaceSearchPatterns(""),["**/*"]);
  assert.ok(workspaceSearchPatterns(".vscode/").every(pattern=>pattern.endsWith("/**/*")));
+});
+
+test("folder mentions derive ancestor directories without the root or escaping paths", () => {
+ const files=[["src","main.ts"],["src","foo","a.ts"],[".vscode","settings.json"],["main.ts"]].map(parts=>path.join(...parts));
+ const dirs=workspaceDirectories([...files,path.join("..","outside","x.ts"),path.resolve("abs","x.ts")]);
+ assert.deepEqual(dirs,[path.join("src"),path.join("src","foo"),path.join(".vscode")]);
+ assert.deepEqual(rankWorkspaceFiles(dirs,"foo"),[path.join("src","foo")]);
 });

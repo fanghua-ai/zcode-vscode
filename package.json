@@ -138,6 +138,22 @@
         "title": "ZCode: Add to Chat"
       },
       {
+        "command": "zcode.addExplorerFolders",
+        "title": "%command.addExplorerFolders.title%"
+      },
+      {
+        "command": "zcode.addExplorerFolders.zh-CN",
+        "title": "ZCode: 把文件夹加入对话"
+      },
+      {
+        "command": "zcode.addExplorerFolders.zh-TW",
+        "title": "ZCode: 將資料夾加入對話"
+      },
+      {
+        "command": "zcode.addExplorerFolders.en",
+        "title": "ZCode: Add Folder to Chat"
+      },
+      {
         "command": "zcode.showChromeSettings",
         "title": "%command.showChromeSettings.title%"
       },
@@ -247,6 +263,26 @@
           "command": "zcode.addExplorerFiles.en",
           "when": "resourceScheme == file && !explorerResourceIsFolder && config.zcode.language == en",
           "group": "zcode"
+        },
+        {
+          "command": "zcode.addExplorerFolders",
+          "when": "resourceScheme == file && explorerResourceIsFolder && config.zcode.language == auto",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addExplorerFolders.zh-CN",
+          "when": "resourceScheme == file && explorerResourceIsFolder && config.zcode.language == zh-CN",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addExplorerFolders.zh-TW",
+          "when": "resourceScheme == file && explorerResourceIsFolder && config.zcode.language == zh-TW",
+          "group": "zcode"
+        },
+        {
+          "command": "zcode.addExplorerFolders.en",
+          "when": "resourceScheme == file && explorerResourceIsFolder && config.zcode.language == en",
+          "group": "zcode"
         }
       ],
       "editor/context": [
@@ -338,6 +374,22 @@
         },
         {
           "command": "zcode.addExplorerFiles.en",
+          "when": "false"
+        },
+        {
+          "command": "zcode.addExplorerFolders",
+          "when": "false"
+        },
+        {
+          "command": "zcode.addExplorerFolders.zh-CN",
+          "when": "false"
+        },
+        {
+          "command": "zcode.addExplorerFolders.zh-TW",
+          "when": "false"
+        },
+        {
+          "command": "zcode.addExplorerFolders.en",
           "when": "false"
         },
         {

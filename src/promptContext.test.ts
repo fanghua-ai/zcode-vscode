@@ -29,6 +29,23 @@ test("unsaved snapshots containing code fences remain a single reference", () =>
   assert.ok(prompt.includes("`````md\n"+snapshot+"\n`````"));
   assert.deepEqual(parsePromptDisplay(prompt),{body:"review",chips:[{label:"a.md",title:"./a.md"}],sessionRefs:[]});
 });
+test("folder references serialize as path-only Markdown links without snapshot content", () => {
+  const folder = { path: "/work/src/foo", relPath: "src/foo", isDirectory: true };
+  const disguised = { path: "/work/lib", relPath: "lib", isDirectory: true, snapshot: "# must not be sent" };
+  const prompt = buildPrompt("inspect", [folder, disguised]);
+  assert.equal(prompt, "[foo/](./src/foo)\n\n[lib/](./lib)\n\ninspect");
+  assert.deepEqual(parsePromptDisplay(prompt), {
+    body: "inspect",
+    chips: [{ label: "foo/", title: "./src/foo" }, { label: "lib/", title: "./lib" }],
+    sessionRefs: [],
+  });
+});
+test("workspace root and outside-workspace folders keep valid relative link targets", () => {
+  assert.equal(fileMarkdownRef({ path: "/work/repo", relPath: ".", isDirectory: true }), "[repo/](./)");
+  assert.equal(fileMarkdownRef({ path: "/work/repo", relPath: "", isDirectory: true }), "[repo/](./)");
+  assert.equal(fileMarkdownRef({ path: "C:\\work\\shared\\lib", relPath: "..\\shared\\lib", isDirectory: true }), "[lib/](../shared/lib)");
+});
+
 test("Windows duplicate references coalesce while POSIX case and distinct selections remain", () => {
   assert.equal(parsePromptDisplay(buildPrompt("q",[{path:"e:\\Work\\a.ts",relPath:"a.ts"},{path:"E:/work/a.ts",relPath:"a.ts",implicit:true}])).chips.length,1);
   assert.equal(parsePromptDisplay(buildPrompt("q",[{path:"/w/a.ts",relPath:"a.ts"},{path:"/w/A.ts",relPath:"A.ts"}])).chips.length,2);

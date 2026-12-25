@@ -7235,10 +7235,12 @@ function makeChipEl(chip: ContextChip, removable: boolean): HTMLElement {
     "ctx-chip" +
     (chip.implicit ? " implicit" : "") +
     (chip.hidden ? " hidden" : "");
-  const title = (dirty:boolean) => `${chip.path}\n${chip.selectionStart && chip.selectionEnd ? `${t("选中片段")} · L${chip.selectionStart}–L${chip.selectionEnd} · ${t("添加时的快照")}` : t("整个文件")}
+  const title = (dirty:boolean) => chip.isDirectory
+    ? `${chip.path}\n${t("整个文件夹")}\n${t("引用文件夹路径")}`
+    : `${chip.path}\n${chip.selectionStart && chip.selectionEnd ? `${t("选中片段")} · L${chip.selectionStart}–L${chip.selectionEnd} · ${t("添加时的快照")}` : t("整个文件")}
 ${dirty ? t("包含未保存修改") : chip.selectionStart ? "" : t("引用已保存内容")}`.trim();
   el.title=title(chip.sourceDirty ?? chip.snapshot !== undefined); el.setAttribute("aria-label",el.title);
-  if (!chip.selectionStart) el.addEventListener("mouseenter", () => {
+  if (!chip.selectionStart && !chip.isDirectory) el.addEventListener("mouseenter", () => {
     const requestId=crypto.randomUUID(); el.dataset.detailRequest=requestId;
     el.dataset.referencePath=chip.path;
     post({type:"fileReferenceDetails",path:chip.path,sessionId:draftSessionId,requestId});
@@ -7582,6 +7584,7 @@ const mentions = fileMentions(input, document.getElementById("composer")!, compo
       if (!sessionConnected) return false;
       return addExplicitSessionReference(choice.session);
     }
+    if (choice.kind === "folder") return addExplicitChip({ ...choice.folder, isDirectory: true });
     const file = choice.file;
     if (/\.(png|jpe?g|webp|gif)$/i.test(file.path)) {
       if (!attachmentInputReady()) return false;
@@ -9243,7 +9246,7 @@ window.addEventListener("message", (event) => {
       if (document.querySelector(".message.user .user-edit")) document.querySelector<HTMLTextAreaElement>(".message.user .user-edit")?.focus();
       else if (msg.sessionId === draftSessionId) input.focus();
       break;
-    case "workspace_files": mentions.receive(msg.requestId,msg.sessionId ?? "",msg.files ?? [],msg.error); break;
+    case "workspace_files": mentions.receive(msg.requestId,msg.sessionId ?? "",msg.files ?? [],msg.folders ?? [],msg.error); break;
     case "file_reference_details": {
       if (msg.sessionId !== draftSessionId || typeof msg.dirty !== "boolean") break;
       for (const element of attachmentsEl.querySelectorAll<HTMLElement>(".ctx-chip")) {

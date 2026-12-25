@@ -122,6 +122,32 @@ test("Explorer files wait for the composer and preserve unsaved text in a multi-
   ]);
 });
 
+test("Explorer folders wait for the composer and keep path-only references", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-explorer-folders-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const a = path.join(root, "a");
+  const nested = path.join(root, "b", "nested");
+  fs.mkdirSync(a);
+  fs.mkdirSync(nested, { recursive: true });
+  const fileInFolder = path.join(a, "file.ts");
+  fs.writeFileSync(fileInFolder, "content");
+  const uri = (value: string) => Uri.file(value) as unknown as vscode.Uri;
+  const f = fixture();
+  t.after(f.dispose);
+  Object.assign(f.provider, { workspacePath: root });
+  Object.assign(f.state.client, { refreshSkillCatalog() {}, refreshSubagentCatalog() {} });
+  f.state.pushSessionState = async () => {};
+  await f.provider.insertExplorerFolders([uri(a), uri(fileInFolder), uri(nested), uri(root)]);
+  assert.equal(f.posted.some(msg => msg.type === "addChip"), false);
+  assert.equal(recoveryCalls.at(-1)?.command, "workbench.view.extension.zcode-sidebar");
+  await f.state.onWebviewMessage({ type: "ready" });
+  assert.deepEqual(f.posted.filter(msg => msg.type === "addChip").map(msg => msg.chip), [
+    { path: a, relPath: "a", isDirectory: true },
+    { path: nested, relPath: path.join("b", "nested"), isDirectory: true },
+    { path: root, relPath: ".", isDirectory: true },
+  ]);
+});
+
 test("terminal command without a selection preserves non-text clipboard formats", async t => {
   const f = fixture();
   t.after(f.dispose);
@@ -1776,12 +1802,25 @@ test("workspace mention search stays scoped and responses retain request ownersh
  const f = fixture(); const state = f.state as typeof f.state & {workspacePath:string}; state.workspacePath=path.resolve("/test/work");
  setTestFiles([path.join(state.workspacePath,"src","main.ts"),path.join(state.workspacePath,".vscode","settings.json")]);
  await state.onWebviewMessage({type:"searchWorkspaceFiles",requestId:"search-A",sessionId:"A",text:"main"});
- assert.deepEqual(f.posted.pop(),{type:"workspace_files",requestId:"search-A",sessionId:"A",files:[{path:path.join(state.workspacePath,"src","main.ts"),relPath:path.join("src","main.ts")}]});
+ assert.deepEqual(f.posted.pop(),{type:"workspace_files",requestId:"search-A",sessionId:"A",files:[{path:path.join(state.workspacePath,"src","main.ts"),relPath:path.join("src","main.ts")}],folders:[]});
  f.switchToB();
  await state.onWebviewMessage({type:"searchWorkspaceFiles",requestId:"search-B",sessionId:"B",text:"settings"});
- assert.deepEqual(f.posted.pop(),{type:"workspace_files",requestId:"search-B",sessionId:"B",files:[{path:path.join(state.workspacePath,".vscode","settings.json"),relPath:path.join(".vscode","settings.json")}]});
+ assert.deepEqual(f.posted.pop(),{type:"workspace_files",requestId:"search-B",sessionId:"B",files:[{path:path.join(state.workspacePath,".vscode","settings.json"),relPath:path.join(".vscode","settings.json")}],folders:[]});
  assert.deepEqual(f.posted,[]); setTestFiles([]);
   f.dispose();
+});
+
+test("workspace mention search lists matching folders alongside files", async () => {
+ const f=fixture(); const state=f.state as typeof f.state & {workspacePath:string}; state.workspacePath=path.resolve("/test/work");
+ setTestFiles([path.join(state.workspacePath,"src","foo","a.ts"),path.join(state.workspacePath,"src","main.ts")]);
+ await state.onWebviewMessage({type:"searchWorkspaceFiles",requestId:"search-folder",sessionId:"A",text:"foo"});
+ assert.deepEqual(f.posted.pop(),{
+   type:"workspace_files",requestId:"search-folder",sessionId:"A",
+   files:[{path:path.join(state.workspacePath,"src","foo","a.ts"),relPath:path.join("src","foo","a.ts")}],
+   folders:[{path:path.join(state.workspacePath,"src","foo"),relPath:path.join("src","foo")}],
+ });
+ setTestFiles([]);
+ f.dispose();
 });
 
 test("typed file search uses targeted native patterns and cancels stale queries", async () => {

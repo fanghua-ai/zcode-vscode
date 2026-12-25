@@ -133,6 +133,7 @@ test("nested attachments, patches, file changes, chips and references are checke
     [{ type: "openDiff", fileChange: { path: "a.ts", kind: "delete" } }, "fileChange"],
     [{ type: "openDiff", fileChange: { path: "a\0b", kind: "edit" } }, "fileChange"],
     [{ type: "send", chips: [{ relPath: "a" }] }, "chips"],
+    [{ type: "send", chips: [{ path: "/w/dir", relPath: "dir", isDirectory: "yes" }] }, "chips"],
     [{ type: "send", sessionRefs: [{ sessionId: 1, title: "t" }] }, "sessionRefs"],
     [{ type: "loadPreviewFiles", previewCandidates: [{}] }, "previewCandidates"],
   ];
@@ -141,6 +142,10 @@ test("nested attachments, patches, file changes, chips and references are checke
   }
   assert.equal(parseWebviewMessage({ type: "openDiff", fileChange: { path: "a.ts", kind: "edit", before: "x", after: "y" } }).ok, true);
   assert.equal(parseWebviewMessage({ type: "send", chips: [{ path: "/w/a.ts", relPath: "a.ts", selectionStart: 1 }] }).ok, true);
+  const folder = { path: "/w/dir", relPath: "dir", isDirectory: true };
+  const parsedFolder = parseWebviewMessage({ type: "send", chips: [folder] });
+  assert.equal(parsedFolder.ok, true);
+  assert.deepEqual(parsedFolder.ok && parsedFolder.message.chips, [folder]);
 });
 
 test("sensitive message types require their essential fields", () => {

@@ -110,9 +110,11 @@ code --install-extension zcode-desktop-chat-<版本>.vsix --force
 - **把选区加入对话** — 钉住选区
 - **把当前文件加入对话** — 钉住文件
 
-在输入框输入 `@` 可搜索当前会话工作区的文件和会话，文件排在前面、会话排在后面；继续输入文件名、路径或会话标题筛选。用上下键选择、Enter／Tab 添加引用，Escape 关闭。文件引用显示在输入框上方；会话引用显示为独立标签，并随草稿和发送失败恢复保留。文件搜索包括 `.vscode` 等隐藏配置文件，跳过 `.git`、依赖和构建目录；支持模糊匹配并优先显示最近打开的文件；输入查询后直接在整个工作区进行定向搜索，不再依赖最初列出的文件。最多展示 40 条文件结果，同一查询缓存约 15 秒；每种搜索模式最多取 5,000 个候选，空查询列出最多 1,000 个文件。失败时可点击重试或按 Enter。含空格的文件名可用 `@"文件 名"` 搜索。技能和子智能体不在此 @ 菜单中；请用 / 搜索。
+在输入框输入 `@` 可搜索当前会话工作区的文件、文件夹和会话，文件排在前面、文件夹其次、会话排在后面；继续输入文件名、目录名、路径或会话标题筛选。用上下键选择、Enter／Tab 添加引用，Escape 关闭。文件与文件夹引用显示在输入框上方；会话引用显示为独立标签，并随草稿和发送失败恢复保留。文件搜索包括 `.vscode` 等隐藏配置文件，跳过 `.git`、依赖和构建目录；支持模糊匹配并优先显示最近打开的文件；输入查询后直接在整个工作区进行定向搜索，不再依赖最初列出的文件。最多展示 40 条文件结果，同一查询缓存约 15 秒；每种搜索模式最多取 5,000 个候选，空查询列出最多 1,000 个文件。失败时可点击重试或按 Enter。含空格的文件名可用 `@"文件 名"` 搜索。技能和子智能体不在此 @ 菜单中；请用 / 搜索。
 
 在 VS Code 文件树选中一个或多个文件，右键选择 **ZCode: 把文件加入对话**。跨工作区文件使用相对实际会话根目录的路径；未保存的文件会携带当前内容，过大的未保存文件请选中所需片段。
+
+选中一个或多个文件夹，右键选择 **ZCode: 把文件夹加入对话**，会把文件夹路径作为引用加入输入框上方，不读取目录内容，由智能体按需访问；引用可单独移除，并随草稿和发送失败恢复保留。文件夹同样使用相对实际会话根目录的路径。
 
 - 在集成终端选中文字，右键选择 **ZCode: 把终端选区加入对话**。
 - 在「问题」面板标题栏打开「…」，选择 **ZCode: 把问题加入对话**，再勾选要引用的诊断。
@@ -374,6 +376,8 @@ Editor context menu:
 
 Select one or more files in VS Code Explorer, then choose **ZCode: Add to Chat** from the context menu. Paths are relative to the actual session workspace, including other workspace roots. Unsaved files include the current editor content; select the needed passage if an unsaved file is too large.
 
+Select one or more folders in VS Code Explorer, then choose **ZCode: Add Folder to Chat** from the context menu to add a path-only folder reference above the input. The folder's contents are not read; the agent can inspect them as needed. Folder references can be removed individually and persist with drafts and rejected-send recovery. Their paths are also relative to the actual session workspace.
+
 - Select text in the integrated terminal, then choose **ZCode: Add Terminal Selection to Chat** from the context menu.
 - Open the **…** menu in the Problems panel header, choose **ZCode: Add Problems to Chat**, and select the diagnostics to include.
 
@@ -523,6 +527,6 @@ Include the following (do not send the contents of `credentials.json` or any API
 - The full sidebar message (a screenshot is fine)
 - The **ZCode: Show Log** section from startup through the error (home-directory user names can be redacted)
 
-Type `@` to search workspace files and conversations, with files first and conversations after them. Continue with a filename, path, or conversation title; use Up/Down and Enter/Tab to add a reference, or Escape to dismiss the menu. File references appear above the composer. Conversation references appear as separate chips and are retained with drafts and rejected-send recovery. File search includes hidden configuration files and skips Git, dependency and build directories. Fuzzy matching prefers recent files. Typed queries search the whole workspace directly rather than relying on the initial listing. Up to 40 file results are shown, with a 15-second query cache, up to 5,000 candidates per pattern and 1,000 files for an empty query. Retry failed searches by clicking Retry or pressing Enter. Use `@"file name"` for names containing spaces. Skills and subagents are not in this @ menu; use / to search for them.
+Type `@` to search workspace files, folders and conversations, in that order. Continue with a filename, directory name, path, or conversation title; use Up/Down and Enter/Tab to add a reference, or Escape to dismiss the menu. File and folder references appear above the composer. Conversation references appear as separate chips and are retained with drafts and rejected-send recovery. File search includes hidden configuration files and skips Git, dependency and build directories. Fuzzy matching prefers recent files. Typed queries search the whole workspace directly rather than relying on the initial listing. Up to 40 file results are shown, with a 15-second query cache, up to 5,000 candidates per pattern and 1,000 files for an empty query. Retry failed searches by clicking Retry or pressing Enter. Use `@"file name"` for names containing spaces. Skills and subagents are not in this @ menu; use / to search for them.
 
 Type `/` to search the current session’s commands, skills, and subagents, then use Up/Down and Tab or Enter to choose. Document and browser skills that are turned off still appear; choosing one can allow its plugin. The choice is remembered, restarts the chat, and still follows desktop preferences. Select multiple skills and subagents, and click their labels below the input to remove them. Hover over a file reference to see its full path, scope and unsaved-change status. Whole-file references use the current editor buffer when sent; selected passages retain their captured snapshot. Image-analysis cards start collapsed and show parameters and full results when expanded.

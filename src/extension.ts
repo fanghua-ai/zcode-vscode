@@ -1,5 +1,5 @@
 import { allowedDesktopPlugins, DESKTOP_PLUGIN_CHOICES } from "./desktopPluginChoices";
-import { rankWorkspaceFiles, workspaceSearchPatterns } from "./fileSearch";
+import { rankWorkspaceFiles, workspaceDirectories, workspaceSearchPatterns } from "./fileSearch";
 import { existingWorkspaceFile, previewFileKind, previewFilesForReply } from "./filePreview";
 import { isPlainFilePath, resolveFileTarget } from "./workspaceFiles";
 import { prepareFileContext } from "./fileContext";
@@ -263,6 +263,8 @@ export function activate(context: vscode.ExtensionContext) {
   registerContextCommand("zcode.sendCurrentFile", () => provider.insertEditorContext("file"));
   registerContextCommand("zcode.addExplorerFiles",
     (uri?: vscode.Uri, selection?: vscode.Uri[]) => provider.insertExplorerFiles(selection?.length ? selection : uri ? [uri] : []));
+  registerContextCommand("zcode.addExplorerFolders",
+    (uri?: vscode.Uri, selection?: vscode.Uri[]) => provider.insertExplorerFolders(selection?.length ? selection : uri ? [uri] : []));
   registerContextCommand("zcode.addTerminalSelection", () => provider.insertTerminalSelection());
   registerContextCommand("zcode.addProblems", () => provider.insertProblems());
   register("zcode.showChromeSettings", () => provider.showChromeSettings());
@@ -1218,7 +1220,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           }
           const recent=[...this.recentFiles,...(vscode.workspace.textDocuments ?? []).filter(doc=>doc.uri.scheme==="file").map(doc=>doc.uri.fsPath)].map(file=>path.relative(root,file)).filter(file=>file && !path.isAbsolute(file) && file!==".." && !file.startsWith(".."+path.sep) && !/(^|[\\/])(?:node_modules|\.git|dist|build|out|\.venv|venv)([\\/]|$)/.test(file));
           const files=rankWorkspaceFiles([...recent,...cache.files],query,40,recent).map(relPath=>({relPath,path:path.join(root,relPath)}));
-          if(!cancellation.token.isCancellationRequested)this.post({type:"workspace_files",requestId:msg.requestId,sessionId:msg.sessionId,files});
+          const folders=rankWorkspaceFiles(workspaceDirectories([...recent,...cache.files]),query,15).map(relPath=>({relPath,path:path.join(root,relPath)}));
+          if(!cancellation.token.isCancellationRequested)this.post({type:"workspace_files",requestId:msg.requestId,sessionId:msg.sessionId,files,folders});
         } catch {
           if(!cancellation.token.isCancellationRequested)this.post({type:"workspace_files",requestId:msg.requestId,sessionId:msg.sessionId,files:[],error:"searchFailed"});
         }
@@ -1828,6 +1831,25 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       else oversized = true;
     }
     if (oversized) vscode.window.showInformationMessage(t("未保存的文件过大，请选中需要引用的内容。"));
+    if (chips.length) await this.insertContextChips(chips);
+  }
+
+  private async localDirectoryStat(uri: vscode.Uri): Promise<fs.Stats | undefined> {
+    if (uri?.scheme !== "file" || uri.authority) return;
+    const stat = await fs.promises.stat(uri.fsPath).catch(() => undefined);
+    if (stat?.isDirectory()) return stat;
+  }
+
+  async insertExplorerFolders(folders: readonly vscode.Uri[]): Promise<void> {
+    const candidates = folders.slice(0, 20);
+    const valid = await Promise.all(candidates.map(uri => this.localDirectoryStat(uri)));
+    const chips: ContextChip[] = [];
+    for (const [index, uri] of candidates.entries()) {
+      if (!valid[index]) continue;
+      // A workspace-root folder has an empty relative path; keep an explicit "." link target.
+      const relPath = path.relative(this.workspacePath || os.homedir(), uri.fsPath) || ".";
+      chips.push({ path: uri.fsPath, relPath, isDirectory: true });
+    }
     if (chips.length) await this.insertContextChips(chips);
   }
 
