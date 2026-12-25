@@ -164,3 +164,10 @@ test("session page requests accept only boolean load-more flags", () => {
     {ok:true,message:{type:"listSessions",listVisible:true,loadMore:true}});
   assert.equal(parseWebviewMessage({type:"listSessions",loadMore:"all"}).ok,false);
 });
+
+test("model initials-only setting messages accept only boolean enabled flags", () => {
+  assert.deepEqual(parseWebviewMessage({ type: "setModelInitialsOnly", enabled: true }),
+    { ok: true, message: { type: "setModelInitialsOnly", enabled: true } });
+  assert.deepEqual(parseWebviewMessage({ type: "setModelInitialsOnly", enabled: "true" }),
+    { ok: false, rejection: { reason: "bad-field", field: "enabled" } });
+});

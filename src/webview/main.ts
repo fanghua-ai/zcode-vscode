@@ -3,6 +3,7 @@ import { cacheDraftPreview, forgetDraftPreview, cacheImageThumbnail } from "../d
 import { errorGuidance, type RecoveryStage, type ErrorGuidance } from "../errorGuidance";
 import { lucideIcon } from "../lucideIcons";
 import { fileMentions, type MentionChoice } from "./fileMentions";
+import { modelChipLabel } from "../modelLabel";
 import { renderMessageImages, clearMessageThumbnailLoads, renderDraftImages, imageThumbnail, showImagePreview, closeImagePreview, showDraftPreview, refreshImageLabels, CLOSE, type ImageTarget } from "./imageAttachments";
 import { readImageAttachments, IMAGE_MAX_BYTES, IMAGE_MAX_COUNT, IMAGE_MIMES, type DraftImage, type ImageAttachment } from "../attachmentTypes";
 import { greetingKey, nextGreetingDelay } from "../greeting";
@@ -282,6 +283,18 @@ const connStatus = document.getElementById("conn-status")!;
 const connLabel = document.getElementById("conn-label")!;
 const titleEl = document.getElementById("session-title") as HTMLInputElement;
 const modelChip = document.getElementById("model-chip") as HTMLButtonElement;
+function modelInitialsOnlyEnabled(): boolean {
+  return document.documentElement.dataset.modelInitialsOnly === "true";
+}
+function refreshModelChipLabel(): void {
+  if (!displayedModelId) {
+    modelChip.textContent = t("Select model");
+    return;
+  }
+  const initialsOnly = modelInitialsOnlyEnabled();
+  const label = modelChipLabel(displayedModelId, initialsOnly);
+  modelChip.textContent = initialsOnly ? t("模型：{0}", { 0: label }) : label;
+}
 const modeChip = document.getElementById("mode-chip")!;
 const thoughtChip = document.getElementById("thought-chip")!;
 const contextMeter = document.getElementById("context-meter")!;
@@ -335,6 +348,7 @@ let sessionActionRequestSequence = 0;
 let currentSessionId = "";
 let models: PickerModel[] = [];
 let currentModelLabel = "";
+let displayedModelId = "";
 let currentSessionModel: SessionModelChoice | undefined;
 let sessionThoughtOptions: ThoughtOption[] = [];
 let newSessionDefaults: NewSessionDefaults = {};
@@ -5994,7 +6008,8 @@ function selectOverlay(idx: number): void {
     }
     if (modelChip.disabled || holdStreams || !sessionConnected || !currentSessionId) return;
     currentModelLabel = `${m.providerId}/${m.modelId}`;
-    modelChip.textContent = m.modelId;
+    displayedModelId = m.modelId;
+    refreshModelChipLabel();
     modelChip.title = `${providerGroup(m)} / ${m.modelId}`;
     post({ type: "selectModel", providerId: m.providerId, modelId: m.modelId, sessionId: currentSessionId, viewGen });
   } else if (overlayMode === "mode") {
@@ -8350,6 +8365,10 @@ const desktopPluginsInputs = [...document.querySelectorAll<HTMLInputElement>("[d
 for (const checkbox of desktopPluginsInputs) checkbox.addEventListener("change", () => {
   post({ type: "setDesktopPlugins", text: checkbox.dataset.desktopPlugin, enabled: checkbox.checked });
 });
+const modelInitialsOnlyInput = document.getElementById("model-initials-only") as HTMLInputElement | null;
+modelInitialsOnlyInput?.addEventListener("change", () => {
+  post({ type: "setModelInitialsOnly", enabled: modelInitialsOnlyInput.checked });
+});
 function applyComposerChrome(chrome: {
   showQuestionJump?: boolean;
   showUsageChevron?: boolean;
@@ -8990,9 +9009,8 @@ window.addEventListener("message", (event) => {
       currentModelLabel = msg.current
         ? `${msg.current.providerId}/${msg.current.modelId}`
         : "";
-      modelChip.textContent = msg.current
-        ? msg.current.modelId
-        : t("Select model");
+      displayedModelId = msg.current?.modelId ?? "";
+      refreshModelChipLabel();
       modelChip.title = msg.current
         ? `${msg.current.providerId} / ${msg.current.modelId}`
         : t("Select model");
@@ -9045,6 +9063,12 @@ window.addEventListener("message", (event) => {
       break;
     case "composer_chrome":
       if (msg.chrome) applyComposerChrome(msg.chrome);
+      break;
+    case "model_initials_only":
+      if (typeof msg.enabled !== "boolean") break;
+      document.documentElement.dataset.modelInitialsOnly = String(msg.enabled);
+      if (modelInitialsOnlyInput) modelInitialsOnlyInput.checked = msg.enabled;
+      refreshModelChipLabel();
       break;
     case "openSettings":
       settingsMenu.hidden = false;

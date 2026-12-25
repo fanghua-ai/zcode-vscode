@@ -31,7 +31,8 @@ export function getWebviewHtml(
   nonce: string,
   language: { locale: UiLanguage; setting: LanguageSetting; vscodeLanguage: string } = { locale: "zh-CN", setting: "auto", vscodeLanguage: "zh-CN" },
   chrome: ComposerChrome = defaultChrome,
-  desktopPluginsEnabled: readonly string[] = []
+  desktopPluginsEnabled: readonly string[] = [],
+  modelInitialsOnly = false
 ): string {
   const t = (text: string) => translate(text, language.locale);
   const scriptUri = webview.asWebviewUri(
@@ -47,7 +48,7 @@ export function getWebviewHtml(
   ].join("; ");
 
   return `<!DOCTYPE html>
-<html lang="${language.locale}" data-ui-language="${language.locale}" data-language-setting="${language.setting}" data-show-question-jump="${chrome.showQuestionJump}" data-show-usage-chevron="${chrome.showUsageChevron}" data-show-context-ring="${chrome.showContextRing}" data-show-five-hour-ring="${chrome.showFiveHourRing}" data-show-connection-status="${chrome.showConnectionStatus}" data-session-controls-icons="${chrome.sessionControlsIcons}" data-fold-session-controls="${chrome.foldSessionControls}" data-frosted-glass="${chrome.frostedGlass}">
+<html lang="${language.locale}" data-ui-language="${language.locale}" data-language-setting="${language.setting}" data-show-question-jump="${chrome.showQuestionJump}" data-show-usage-chevron="${chrome.showUsageChevron}" data-show-context-ring="${chrome.showContextRing}" data-show-five-hour-ring="${chrome.showFiveHourRing}" data-show-connection-status="${chrome.showConnectionStatus}" data-session-controls-icons="${chrome.sessionControlsIcons}" data-fold-session-controls="${chrome.foldSessionControls}" data-frosted-glass="${chrome.frostedGlass}" data-model-initials-only="${modelInitialsOnly}">
 <head>
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
@@ -2183,6 +2184,7 @@ export function getWebviewHtml(
         <label class="settings-switch"><span>${t("显示当前套餐额度圆圈")}</span><span class="switch"><input type="checkbox" id="show-five-hour-ring" data-chrome="showFiveHourRing"${chrome.showFiveHourRing ? " checked" : ""}><i></i></span></label>
         <div class="settings-section">${t("输入区")}</div>
         <label class="settings-switch"><span>${t("显示连接状态")}</span><span class="switch"><input type="checkbox" id="show-connection-status" data-chrome="showConnectionStatus"${chrome.showConnectionStatus ? " checked" : ""}><i></i></span></label>
+        <label class="settings-switch"><span>${t("模型名称仅显示首字母")}</span><span class="switch"><input type="checkbox" id="model-initials-only"${modelInitialsOnly ? " checked" : ""}><i></i></span></label>
         <label class="settings-switch"><span>${t("权限和推理显示为图标")}</span><span class="switch"><input type="checkbox" id="session-controls-icons" data-chrome="sessionControlsIcons"${chrome.sessionControlsIcons ? " checked" : ""}><i></i></span></label>
         <label class="settings-switch"><span>${t("折叠权限和推理")}</span><span class="switch"><input type="checkbox" id="fold-session-controls" data-chrome="foldSessionControls"${chrome.foldSessionControls ? " checked" : ""}><i></i></span></label>
     </div>

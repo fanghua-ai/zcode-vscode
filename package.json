@@ -849,6 +849,12 @@
             ]
           },
           "markdownDescription": "%config.allowedDesktopPlugins.description%"
+        },
+        "zcode.modelInitialsOnly": {
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "markdownDescription": "%config.modelInitialsOnly.description%"
         }
       }
     }

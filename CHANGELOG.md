@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## 未发布 / Unreleased
+
+### 中文
+- 在扩展设置和聊天设置「输入区」中新增「模型名称仅显示首字母」开关：开启后输入框上方显示带「模型：」前缀的首字母（如 deepseek 显示为 模型：D），模型下拉列表仍显示完整名称。
+
+### English
+- Add a "Show only the first letter of the model name" switch to the extension settings and the Input section of the chat settings menu: the model label above the composer shows the uppercased first letter with a localized model prefix (for example, `Model: D`) while the model picker still lists full names.
+
 ## 2.4.2 — 2026-12-20
 
 ### 中文

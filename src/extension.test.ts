@@ -2672,3 +2672,18 @@ test("settleStartupLogin persists and reuses explicit API-key recovery models ac
   assert.equal(view3.recoveringAccountPlan, false);
   assert.equal(globalStore.has("zcode.planRecoveryModel"), false);
 });
+
+test("model initials-only setting updates the configuration and pushes webview state", async t => {
+  const f = fixture();
+  t.after(f.dispose);
+  const state = f.state as unknown as { onWebviewMessage: (message: unknown) => Promise<void> };
+  const before = configUpdates.length;
+  await state.onWebviewMessage({ type: "setModelInitialsOnly", enabled: true });
+  assert.deepEqual(configUpdates.slice(before), [{ key: "modelInitialsOnly", value: true, target: 1 }]);
+  assert.deepEqual(f.posted.filter(message => message.type === "model_initials_only").at(-1), { type: "model_initials_only", enabled: true });
+  await state.onWebviewMessage({ type: "setModelInitialsOnly", enabled: false });
+  assert.deepEqual(configUpdates.slice(before + 1), [{ key: "modelInitialsOnly", value: false, target: 1 }]);
+  assert.deepEqual(f.posted.filter(message => message.type === "model_initials_only").at(-1), { type: "model_initials_only", enabled: false });
+  await state.onWebviewMessage({ type: "setModelInitialsOnly", enabled: "yes" });
+  assert.equal(configUpdates.length, before + 2);
+});
