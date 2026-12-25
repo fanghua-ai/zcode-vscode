@@ -2862,3 +2862,84 @@ test("model initials-only setting updates the configuration and pushes webview s
   await state.onWebviewMessage({ type: "setModelInitialsOnly", enabled: "yes" });
   assert.equal(configUpdates.length, before + 2);
 });
+
+test("per-file rewind persists reverted paths for session_ready replay and ignores concurrent rewind requests", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-persist-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "a.ts");
+  fs.writeFileSync(file, "after\n");
+  const f = fixture();
+  t.after(f.dispose);
+  const store = new Map<string, unknown>();
+  Object.assign((f.state as unknown as { context: { workspaceState: unknown } }).context, {
+    workspaceState: {
+      get: (key: string) => store.get(key),
+      update: async (key: string, value: unknown) => { store.set(key, value); },
+    },
+  });
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  let calls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const client = f.state.client as unknown as { conversationFileChanges: () => Promise<unknown>; conversationFileRewindPreview: () => Promise<unknown> };
+  client.conversationFileChanges = async () => {
+    calls++;
+    await gate;
+    return [{
+      path: "a.ts", additions: 1, deletions: 1,
+      patches: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-before", "+after"] }],
+    }];
+  };
+  client.conversationFileRewindPreview = async () => ({
+    canApply: true, safeFiles: [{ path: "a.ts", action: "restore" }], unsafeFiles: [], ignoredFiles: [],
+  });
+  const first = f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "a.ts" });
+  const second = f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "a.ts" });
+  release();
+  await Promise.all([first, second]);
+  assert.equal(calls, 1, "concurrent rewindFile should be ignored while one is in flight");
+  const webviewPosted: Array<Record<string, unknown>> = [];
+  Object.assign(f.provider as unknown as Record<string, unknown>, {
+    view: { webview: { postMessage: (msg: Record<string, unknown>) => { webviewPosted.push(msg); } } },
+  });
+  (ZCodeViewProvider.prototype as unknown as { post: (msg: Record<string, unknown>) => void }).post.call(f.provider, {
+    type: "session_ready", sessionId: "A", title: "A",
+  });
+  assert.deepEqual(
+    webviewPosted.filter(message => message.type === "reverted_turn_files").at(-1),
+    { type: "reverted_turn_files", sessionId: "A", turns: { "turn-A": ["a.ts"] } }
+  );
+});
+
+test("ready pushes model_initials_only and dragged folders attach as directory chips", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-drag-folder-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const folder = path.join(root, "src");
+  fs.mkdirSync(folder);
+  const f = fixture();
+  t.after(f.dispose);
+  Object.assign(f.provider, { workspacePath: root });
+  Object.assign(f.state.client, { refreshSkillCatalog() {}, refreshSubagentCatalog() {} });
+  f.state.pushSessionState = async () => {};
+  const state = f.state as unknown as { onWebviewMessage: (message: unknown) => Promise<void> };
+  await state.onWebviewMessage({ type: "setModelInitialsOnly", enabled: true });
+  t.after(() => { resetConfigValues(); });
+  f.posted.length = 0;
+  await state.onWebviewMessage({ type: "ready" });
+  assert.deepEqual(
+    f.posted.filter(message => message.type === "model_initials_only").at(-1),
+    { type: "model_initials_only", enabled: true }
+  );
+  const attachFiles = (f.state as unknown as {
+    attachFiles: (files: readonly unknown[], client: unknown, owner: string, maxImages?: number, edit?: boolean, editRequestId?: string) => Promise<void>;
+  }).attachFiles.bind(f.provider);
+  f.posted.length = 0;
+  await attachFiles([Uri.file(folder)], f.state.client, "A");
+  assert.deepEqual(
+    f.posted.filter(message => message.type === "file_added").map(message => message.chip),
+    [{ path: folder, relPath: "src", isDirectory: true }]
+  );
+  f.posted.length = 0;
+  await attachFiles([Uri.file(folder)], f.state.client, "A", 8, true, "edit-1");
+  assert.equal(f.posted.some(message => message.type === "file_added"), false);
+});

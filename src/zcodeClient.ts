@@ -3582,7 +3582,6 @@ export class ZCodeClient {
     const state = result?.compact?.state;
     const accepted = state === "accepted" || state === "already_running";
     if (!accepted) throw new Error("Compact request was not accepted");
-    if (!isCurrent() && !accepted) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
     return commandId;
   }
 

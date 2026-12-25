@@ -291,9 +291,7 @@ function refreshModelChipLabel(): void {
     modelChip.textContent = t("Select model");
     return;
   }
-  const initialsOnly = modelInitialsOnlyEnabled();
-  const label = modelChipLabel(displayedModelId, initialsOnly);
-  modelChip.textContent = initialsOnly ? t("模型：{0}", { 0: label }) : label;
+  modelChip.textContent = modelChipLabel(displayedModelId, modelInitialsOnlyEnabled());
 }
 const modeChip = document.getElementById("mode-chip")!;
 const thoughtChip = document.getElementById("thought-chip")!;
@@ -2320,7 +2318,7 @@ function addUserMessage(
   ).join("");
   const skillHtml = skillRefsHtml(shown);
   const fileHtml = shown.filter(c => !c.label.startsWith("$")).map(c =>
-    `<span class="ctx-chip" title="${escapeText(c.title)}"><span>${escapeText(c.label)}</span></span>`
+    `<span class="ctx-chip" title="${escapeText(c.title)}">${c.label.endsWith("/") ? FOLDER_REF_ICON : ""}<span>${escapeText(c.label)}</span></span>`
   ).join("");
   const chipHtml = fileHtml || sessionRefHtml
     ? `<div class="user-chips">${fileHtml}${sessionRefHtml}</div>`
@@ -3064,6 +3062,7 @@ function paintGitCardReverted(card: HTMLElement, reverted: boolean): void {
   }
   const rewind = card.querySelector<HTMLButtonElement>(".git-rewind");
   if (rewind) rewind.hidden = reverted || card.dataset.canRewind !== "1";
+  if (reverted) card.querySelectorAll(".git-confirm").forEach(bar => bar.remove());
 }
 
 function upsertGitCard(bubble: HTMLElement, turn: ConversationTurn): void {
@@ -3152,6 +3151,7 @@ function onGitClick(event: Event): void {
     return;
   }
   if (btn.classList.contains("git-rewind")) {
+    if (card.dataset.canRewind !== "1" || card.dataset.reverted === "1") return;
     if (!card.querySelector(".git-confirm")) {
       const bar = document.createElement("div");
       bar.className = "git-confirm";
@@ -3171,6 +3171,7 @@ function onGitClick(event: Event): void {
     return;
   }
   if (btn.dataset.gitYes) {
+    if (card.dataset.canRewind !== "1" || card.dataset.reverted === "1") return;
     const turnId = card.dataset.turnId || "";
     const skipPaths = [...(revertedGitFiles.get(turnId) ?? [])];
     post({
@@ -3189,6 +3190,7 @@ function onGitClick(event: Event): void {
     return;
   }
   if (btn.dataset.gitFileRewind) {
+    if (card.dataset.canRewind !== "1") return;
     const row = btn.closest<HTMLElement>(".git-file");
     const index = Number(row?.dataset.index);
     const file = gitFileLists.get(card.dataset.turnId || "")?.[index];
@@ -3210,6 +3212,7 @@ function onGitClick(event: Event): void {
     return;
   }
   if (btn.dataset.gitFileYes) {
+    if (card.dataset.canRewind !== "1") return;
     const files = gitFileLists.get(card.dataset.turnId || "") ?? [];
     const file = files[Number(btn.dataset.gitFileYes)];
     card.querySelector(".git-file-confirm")?.remove();
@@ -3263,12 +3266,13 @@ function renderGitFiles(card: HTMLElement, files: GitFileChange[]): void {
   const turnId = card.dataset.turnId || "";
   const reverted = revertedGitFiles.get(turnId);
   const turnReverted = card.dataset.reverted === "1";
+  const canRewind = card.dataset.canRewind === "1";
   const allReverted = turnReverted || files.every(file => reverted?.has(file.path) === true);
   if (allReverted) card.dataset.reverted = "1";
   body.innerHTML = files
     .map((file, index) => {
       const fileReverted = reverted?.has(file.path) === true;
-      const rewind = !allReverted && !fileReverted && !file.discontinuous
+      const rewind = canRewind && !allReverted && !fileReverted && !file.discontinuous
         ? `<button type="button" data-git-file-rewind="1">${t("撤销")}</button>` : "";
       const badge = fileReverted ? `<span class="git-reverted">${t("已撤销")}</span>` : "";
       return `<div class="git-file" data-index="${index}"${fileReverted ? ' data-reverted="1"' : ""}>
@@ -7160,6 +7164,7 @@ function renderComposerChips(): void {
 }
 
 const SESSION_REF_ICON = '<svg class="session-ref-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 3.5h10a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5H8l-3.5 2v-2H3A1.5 1.5 0 0 1 1.5 10V5A1.5 1.5 0 0 1 3 3.5Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>';
+const FOLDER_REF_ICON = '<svg class="folder-ref-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>';
 const SKILL_ICON = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m3 13 7-7 2 2-7 7H3v-2ZM3 2v3M1.5 3.5h3M10.5 1v3M9 2.5h3M13 4.5v3M11.5 6h3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const AGENT_ICON = lucideIcon("brain", { size: 14 });
 
@@ -7277,7 +7282,8 @@ ${dirty ? t("包含未保存修改") : chip.selectionStart ? "" : t("引用已�
     el.dataset.referencePath=chip.path;
     post({type:"fileReferenceDetails",path:chip.path,sessionId:draftSessionId,requestId});
   });
-  el.innerHTML = `<span>${escapeText(chipLabel(chip))}</span>`;
+  const folderIcon = chip.isDirectory ? FOLDER_REF_ICON : "";
+  el.innerHTML = `${folderIcon}<span>${escapeText(chipLabel(chip))}</span>`;
   if (removable) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -7338,19 +7344,27 @@ function sendMessage(immediate = false): void {
   if (holdStreams || !sessionConnected) return;
   mentions.close();
   inputHistory = undefined;
-  const rawBody = input.value.trim();
-  const typedPlan = !activeCommand && !draftPlanEnabled ? /^\/plan(?:\s+([\s\S]*))?$/i.exec(rawBody) : null;
-  const body = typedPlan ? (typedPlan[1] ?? "").trim() : rawBody;
-  const planShortcut = draftPlanEnabled || !!typedPlan;
+  const body = input.value.trim();
+  const planShortcut = draftPlanEnabled;
   if (activeCommand && (selectedSkills.length || selectedAgents.length)) {
     showToast(t("命令暂不支持技能或子智能体引用，请先移除后重试。"));
     return;
   }
   const commandHasReferences = activeChips().length || explicitSessionRefs.length || selectedSkills.length || selectedAgents.length;
   const compactCommand = activeCommand?.toLowerCase() === "compact" || /^\/(?:compact|compress)(?:\s|$)/i.test(body);
-  if (compactCommand && commandHasReferences) {
-    showToast(t("压缩指令不支持文件或会话引用，请先移除后重试。"));
-    return;
+  if (compactCommand) {
+    if (commandHasReferences) {
+      showToast(t("压缩指令不支持文件或会话引用，请先移除后重试。"));
+      return;
+    }
+    if (imageDrafts.length) {
+      showToast(t("压缩指令不支持图片附件。"));
+      return;
+    }
+    if (isGenerating) {
+      showToast(t("当前正在生成回复，请结束后再压缩上下文。"));
+      return;
+    }
   }
   const goalCommand = activeCommand?.toLowerCase() === "goal" || /^\/(?:goal|target)(?:\s|$)/i.test(body);
   if (goalCommand && commandHasReferences) {
@@ -7369,14 +7383,15 @@ function sendMessage(immediate = false): void {
   const refs = explicitSessionRefs.map(reference => ({ ...reference }));
   const commandId = crypto.randomUUID();
   const recoveryText = prompt;
-  const content = { text, chips, sessionRefs: refs, attachments, sessionId: draftSessionId, ...(planShortcut ? { planMode: true, recoveryText } : {}) };
+  const applyPlanShortcut = planShortcut && !compactCommand;
+  const content = { text, chips, sessionRefs: refs, attachments, sessionId: draftSessionId, ...(applyPlanShortcut ? { planMode: true, recoveryText } : {}) };
   const request = isGenerating ? { type: "insert", ...content, immediate, queueItemId: commandId }
     : { type: "send", ...content, commandId, sentAt: Date.now() };
   if (!validateSendRequest(request)) return;
-  const draft = { text: recoveryText, ...(planShortcut ? { planEnabled: true } : {}), chips: explicitChips.map(chip => ({ ...chip })), sessionRefs: refs, images, skills: selectedSkills.map(skill => ({ ...skill })), agents: selectedAgents.map(agent => ({ ...agent })) };
+  const draft = { text: recoveryText, ...(applyPlanShortcut ? { planEnabled: true } : {}), chips: explicitChips.map(chip => ({ ...chip })), sessionRefs: refs, images, skills: selectedSkills.map(skill => ({ ...skill })), agents: selectedAgents.map(agent => ({ ...agent })) };
   pendingInputs.set(commandId, { sessionId: draftSessionId, draft });
   rememberSubmittedDraft(draftSessionId, commandId, draft);
-  draftPlanEnabled = false;
+  if (!compactCommand) draftPlanEnabled = false;
   input.value = "";
   clearActiveCommand();
   explicitChips = [];
@@ -8457,6 +8472,8 @@ for (const checkbox of desktopPluginsInputs) checkbox.addEventListener("change",
 });
 const modelInitialsOnlyInput = document.getElementById("model-initials-only") as HTMLInputElement | null;
 modelInitialsOnlyInput?.addEventListener("change", () => {
+  document.documentElement.dataset.modelInitialsOnly = String(modelInitialsOnlyInput.checked);
+  refreshModelChipLabel();
   post({ type: "setModelInitialsOnly", enabled: modelInitialsOnlyInput.checked });
 });
 function applyComposerChrome(chrome: {
@@ -8588,6 +8605,7 @@ function applyInterfaceLanguage(language: string, setting: LanguageSetting): voi
     time.title = new Date(Number(time.dataset.sentAt)).toLocaleString(getUiLanguage(), { hour12: false });
   }
   applySessionControls({ mode: currentMode });
+  refreshModelChipLabel();
   renderNewSessionSettings();
   updateComposerActions();
   setSessionTitle(titleEl.value);
@@ -9019,7 +9037,29 @@ window.addEventListener("message", (event) => {
       const card = messagesEl.querySelector<HTMLElement>(`.git-changes[data-turn-id="${CSS.escape(turnId)}"]`);
       const files = gitFileLists.get(turnId);
       if (card && files) renderGitFiles(card, files);
-      showToast(t(msg.type === "files_reverted" ? "已撤销这些文件改动" : "已撤销该文件的改动"));
+      else if (card && msg.type === "files_reverted") {
+        card.dataset.reverted = "1";
+        paintGitCardReverted(card, true);
+      }
+      if (msg.type === "file_reverted") showToast(t("已撤销该文件的改动"));
+      break;
+    }
+    case "reverted_turn_files": {
+      if ((msg.sessionId && msg.sessionId !== currentSessionId) || !msg.turns || typeof msg.turns !== "object") break;
+      let needsCardSync = false;
+      for (const [turnId, rawPaths] of Object.entries(msg.turns as Record<string, unknown>)) {
+        if (!turnId || !Array.isArray(rawPaths)) continue;
+        const paths = rawPaths.filter((value: unknown): value is string => typeof value === "string" && !!value);
+        if (!paths.length) continue;
+        const reverted = revertedGitFiles.get(turnId) ?? new Set<string>();
+        for (const filePath of paths) reverted.add(filePath);
+        revertedGitFiles.set(turnId, reverted);
+        const card = messagesEl.querySelector<HTMLElement>(`.git-changes[data-turn-id="${CSS.escape(turnId)}"]`);
+        const files = gitFileLists.get(turnId);
+        if (card && files) renderGitFiles(card, files);
+        else if (card) needsCardSync = true;
+      }
+      if (needsCardSync && !holdStreams) applyStoredConversation();
       break;
     }
     case "preview_files":

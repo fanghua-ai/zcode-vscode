@@ -72,7 +72,7 @@
   "config.formulaFonts.on": "Download and use formula fonts",
   "config.formulaFonts.off": "Use system fonts without asking",
   "config.allowedDesktopPlugins.description": "Plugins allowed in the extension. Desktop enablement still applies. Changes restart the current chat. Browser and computer use share the JavaScript REPL.",
-  "config.modelInitialsOnly.description": "Show only the first letter of the selected model name above the composer, prefixed with a model label (for example, `deepseek-v4.1-flash` shows as `Model: D`). The model picker still shows full names.",
+  "config.modelInitialsOnly.description": "Show only the uppercased first letter of the selected model name in the composer toolbar (for example, `deepseek-v4.1-flash` shows as `D`). The model picker still shows full names.",
   "command.sendSelection.title": "ZCode: Add Selection to Chat",
   "command.sendCurrentFile.title": "ZCode: Add Current File to Chat"
 }

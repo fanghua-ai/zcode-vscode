@@ -81,6 +81,7 @@ const LAST_BINARY_KEY = "zcode.lastBinaryPath";
 const SESSION_MODELS_KEY = "zcode.sessionModels";
 const NEW_SESSION_DEFAULTS_KEY = "newSessionDefaults";
 const PLAN_RECOVERY_MODEL_KEY = "zcode.planRecoveryModel";
+const REVERTED_TURN_FILES_KEY = "zcode.revertedTurnFiles";
 const DEFENDER_NOTICE_KEY = "zcode.defenderNoticeDismissed";
 const START_PLAN_PROVIDER = /^(?:account|builtin):(?:bigmodel|zai)-start-plan$/;
 
@@ -520,7 +521,43 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   private pendingContextChips: ContextChip[] = [];
   private pendingContextText: string[] = [];
   private readingTerminalSelection = false;
+  private rewindInFlight = false;
   private contextViewReady = false;
+
+  private readRevertedTurnFilesStore(): Record<string, Record<string, string[]>> {
+    const raw = this.context.workspaceState?.get<unknown>(REVERTED_TURN_FILES_KEY);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: Record<string, Record<string, string[]>> = {};
+    for (const [sessionId, turns] of Object.entries(raw as Record<string, unknown>)) {
+      if (!turns || typeof turns !== "object" || Array.isArray(turns)) continue;
+      const validTurns: Record<string, string[]> = {};
+      for (const [turnId, paths] of Object.entries(turns as Record<string, unknown>)) {
+        if (!Array.isArray(paths)) continue;
+        const clean = paths.filter((p): p is string => typeof p === "string" && !!p);
+        if (clean.length) validTurns[turnId] = clean;
+      }
+      if (Object.keys(validTurns).length) out[sessionId] = validTurns;
+    }
+    return out;
+  }
+
+  private recordRevertedTurnFiles(sessionId: string, turnId: string | undefined, paths: readonly string[]): void {
+    if (!sessionId || !turnId || !paths.length) return;
+    const store = this.readRevertedTurnFilesStore();
+    const sessionTurns = { ...(store[sessionId] ?? {}) };
+    const merged = new Set(sessionTurns[turnId] ?? []);
+    for (const filePath of paths) if (filePath) merged.add(filePath);
+    sessionTurns[turnId] = [...merged];
+    store[sessionId] = sessionTurns;
+    const entries = Object.entries(store);
+    const trimmed = entries.length > 50 ? Object.fromEntries(entries.slice(-50)) : store;
+    void this.context.workspaceState?.update?.(REVERTED_TURN_FILES_KEY, trimmed);
+  }
+
+  private revertedTurnFilesForSession(sessionId: string): Record<string, string[]> | null {
+    const turns = this.readRevertedTurnFilesStore()[sessionId];
+    return turns && Object.keys(turns).length ? turns : null;
+  }
 
   private resetSessionListCache(): void {
     this.sessions = [];
@@ -1126,9 +1163,10 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         if (typeof msg.enabled !== "boolean") break;
         try {
           await vscode.workspace.getConfiguration("zcode").update("modelInitialsOnly", msg.enabled, vscode.ConfigurationTarget.Global);
-          this.pushModelInitialsOnly();
         } catch (error) {
           logWarn("model initials setting save failed", error);
+        } finally {
+          this.pushModelInitialsOnly();
         }
         break;
       }
@@ -1185,6 +1223,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         this.contextViewReady = false;
         this.pushLanguage();
         this.pushChrome();
+        this.pushModelInitialsOnly();
         this.pushDesktopPlugins();
         this.pushNewSessionDefaults();
         void this.syncMathFonts();
@@ -1571,19 +1610,23 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         }
         break;
       case "rewindFiles":
-        if (this.client && msg.sessionId && msg.sessionId === this.client.currentSessionId && msg.rowId != null && msg.entityId) {
+        if (this.client && !this.rewindInFlight && msg.sessionId && msg.sessionId === this.client.currentSessionId && msg.rowId != null && msg.entityId) {
           const client = this.client;
           const sessionId = msg.sessionId;
           const isCurrent = this.viewScope();
           const target = { rowId: msg.rowId, entityId: msg.entityId };
           const skipPaths = msg.skipPaths ?? [];
+          this.rewindInFlight = true;
           try {
             if (skipPaths.length) {
               // A prior per-file revert changed disk state, so the backend's
               // whole-turn plan would reject it as externally modified.
               const reverted = await this.rewindRemainingFiles(client, target, skipPaths);
               if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
-              if (reverted.length) this.post({ type: "files_reverted", sessionId, turnId: msg.turnId, paths: reverted });
+              if (reverted.length) {
+                this.recordRevertedTurnFiles(sessionId, msg.turnId, reverted);
+                this.post({ type: "files_reverted", sessionId, turnId: msg.turnId, paths: reverted });
+              }
             } else {
               await client.rewindTurnFiles(target);
               if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
@@ -1593,23 +1636,29 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
             if (!isCurrent()) break;
             logWarn("applyFileRewind failed", e);
             this.post({ type: "toast", text: userFacingError(e) });
+          } finally {
+            this.rewindInFlight = false;
           }
         }
         break;
       case "rewindFile":
-        if (this.client && msg.sessionId && msg.sessionId === this.client.currentSessionId &&
+        if (this.client && !this.rewindInFlight && msg.sessionId && msg.sessionId === this.client.currentSessionId &&
             msg.rowId != null && msg.entityId && msg.path && msg.turnId) {
           const client = this.client;
           const sessionId = msg.sessionId;
           const isCurrent = this.viewScope();
+          this.rewindInFlight = true;
           try {
             await this.rewindFile(client, { rowId: msg.rowId, entityId: msg.entityId }, msg.path);
             if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
+            this.recordRevertedTurnFiles(sessionId, msg.turnId, [msg.path]);
             this.post({ type: "file_reverted", sessionId, turnId: msg.turnId, path: msg.path });
           } catch (e) {
             if (!isCurrent()) break;
             logWarn("rewindFile failed", e);
             this.post({ type: "toast", text: userFacingError(e) });
+          } finally {
+            this.rewindInFlight = false;
           }
         }
         break;
@@ -1807,8 +1856,17 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     const limit = Number.isSafeInteger(maxImages) ? Math.max(0, Math.min(8, maxImages)) : 8;
     let warned = false;
         for (const uri of files.slice(0, 20)) {
-          const stat = await this.localFileStat(uri);
+          if (uri?.scheme !== "file" || uri.authority) continue;
+          const stat = await fs.promises.stat(uri.fsPath).catch(() => undefined);
           if (!stat) continue;
+          if (stat.isDirectory()) {
+            if (!edit) {
+              const relPath = path.relative(this.workspacePath || os.homedir(), uri.fsPath) || ".";
+              this.post({ type: "file_added", sessionId: owner, chip: { path: uri.fsPath, relPath, isDirectory: true } });
+            }
+            continue;
+          }
+          if (!stat.isFile()) continue;
           if (/\.(png|jpe?g|webp|gif)$/i.test(uri.fsPath)) {
             if (addedImages >= limit) { if (!warned) this.post({type:"toast", text:t("最多添加 8 张图片。")}); warned = true; continue; }
             addedImages++;
@@ -3920,6 +3978,10 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       if (typeof localized[field] === "string") localized[field] = t(localized[field] as string);
     }
     void this.view?.webview.postMessage(localized);
+    if (msg.type === "session_ready" && typeof msg.sessionId === "string") {
+      const turns = this.revertedTurnFilesForSession(msg.sessionId);
+      if (turns) void this.view?.webview.postMessage({ type: "reverted_turn_files", sessionId: msg.sessionId, turns });
+    }
   }
 
   private disposeClient(): void {

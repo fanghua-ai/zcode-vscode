@@ -1353,7 +1353,7 @@ export function getWebviewHtml(
   }
   #controls-toggle svg { width: 7px; height: 7px; display: block; }
   html[data-fold-session-controls="true"] #controls-toggle { display: inline-flex; margin-left: -4px; }
-  html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #model-chip { padding-right: 2px; }
+  html[data-model-initials-only="true"] #model-chip { justify-content: center; min-width: 22px; padding: 4px 5px; font-weight: 600; }
   html[data-session-controls-open="true"] #controls-toggle svg { transform: rotate(180deg); }
   html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #mode-chip,
   html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #thought-chip { display: none !important; }
@@ -1682,6 +1682,7 @@ export function getWebviewHtml(
   }
   .ctx-chip.session-ref-chip { border-color:color-mix(in srgb, var(--vscode-charts-blue, var(--z-accent)) 28%, var(--vscode-editorWidget-border, var(--vscode-panel-border))); }
   .session-ref-icon { display:block; flex:0 0 13px; width:13px; height:13px; color:var(--vscode-charts-blue, var(--z-accent)); }
+  .folder-ref-icon { display:block; flex:0 0 12px; width:12px; height:12px; color:var(--z-muted); }
   .session-ref-chip > span { max-width:220px; }
   .ctx-chip span {
     overflow: hidden;
@@ -1874,7 +1875,11 @@ export function getWebviewHtml(
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .git-file .git-stat, .git-file [data-git-review], .git-file [data-git-file-rewind], .git-file .git-reverted { flex: 0 0 auto; }
-  .git-file-confirm { padding: 0 8px 6px; }
+  .git-file-confirm {
+    padding: 5px 8px 6px 14px;
+    background: color-mix(in srgb, var(--vscode-foreground) 3%, transparent);
+    border-top: 1px dashed var(--vscode-panel-border, #333);
+  }
   .file-previews { display:grid; gap:6px; margin:12px 0 2px; }
   .file-preview-card {
     display:flex; align-items:center; gap:10px; width:100%; min-width:0;
