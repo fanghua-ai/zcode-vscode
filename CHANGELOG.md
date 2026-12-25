@@ -1,5 +1,19 @@
 # 更新日志 / Changelog
 
+## 未发布 / Unreleased
+
+### 中文
+- 修复输入 `/compact`（及 `/compress`）被当作普通提示词发送的问题：改为通过 `session/compact` 触发手动压缩上下文，支持附带压缩说明，拒绝图片附件与文件/会话/技能/子智能体引用，正在生成回复时给出明确提示；同时拒绝带引用的 `/goal`。
+- 文件改动卡片的每个文件新增「撤销」：按该文件的补丁单独恢复或删除本轮新建文件（含 0 字节空文件），其他文件保持不变；文件已被外部修改、由终端命令修改或记录不完整时拒绝并提示。撤销单个文件后顶部统一撤销按钮仍保留，可继续撤销本轮剩余文件；全部文件撤销后才隐藏。
+- 支持在资源管理器右键文件夹（含多选）选择 **ZCode: 把文件夹加入对话**，或直接将文件夹拖入输入框，以路径引用加入对话而不读取目录内容；文件夹引用显示在输入框上方，可单独移除，并随草稿和发送失败恢复保留。`@` 搜索也会列出匹配的文件夹。
+- 在扩展设置和聊天设置「输入区」中新增「模型名称仅显示首字母」开关：开启后输入框底部工具栏仅显示模型名的大写首字母（如 `deepseek-v4.1-flash` 显示为 `D`），模型下拉列表仍显示完整名称。
+
+### English
+- Fix `/compact` (and `/compress`) being sent as an ordinary prompt: dispatch manual context compaction through `session/compact`, accept optional compact instructions, reject image attachments and file/conversation/skill/subagent references, and report a clear error while a reply is running; also reject `/goal` with references.
+- Add a per-file **Revert** action to the changed-files card: restore or delete only that file from its recorded patches while keeping other files in the turn unchanged, including empty 0-byte files; externally modified files, terminal-modified files, and incomplete records are refused with a message. The top unified revert remains available after an individual file revert to revert the remaining files in the turn, and is hidden only after all files are reverted.
+- Add **ZCode: Add Folder to Chat** to the Explorer context menu (including multi-selection) and support dragging folders into the composer to reference folder paths without reading directory contents. Folder chips appear above the composer, can be removed individually, and persist with drafts and rejected-send recovery. `@` search now lists matching folders too.
+- Add a "Show only the first letter of the model name" switch to the extension settings and the Input section of the chat settings menu: the model label in the composer toolbar shows only the uppercased first letter (for example, `D`) while the model picker still lists full names.
+
 ## 2.4.2 — 2026-12-20
 
 ### 中文

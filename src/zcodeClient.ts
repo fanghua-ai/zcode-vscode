@@ -42,11 +42,14 @@ import {
   buildConversationView,
   createWireDecoder,
   readGitFiles,
+  readFileRewindPreview,
+  type FileRewindPreview,
   type GitFileChange,
   type ConversationQueueItem,
   type GoalState,
 } from "./conversation";
 import { parseGoalCommand, type GoalCommand } from "./goalCommand";
+import { parseCompactCommand, type CompactCommand } from "./compactCommand";
 import { sameSessionModel, type NewSessionDefaults, type SessionModelChoice } from "./newSessionDefaults";
 import { localSubagents, mergeSubagentCatalog } from "./subagentCatalog";
 
@@ -3390,6 +3393,7 @@ export class ZCodeClient {
     return this.serializeSessionChange(async () => {
       if (attachments.length) {
         if (sessionId !== this.sessionId) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+        if (parseCompactCommand(content)) throw new LocalizedError("压缩指令不支持图片附件。");
         await this.ensureSessionModel();
         await this.insertQueuedMessage(content, { immediate: true, attachments, commandId });
       } else await this.sendMessageInner(sessionId, content, commandId);
@@ -3451,6 +3455,12 @@ export class ZCodeClient {
     if (sessionId !== this.sessionId) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
     await this.ensureSessionModel();
     this.releaseStopWait();
+    const compact = parseCompactCommand(content);
+    if (compact) {
+      await this.dispatchCompactCommand(sessionId, compact, commandId);
+      this.stopping = false;
+      return;
+    }
     const goal = parseGoalCommand(content);
     if (goal) {
       await this.dispatchGoalCommand(sessionId, goal, commandId);
@@ -3508,6 +3518,11 @@ export class ZCodeClient {
     const sessionId = this.sessionId;
     const isCurrent = this.sessionScope();
     const commandId = opts?.commandId || crypto.randomUUID();
+    const compact = parseCompactCommand(content);
+    if (compact) {
+      if (opts?.attachments?.length) throw new LocalizedError("压缩指令不支持图片附件。");
+      return this.dispatchCompactCommand(sessionId, compact, commandId);
+    }
     const goal = !opts?.attachments?.length ? parseGoalCommand(content) : null;
     if (goal) return this.dispatchGoalCommand(sessionId, goal, commandId);
     await this.requireAvailableSessionModel();
@@ -3542,6 +3557,31 @@ export class ZCodeClient {
     // sessions. An ambiguous response still restores the draft for retry.
     if (!isCurrent() && !accepted) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
     if (isCurrent()) this.noteRevision(result.revisionAtDecision);
+    return commandId;
+  }
+
+  /** `/compact` starts the app-server's manual compaction instead of a model turn. */
+  private async dispatchCompactCommand(sessionId: string, command: CompactCommand, commandId: string = crypto.randomUUID()): Promise<string> {
+    if (sessionId !== this.sessionId) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+    const isCurrent = this.sessionScope();
+    await this.requireAvailableSessionModel();
+    if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+    let result: { compact?: { state?: string; inputId?: string; operationId?: string }; snapshot?: unknown } | undefined;
+    try {
+      result = (await this.sendRequest("session/compact", {
+        sessionId,
+        inputId: commandId,
+        ...(command.instructions ? { instructions: command.instructions } : {}),
+      })) as typeof result;
+    } catch (error) {
+      if (/Cannot compact while a prompt is running/i.test((error as Error).message ?? "")) {
+        throw new LocalizedError("当前正在生成回复，请结束后再压缩上下文。");
+      }
+      throw error;
+    }
+    const state = result?.compact?.state;
+    const accepted = state === "accepted" || state === "already_running";
+    if (!accepted) throw new Error("Compact request was not accepted");
     return commandId;
   }
 
@@ -3675,6 +3715,37 @@ export class ZCodeClient {
       const result = await query();
       if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
       return readGitFiles(result);
+    }
+  }
+
+  async conversationFileRewindPreview(target: RowTarget): Promise<FileRewindPreview> {
+    if (!this.sessionId) throw new LocalizedError("没有活动会话");
+    const sessionId = this.sessionId;
+    const isCurrent = this.sessionScope();
+    if (!this.lastLogEpoch || this.conversationRevision === null) {
+      await this.subscribeConversation();
+    }
+    const query = () => {
+      if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+      return this.sendRequest("v4/conversation/fileRewindPreview", {
+        sessionId,
+        target,
+        baseRevision: this.conversationRevision ?? this.lastRevision,
+        baseLogEpoch: this.lastLogEpoch,
+      });
+    };
+    try {
+      const result = await query();
+      if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+      return readFileRewindPreview(result);
+    } catch (e) {
+      if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+      const message = (e as Error).message;
+      if (!/staleRevision|staleLogEpoch/.test(message)) throw e;
+      await this.subscribeConversation();
+      const result = await query();
+      if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+      return readFileRewindPreview(result);
     }
   }
 

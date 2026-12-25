@@ -1,5 +1,5 @@
 import { allowedDesktopPlugins, DESKTOP_PLUGIN_CHOICES } from "./desktopPluginChoices";
-import { rankWorkspaceFiles, workspaceSearchPatterns } from "./fileSearch";
+import { rankWorkspaceFiles, workspaceDirectories, workspaceSearchPatterns } from "./fileSearch";
 import { existingWorkspaceFile, previewFileKind, previewFilesForReply } from "./filePreview";
 import { isPlainFilePath, resolveFileTarget } from "./workspaceFiles";
 import { prepareFileContext } from "./fileContext";
@@ -50,7 +50,8 @@ import { StartupTiming } from "./startupTiming";
 import { defenderExclusionCommand, isSlowWindowsStartup, pluginScanFolders } from "./startupSlowness";
 import { SendTiming } from "./sendTiming";
 import { locateAppServer } from "./serverPath";
-import { materializeGitDiff, type StructuredPatch } from "./conversation";
+import { materializeGitDiff, type FileRewindPreview, type StructuredPatch } from "./conversation";
+import { inferCreatedFileRewind, planFileRewind } from "./fileRewind";
 import { DiffDocuments } from "./diffDocuments";
 import { sameWorkspacePath, preferredWorkspacePath } from "./workspacePath";
 import { normalizeNewSessionDefaults, type NewSessionDefaults, type SessionModelChoice } from "./newSessionDefaults";
@@ -80,6 +81,7 @@ const LAST_BINARY_KEY = "zcode.lastBinaryPath";
 const SESSION_MODELS_KEY = "zcode.sessionModels";
 const NEW_SESSION_DEFAULTS_KEY = "newSessionDefaults";
 const PLAN_RECOVERY_MODEL_KEY = "zcode.planRecoveryModel";
+const REVERTED_TURN_FILES_KEY = "zcode.revertedTurnFiles";
 const DEFENDER_NOTICE_KEY = "zcode.defenderNoticeDismissed";
 const START_PLAN_PROVIDER = /^(?:account|builtin):(?:bigmodel|zai)-start-plan$/;
 
@@ -262,6 +264,8 @@ export function activate(context: vscode.ExtensionContext) {
   registerContextCommand("zcode.sendCurrentFile", () => provider.insertEditorContext("file"));
   registerContextCommand("zcode.addExplorerFiles",
     (uri?: vscode.Uri, selection?: vscode.Uri[]) => provider.insertExplorerFiles(selection?.length ? selection : uri ? [uri] : []));
+  registerContextCommand("zcode.addExplorerFolders",
+    (uri?: vscode.Uri, selection?: vscode.Uri[]) => provider.insertExplorerFolders(selection?.length ? selection : uri ? [uri] : []));
   registerContextCommand("zcode.addTerminalSelection", () => provider.insertTerminalSelection());
   registerContextCommand("zcode.addProblems", () => provider.insertProblems());
   register("zcode.showChromeSettings", () => provider.showChromeSettings());
@@ -271,6 +275,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("zcode.language")) provider.pushLanguage();
       if (e.affectsConfiguration("zcode.formulaFonts")) provider.syncMathFonts();
+      if (e.affectsConfiguration("zcode.modelInitialsOnly")) provider.pushModelInitialsOnly();
       if (e.affectsConfiguration("zcode.quotaAdapters")) provider.refreshQuota();
       if (["binaryPath", "nodePath", "model", "allowedDesktopPlugins"].some(key => e.affectsConfiguration(`zcode.${key}`))) {
         logInfo("ZCode settings changed; restarting session");
@@ -516,7 +521,43 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   private pendingContextChips: ContextChip[] = [];
   private pendingContextText: string[] = [];
   private readingTerminalSelection = false;
+  private rewindInFlight = false;
   private contextViewReady = false;
+
+  private readRevertedTurnFilesStore(): Record<string, Record<string, string[]>> {
+    const raw = this.context.workspaceState?.get<unknown>(REVERTED_TURN_FILES_KEY);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: Record<string, Record<string, string[]>> = {};
+    for (const [sessionId, turns] of Object.entries(raw as Record<string, unknown>)) {
+      if (!turns || typeof turns !== "object" || Array.isArray(turns)) continue;
+      const validTurns: Record<string, string[]> = {};
+      for (const [turnId, paths] of Object.entries(turns as Record<string, unknown>)) {
+        if (!Array.isArray(paths)) continue;
+        const clean = paths.filter((p): p is string => typeof p === "string" && !!p);
+        if (clean.length) validTurns[turnId] = clean;
+      }
+      if (Object.keys(validTurns).length) out[sessionId] = validTurns;
+    }
+    return out;
+  }
+
+  private recordRevertedTurnFiles(sessionId: string, turnId: string | undefined, paths: readonly string[]): void {
+    if (!sessionId || !turnId || !paths.length) return;
+    const store = this.readRevertedTurnFilesStore();
+    const sessionTurns = { ...(store[sessionId] ?? {}) };
+    const merged = new Set(sessionTurns[turnId] ?? []);
+    for (const filePath of paths) if (filePath) merged.add(filePath);
+    sessionTurns[turnId] = [...merged];
+    store[sessionId] = sessionTurns;
+    const entries = Object.entries(store);
+    const trimmed = entries.length > 50 ? Object.fromEntries(entries.slice(-50)) : store;
+    void this.context.workspaceState?.update?.(REVERTED_TURN_FILES_KEY, trimmed);
+  }
+
+  private revertedTurnFilesForSession(sessionId: string): Record<string, string[]> | null {
+    const turns = this.readRevertedTurnFilesStore()[sessionId];
+    return turns && Object.keys(turns).length ? turns : null;
+  }
 
   private resetSessionListCache(): void {
     this.sessions = [];
@@ -561,6 +602,14 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   pushLanguage(): void {
     const language = this.interfaceLanguage();
     this.post({ type: "ui_language", language: language.locale, setting: language.setting });
+  }
+
+  private modelInitialsOnly(): boolean {
+    return vscode.workspace.getConfiguration("zcode").get<boolean>("modelInitialsOnly", false) === true;
+  }
+
+  pushModelInitialsOnly(): void {
+    this.post({ type: "model_initials_only", enabled: this.modelInitialsOnly() });
   }
 
   private currentFormulaFontMode() {
@@ -912,7 +961,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       nonce,
       this.interfaceLanguage(),
       this.composerChrome(),
-      this.allowedDesktopPlugins()
+      this.allowedDesktopPlugins(),
+      this.modelInitialsOnly()
     );
 
     this.viewMessageListener = webviewView.webview.onDidReceiveMessage((raw: unknown) => {
@@ -1109,6 +1159,17 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         this.pushLanguage();
         break;
       }
+      case "setModelInitialsOnly": {
+        if (typeof msg.enabled !== "boolean") break;
+        try {
+          await vscode.workspace.getConfiguration("zcode").update("modelInitialsOnly", msg.enabled, vscode.ConfigurationTarget.Global);
+        } catch (error) {
+          logWarn("model initials setting save failed", error);
+        } finally {
+          this.pushModelInitialsOnly();
+        }
+        break;
+      }
       case "setDesktopPlugins": {
         if (typeof msg.enabled !== "boolean" || !DESKTOP_PLUGIN_CHOICES.some(choice => choice.id === msg.text)) break;
         try { await this.updateDesktopPlugin(msg.text!, msg.enabled); }
@@ -1162,6 +1223,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         this.contextViewReady = false;
         this.pushLanguage();
         this.pushChrome();
+        this.pushModelInitialsOnly();
         this.pushDesktopPlugins();
         this.pushNewSessionDefaults();
         void this.syncMathFonts();
@@ -1217,7 +1279,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           }
           const recent=[...this.recentFiles,...(vscode.workspace.textDocuments ?? []).filter(doc=>doc.uri.scheme==="file").map(doc=>doc.uri.fsPath)].map(file=>path.relative(root,file)).filter(file=>file && !path.isAbsolute(file) && file!==".." && !file.startsWith(".."+path.sep) && !/(^|[\\/])(?:node_modules|\.git|dist|build|out|\.venv|venv)([\\/]|$)/.test(file));
           const files=rankWorkspaceFiles([...recent,...cache.files],query,40,recent).map(relPath=>({relPath,path:path.join(root,relPath)}));
-          if(!cancellation.token.isCancellationRequested)this.post({type:"workspace_files",requestId:msg.requestId,sessionId:msg.sessionId,files});
+          const folders=rankWorkspaceFiles(workspaceDirectories([...recent,...cache.files]),query,15).map(relPath=>({relPath,path:path.join(root,relPath)}));
+          if(!cancellation.token.isCancellationRequested)this.post({type:"workspace_files",requestId:msg.requestId,sessionId:msg.sessionId,files,folders});
         } catch {
           if(!cancellation.token.isCancellationRequested)this.post({type:"workspace_files",requestId:msg.requestId,sessionId:msg.sessionId,files:[],error:"searchFailed"});
         }
@@ -1547,21 +1610,55 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         }
         break;
       case "rewindFiles":
-        if (this.client && msg.sessionId && msg.sessionId === this.client.currentSessionId && msg.rowId != null && msg.entityId) {
+        if (this.client && !this.rewindInFlight && msg.sessionId && msg.sessionId === this.client.currentSessionId && msg.rowId != null && msg.entityId) {
           const client = this.client;
           const sessionId = msg.sessionId;
           const isCurrent = this.viewScope();
+          const target = { rowId: msg.rowId, entityId: msg.entityId };
+          const skipPaths = msg.skipPaths ?? [];
+          this.rewindInFlight = true;
           try {
-            await client.rewindTurnFiles({
-              rowId: msg.rowId,
-              entityId: msg.entityId,
-            });
-            if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
+            if (skipPaths.length) {
+              // A prior per-file revert changed disk state, so the backend's
+              // whole-turn plan would reject it as externally modified.
+              const reverted = await this.rewindRemainingFiles(client, target, skipPaths);
+              if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
+              if (reverted.length) {
+                this.recordRevertedTurnFiles(sessionId, msg.turnId, reverted);
+                this.post({ type: "files_reverted", sessionId, turnId: msg.turnId, paths: reverted });
+              }
+            } else {
+              await client.rewindTurnFiles(target);
+              if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
+            }
             this.post({ type: "toast", text: t("已撤销这些文件改动") });
           } catch (e) {
             if (!isCurrent()) break;
             logWarn("applyFileRewind failed", e);
             this.post({ type: "toast", text: userFacingError(e) });
+          } finally {
+            this.rewindInFlight = false;
+          }
+        }
+        break;
+      case "rewindFile":
+        if (this.client && !this.rewindInFlight && msg.sessionId && msg.sessionId === this.client.currentSessionId &&
+            msg.rowId != null && msg.entityId && msg.path && msg.turnId) {
+          const client = this.client;
+          const sessionId = msg.sessionId;
+          const isCurrent = this.viewScope();
+          this.rewindInFlight = true;
+          try {
+            await this.rewindFile(client, { rowId: msg.rowId, entityId: msg.entityId }, msg.path);
+            if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
+            this.recordRevertedTurnFiles(sessionId, msg.turnId, [msg.path]);
+            this.post({ type: "file_reverted", sessionId, turnId: msg.turnId, path: msg.path });
+          } catch (e) {
+            if (!isCurrent()) break;
+            logWarn("rewindFile failed", e);
+            this.post({ type: "toast", text: userFacingError(e) });
+          } finally {
+            this.rewindInFlight = false;
           }
         }
         break;
@@ -1759,8 +1856,17 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     const limit = Number.isSafeInteger(maxImages) ? Math.max(0, Math.min(8, maxImages)) : 8;
     let warned = false;
         for (const uri of files.slice(0, 20)) {
-          const stat = await this.localFileStat(uri);
+          if (uri?.scheme !== "file" || uri.authority) continue;
+          const stat = await fs.promises.stat(uri.fsPath).catch(() => undefined);
           if (!stat) continue;
+          if (stat.isDirectory()) {
+            if (!edit) {
+              const relPath = path.relative(this.workspacePath || os.homedir(), uri.fsPath) || ".";
+              this.post({ type: "file_added", sessionId: owner, chip: { path: uri.fsPath, relPath, isDirectory: true } });
+            }
+            continue;
+          }
+          if (!stat.isFile()) continue;
           if (/\.(png|jpe?g|webp|gif)$/i.test(uri.fsPath)) {
             if (addedImages >= limit) { if (!warned) this.post({type:"toast", text:t("最多添加 8 张图片。")}); warned = true; continue; }
             addedImages++;
@@ -1810,6 +1916,25 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       else oversized = true;
     }
     if (oversized) vscode.window.showInformationMessage(t("未保存的文件过大，请选中需要引用的内容。"));
+    if (chips.length) await this.insertContextChips(chips);
+  }
+
+  private async localDirectoryStat(uri: vscode.Uri): Promise<fs.Stats | undefined> {
+    if (uri?.scheme !== "file" || uri.authority) return;
+    const stat = await fs.promises.stat(uri.fsPath).catch(() => undefined);
+    if (stat?.isDirectory()) return stat;
+  }
+
+  async insertExplorerFolders(folders: readonly vscode.Uri[]): Promise<void> {
+    const candidates = folders.slice(0, 20);
+    const valid = await Promise.all(candidates.map(uri => this.localDirectoryStat(uri)));
+    const chips: ContextChip[] = [];
+    for (const [index, uri] of candidates.entries()) {
+      if (!valid[index]) continue;
+      // A workspace-root folder has an empty relative path; keep an explicit "." link target.
+      const relPath = path.relative(this.workspacePath || os.homedir(), uri.fsPath) || ".";
+      chips.push({ path: uri.fsPath, relPath, isDirectory: true });
+    }
     if (chips.length) await this.insertContextChips(chips);
   }
 
@@ -2043,6 +2168,133 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     } catch (error) {
       this.diffDocs.release(beforeUri);
       this.diffDocs.release(afterUri);
+      throw error;
+    }
+  }
+
+  /** Restore one file from a turn's recorded patches; other files in the turn stay as they are. */
+  private async rewindFile(
+    client: ZCodeClient,
+    target: { rowId: number; entityId: string },
+    filePath: string
+  ): Promise<void> {
+    const prepared = await this.prepareFileRewinds(client, target, [filePath]);
+    if (!prepared.length) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+    await this.applyFileRewinds(prepared);
+  }
+
+  /** Rewind every file in the turn that has not already been reverted locally. */
+  private async rewindRemainingFiles(
+    client: ZCodeClient,
+    target: { rowId: number; entityId: string },
+    skipPaths: readonly string[]
+  ): Promise<string[]> {
+    const prepared = await this.prepareFileRewinds(client, target, null, skipPaths);
+    await this.applyFileRewinds(prepared);
+    return prepared.map(item => item.path);
+  }
+
+  private async prepareFileRewinds(
+    client: ZCodeClient,
+    target: { rowId: number; entityId: string },
+    selectedPaths: readonly string[] | null,
+    skipPaths: readonly string[] = []
+  ): Promise<Array<{ path: string; absolute: string; current: string | null; plan: ReturnType<typeof planFileRewind> }>> {
+    const roots = this.workspaceRoots();
+    const pathsEqual = (leftPath: string, rightPath: string) => {
+      const left = resolveFileTarget(roots, leftPath);
+      const right = resolveFileTarget(roots, rightPath);
+      return !!left && !!right && sameWorkspacePath(left.absolute, right.absolute);
+    };
+    const allFiles = await client.conversationFileChanges(target);
+    const files = allFiles.filter(file =>
+      !skipPaths.some(skip => pathsEqual(file.path, skip)) &&
+      (!selectedPaths || selectedPaths.some(selected => pathsEqual(file.path, selected)))
+    );
+    if (!files.length) return [];
+    let preview: FileRewindPreview | null = null;
+    try {
+      preview = await client.conversationFileRewindPreview(target);
+    } catch (e) {
+      logWarn("file rewind preview failed", e);
+    }
+    const prepared: Array<{ path: string; absolute: string; current: string | null; plan: ReturnType<typeof planFileRewind> }> = [];
+    for (const file of files) {
+      const resolved = resolveFileTarget(roots, file.path);
+      if (!resolved || !resolved.insideWorkspace) throw new Error(t("无法撤销工作区外的文件改动。"));
+      if (file.discontinuous) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+      const dirty = (vscode.workspace.textDocuments ?? []).some(document =>
+        document.uri.scheme === "file" && document.isDirty && sameWorkspacePath(document.uri.fsPath, resolved.absolute));
+      if (dirty) throw new Error(t("文件在编辑器中有未保存修改，请先处理后再单文件撤销。"));
+      let action: "restore" | "delete" | undefined;
+      if (preview) {
+        const safe = preview.safeFiles.find(entry => pathsEqual(entry.path, file.path));
+        if (safe) action = safe.action;
+        else if (preview.ignoredFiles.some(entry => pathsEqual(entry.path, file.path))) {
+          throw new Error(t("该文件由终端命令修改，无法单文件撤销。"));
+        } else {
+          const unsafe = preview.unsafeFiles.find(entry => pathsEqual(entry.path, file.path));
+          if (unsafe) {
+            throw new Error(t(unsafe.reason === "external_modified"
+              ? "文件已被其他操作修改，无法单文件撤销。"
+              : "无法恢复该文件的改动，请使用整轮撤销。"));
+          }
+        }
+      }
+      let current: string | null = null;
+      try {
+        const buffer = await fs.promises.readFile(resolved.absolute);
+        if (buffer.includes(0)) throw new Error("binary");
+        current = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+      }
+      if (!action) {
+        // Older desktop runtimes have no fileRewindPreview: infer a created
+        // file from its patch shape, including an empty file with no hunks.
+        action = inferCreatedFileRewind(file, current) ? "delete" : "restore";
+      }
+      if (action === "restore" && !file.patches.length) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+      const plan = planFileRewind(action, current, file.patches);
+      if (plan.action === "error") {
+        throw new Error(t(plan.reason === "stale"
+          ? "文件已被其他操作修改，无法单文件撤销。"
+          : "无法恢复该文件的改动，请使用整轮撤销。"));
+      }
+      prepared.push({ path: file.path, absolute: resolved.absolute, current, plan });
+    }
+    return prepared;
+  }
+
+  private async applyFileRewinds(
+    prepared: ReadonlyArray<{ absolute: string; current: string | null; plan: ReturnType<typeof planFileRewind> }>
+  ): Promise<void> {
+    const applied: Array<{ absolute: string; current: string | null }> = [];
+    try {
+      for (const item of prepared) {
+        if (item.plan.action === "delete") {
+          await fs.promises.rm(item.absolute, { force: true });
+        } else if (item.plan.action === "write") {
+          await fs.promises.mkdir(path.dirname(item.absolute), { recursive: true });
+          await fs.promises.writeFile(item.absolute, item.plan.content, "utf8");
+        } else {
+          throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+        }
+        applied.push({ absolute: item.absolute, current: item.current });
+      }
+    } catch (error) {
+      for (const item of applied.reverse()) {
+        try {
+          if (item.current === null) {
+            await fs.promises.rm(item.absolute, { force: true });
+          } else {
+            await fs.promises.mkdir(path.dirname(item.absolute), { recursive: true });
+            await fs.promises.writeFile(item.absolute, item.current, "utf8");
+          }
+        } catch (rollbackError) {
+          logWarn("file rewind rollback failed", rollbackError);
+        }
+      }
       throw error;
     }
   }
@@ -3726,6 +3978,10 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       if (typeof localized[field] === "string") localized[field] = t(localized[field] as string);
     }
     void this.view?.webview.postMessage(localized);
+    if (msg.type === "session_ready" && typeof msg.sessionId === "string") {
+      const turns = this.revertedTurnFilesForSession(msg.sessionId);
+      if (turns) void this.view?.webview.postMessage({ type: "reverted_turn_files", sessionId: msg.sessionId, turns });
+    }
   }
 
   private disposeClient(): void {
@@ -3827,4 +4083,5 @@ export type WebviewIn = {
   turnId?: string;
   patches?: StructuredPatch[];
   reverted?: boolean;
+  skipPaths?: string[];
 };

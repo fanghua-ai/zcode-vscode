@@ -5,6 +5,8 @@ export const CONTEXT_TAG_CLOSE = "</vscode-context>";
 export interface ContextChip {
   path: string;
   relPath: string;
+  /** A folder path reference. It never carries a content snapshot or selection. */
+  isDirectory?: boolean;
   languageId?: string;
   selectionStart?: number;
   selectionEnd?: number;
@@ -37,14 +39,20 @@ export function fileBaseName(relPath: string): string {
   return relPath.split(/[\\/]/).pop() || relPath;
 }
 
+/** A workspace-root folder has no relative name; show its real directory name instead. */
+function chipName(chip: ContextChip): string {
+  if (chip.relPath !== "." && chip.relPath !== "") return fileBaseName(chip.relPath);
+  return chip.path.split(/[\\/]/).filter(Boolean).pop() || chip.path;
+}
+
 export function chipLabel(chip: ContextChip): string {
-  const name = fileBaseName(chip.relPath);
+  const name = chipName(chip);
   if (chip.selectionStart && chip.selectionEnd) {
     return chip.selectionStart === chip.selectionEnd
       ? `${name} L${chip.selectionStart}`
       : `${name} L${chip.selectionStart}-L${chip.selectionEnd}`;
   }
-  return name;
+  return chip.isDirectory ? `${name}/` : name;
 }
 
 export function chipTitle(chip: ContextChip): string {
@@ -56,6 +64,7 @@ export function chipTitle(chip: ContextChip): string {
     return `${chip.relPath} (${range})`;
   }
   if (chip.hidden) return `已对模型隐藏 · 点击重新附带：${chip.relPath}`;
+  if (chip.isDirectory) return chip.relPath === "." || chip.relPath === "" ? chipName(chip) : chip.relPath;
   return chip.implicit
     ? `当前打开的文件（点击可对模型隐藏）：${chip.relPath}`
     : chip.relPath;
@@ -63,6 +72,7 @@ export function chipTitle(chip: ContextChip): string {
 
 function markdownPath(relPath: string): string {
   const normalized = relPath.replace(/\\/g, "/");
+  if (normalized === "." || normalized === "") return "./";
   if (
     normalized.startsWith("/") ||
     normalized.startsWith("./") ||
@@ -92,7 +102,8 @@ export function markdownLinkRef(label: string, path: string): string {
 
 /** Desktop-style file mention: `[desktop.ts](./src/desktop.ts)` or `#L10-L20`. */
 export function fileMarkdownRef(chip: ContextChip): string {
-  const name = fileBaseName(chip.relPath);
+  const name = chipName(chip);
+  const label = chip.isDirectory ? `${name}/` : name;
   let href = escapeMdUrl(markdownPath(chip.relPath));
   if (chip.selectionStart && chip.selectionEnd) {
     href +=
@@ -100,7 +111,7 @@ export function fileMarkdownRef(chip: ContextChip): string {
         ? `#L${chip.selectionStart}`
         : `#L${chip.selectionStart}-L${chip.selectionEnd}`;
   }
-  return markdownLink(name, href);
+  return markdownLink(label, href);
 }
 
 function fenceLang(languageId?: string): string {
@@ -134,7 +145,7 @@ export function buildPrompt(text: string, chips: ContextChip[], sessionRefs: Ses
     if (seen.has(key)) continue;
     seen.add(key);
     const link = fileMarkdownRef(chip);
-    const snapshot = chip.snapshot ?? (chip.selectionStart && chip.selectionEnd ? chip.selectedText : undefined);
+    const snapshot = chip.isDirectory ? undefined : chip.snapshot ?? (chip.selectionStart && chip.selectionEnd ? chip.selectedText : undefined);
     if (snapshot !== undefined) {
       const lang = fenceLang(chip.languageId).replace(/[^a-zA-Z0-9_+-]/g, "");
       let ticks = 3;

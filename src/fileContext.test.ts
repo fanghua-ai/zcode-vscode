@@ -19,3 +19,9 @@ test("saved files discard stale snapshots and other workspace roots resolve from
 test("oversized unsaved files reject sending rather than silently using old disk content",()=>{
  assert.throws(()=>prepareFileContext([{path:doc.uri.fsPath,relPath:"a.ts"}],"/project",[{...doc,getText:()=>"a".repeat(1024*1024+1)}]));
 });
+test("folder references resolve from the session root and never pick up editor content",()=>{
+ const chips=prepareFileContext([{path:"/project/src/foo",relPath:"stale",isDirectory:true}],"/project",[doc]);
+ assert.deepEqual(chips,[{path:"/project/src/foo",relPath:path.join("src","foo"),isDirectory:true}]);
+ assert.ok(!buildPrompt("q",chips).includes("latest unsaved content"));
+ assert.equal(prepareFileContext([{path:"/project",relPath:".",isDirectory:true}],"/project",[])[0].relPath,"");
+});

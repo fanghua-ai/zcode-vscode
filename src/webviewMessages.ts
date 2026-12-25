@@ -26,8 +26,8 @@ export const KNOWN_WEBVIEW_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   "openFile", "openGitDiff", "openMarkdownFile", "openRecoverySettings", "openWorkspacePathSettings", "permissionAnswer",
   "promptDesktopPluginSkill",
   "pickAttachments", "previewImage", "queueDelete", "queueEdit", "queueReorder", "queueSendNow",
-  "ready", "refreshReferenceCatalog", "renameSession", "responsePainted", "retry", "retryLast", "rewindFiles",
-  "searchWorkspaceFiles", "selectModel", "send", "setChrome", "setDesktopPlugins", "setLanguage", "setMode",
+  "ready", "refreshReferenceCatalog", "renameSession", "responsePainted", "retry", "retryLast", "rewindFile", "rewindFiles",
+  "searchWorkspaceFiles", "selectModel", "send", "setChrome", "setDesktopPlugins", "setLanguage", "setMode", "setModelInitialsOnly",
   "setNewSessionDefaults", "setThoughtLevel", "showLog", "stop", "stopBackgroundActivity", "switchSession",
   "thumbnailImage", "unarchiveSession", "uploadImage", "userInputAnswer",
 ]);
@@ -51,7 +51,7 @@ const FIELD_KINDS = {
   immediate: "boolean", keepDraft: "boolean", queueItemId: "string",
   beforeQueueItemId: "nullableString", commandId: "string", oldestId: "string",
   messageId: "string", rowId: "number", entityId: "string", workspaceMode: "string",
-  turnId: "string", patches: "patches", reverted: "boolean",
+  turnId: "string", patches: "patches", reverted: "boolean", skipPaths: "stringList",
 } as const satisfies { [K in keyof WebviewIn]-?: Kind };
 
 const MAX_STRING = 64 * 1024;
@@ -115,6 +115,7 @@ const optional = (value: unknown, check: (value: unknown) => boolean) => value =
 
 function isChip(value: unknown): boolean {
   return isRecord(value) && isPath(value.path) && isBoundedString(value.relPath, MAX_PATH) &&
+    optional(value.isDirectory, v => typeof v === "boolean") &&
     optional(value.selectedText, v => isBoundedString(v, MAX_LONG_STRING)) &&
     optional(value.snapshot, v => isBoundedString(v, MAX_LONG_STRING)) &&
     optional(value.selectionStart, isFiniteNumber) && optional(value.selectionEnd, isFiniteNumber);

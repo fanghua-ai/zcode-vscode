@@ -4,6 +4,7 @@ import type { SessionReference } from "../promptContext";
 export type MentionFile = { path: string; relPath: string };
 export type MentionChoice =
   | { kind: "file"; file: MentionFile }
+  | { kind: "folder"; folder: MentionFile }
   | { kind: "session"; session: SessionReference };
 
 /** A small composer-owned popup; stale replies can never select another draft. */
@@ -24,6 +25,7 @@ export function fileMentions(
   let errorState: string | undefined;
   let searchPending = false;
   let files: MentionFile[] = [];
+  let folders: MentionFile[] = [];
   let sessionMatches: SessionReference[] = [];
   let items: MentionChoice[] = [];
   let selected = 0;
@@ -36,6 +38,7 @@ export function fileMentions(
     errorState = undefined;
     searchPending = false;
     files = [];
+    folders = [];
     sessionMatches = [];
     items = [];
     popup.hidden = true;
@@ -74,6 +77,7 @@ export function fileMentions(
   function rebuildItems(): void {
     items = [
       ...files.map(file => ({ kind: "file" as const, file })),
+      ...folders.map(folder => ({ kind: "folder" as const, folder })),
       ...sessionMatches.map(session => ({ kind: "session" as const, session })),
     ];
     selected = Math.min(selected, Math.max(0, items.length - 1));
@@ -102,6 +106,7 @@ export function fileMentions(
     searchPending = true;
     active.id = `files-${++serial}`;
     files = [];
+    folders = [];
     sessionMatches = matchingSessions(active.query);
     rebuildItems();
     paint();
@@ -156,9 +161,31 @@ export function fileMentions(
         popup.append(button);
       });
     }
+    if (folders.length) {
+      addHeading("工作区文件夹");
+      const offset = files.length;
+      folders.forEach((folder, index) => {
+        const itemIndex = offset + index;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.id = `mention-${itemIndex}`;
+        button.dataset.mentionIndex = String(itemIndex);
+        button.setAttribute("role", "option");
+        button.setAttribute("aria-selected", String(itemIndex === selected));
+        const name = document.createElement("span");
+        name.textContent = folder.relPath.split(/[\\/]/).pop()! + "/";
+        const directory = document.createElement("small");
+        directory.textContent = folder.relPath.replace(/[^/\\]+$/, "");
+        button.title = folder.relPath;
+        button.append(name, directory);
+        button.onmousedown = event => event.preventDefault();
+        button.onclick = () => select(itemIndex);
+        popup.append(button);
+      });
+    }
     if (sessionMatches.length) {
       addHeading("工作区会话");
-      const offset = files.length;
+      const offset = files.length + folders.length;
       sessionMatches.forEach((session, index) => {
         const itemIndex = offset + index;
         const button = document.createElement("button");
@@ -187,7 +214,7 @@ export function fileMentions(
     if (!items.length && !errorState && !searchPending) {
       const empty = document.createElement("div");
       empty.className = "mention-empty";
-      empty.textContent = t("没有匹配的文件或会话");
+      empty.textContent = t("没有匹配的文件、文件夹或会话");
       popup.append(empty);
     }
     input.setAttribute("aria-controls", popup.id);
@@ -208,6 +235,7 @@ export function fileMentions(
     clearTimeout(timer);
     active = { ...next, id: `files-${++serial}` };
     files = [];
+    folders = [];
     errorState = undefined;
     searchPending = true;
     sessionMatches = matchingSessions(next.query);
@@ -257,10 +285,11 @@ export function fileMentions(
       rebuildItems();
       paint();
     },
-    receive(id: string, sessionId: string, foundFiles: MentionFile[], error?: string) {
+    receive(id: string, sessionId: string, foundFiles: MentionFile[], foundFolders: MentionFile[] = [], error?: string) {
       const now = token();
       if (!active || active.id !== id || active.sessionId !== sessionId || owner() !== sessionId || !now || now.query !== active.query || now.start !== active.start) return;
       files = foundFiles;
+      folders = foundFolders;
       errorState = error;
       searchPending = false;
       rebuildItems();

@@ -31,7 +31,8 @@ export function getWebviewHtml(
   nonce: string,
   language: { locale: UiLanguage; setting: LanguageSetting; vscodeLanguage: string } = { locale: "zh-CN", setting: "auto", vscodeLanguage: "zh-CN" },
   chrome: ComposerChrome = defaultChrome,
-  desktopPluginsEnabled: readonly string[] = []
+  desktopPluginsEnabled: readonly string[] = [],
+  modelInitialsOnly = false
 ): string {
   const t = (text: string) => translate(text, language.locale);
   const scriptUri = webview.asWebviewUri(
@@ -47,7 +48,7 @@ export function getWebviewHtml(
   ].join("; ");
 
   return `<!DOCTYPE html>
-<html lang="${language.locale}" data-ui-language="${language.locale}" data-language-setting="${language.setting}" data-show-question-jump="${chrome.showQuestionJump}" data-show-usage-chevron="${chrome.showUsageChevron}" data-show-context-ring="${chrome.showContextRing}" data-show-five-hour-ring="${chrome.showFiveHourRing}" data-show-connection-status="${chrome.showConnectionStatus}" data-session-controls-icons="${chrome.sessionControlsIcons}" data-fold-session-controls="${chrome.foldSessionControls}" data-frosted-glass="${chrome.frostedGlass}">
+<html lang="${language.locale}" data-ui-language="${language.locale}" data-language-setting="${language.setting}" data-show-question-jump="${chrome.showQuestionJump}" data-show-usage-chevron="${chrome.showUsageChevron}" data-show-context-ring="${chrome.showContextRing}" data-show-five-hour-ring="${chrome.showFiveHourRing}" data-show-connection-status="${chrome.showConnectionStatus}" data-session-controls-icons="${chrome.sessionControlsIcons}" data-fold-session-controls="${chrome.foldSessionControls}" data-frosted-glass="${chrome.frostedGlass}" data-model-initials-only="${modelInitialsOnly}">
 <head>
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
@@ -1352,7 +1353,7 @@ export function getWebviewHtml(
   }
   #controls-toggle svg { width: 7px; height: 7px; display: block; }
   html[data-fold-session-controls="true"] #controls-toggle { display: inline-flex; margin-left: -4px; }
-  html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #model-chip { padding-right: 2px; }
+  html[data-model-initials-only="true"] #model-chip { justify-content: center; min-width: 22px; padding: 4px 5px; font-weight: 600; }
   html[data-session-controls-open="true"] #controls-toggle svg { transform: rotate(180deg); }
   html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #mode-chip,
   html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #thought-chip { display: none !important; }
@@ -1681,6 +1682,7 @@ export function getWebviewHtml(
   }
   .ctx-chip.session-ref-chip { border-color:color-mix(in srgb, var(--vscode-charts-blue, var(--z-accent)) 28%, var(--vscode-editorWidget-border, var(--vscode-panel-border))); }
   .session-ref-icon { display:block; flex:0 0 13px; width:13px; height:13px; color:var(--vscode-charts-blue, var(--z-accent)); }
+  .folder-ref-icon { display:block; flex:0 0 12px; width:12px; height:12px; color:var(--z-muted); }
   .session-ref-chip > span { max-width:220px; }
   .ctx-chip span {
     overflow: hidden;
@@ -1872,7 +1874,12 @@ export function getWebviewHtml(
   .git-file .file-path {
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .git-file .git-stat, .git-file [data-git-review] { flex: 0 0 auto; }
+  .git-file .git-stat, .git-file [data-git-review], .git-file [data-git-file-rewind], .git-file .git-reverted { flex: 0 0 auto; }
+  .git-file-confirm {
+    padding: 5px 8px 6px 14px;
+    background: color-mix(in srgb, var(--vscode-foreground) 3%, transparent);
+    border-top: 1px dashed var(--vscode-panel-border, #333);
+  }
   .file-previews { display:grid; gap:6px; margin:12px 0 2px; }
   .file-preview-card {
     display:flex; align-items:center; gap:10px; width:100%; min-width:0;
@@ -2183,6 +2190,7 @@ export function getWebviewHtml(
         <label class="settings-switch"><span>${t("显示当前套餐额度圆圈")}</span><span class="switch"><input type="checkbox" id="show-five-hour-ring" data-chrome="showFiveHourRing"${chrome.showFiveHourRing ? " checked" : ""}><i></i></span></label>
         <div class="settings-section">${t("输入区")}</div>
         <label class="settings-switch"><span>${t("显示连接状态")}</span><span class="switch"><input type="checkbox" id="show-connection-status" data-chrome="showConnectionStatus"${chrome.showConnectionStatus ? " checked" : ""}><i></i></span></label>
+        <label class="settings-switch"><span>${t("模型名称仅显示首字母")}</span><span class="switch"><input type="checkbox" id="model-initials-only"${modelInitialsOnly ? " checked" : ""}><i></i></span></label>
         <label class="settings-switch"><span>${t("权限和推理显示为图标")}</span><span class="switch"><input type="checkbox" id="session-controls-icons" data-chrome="sessionControlsIcons"${chrome.sessionControlsIcons ? " checked" : ""}><i></i></span></label>
         <label class="settings-switch"><span>${t("折叠权限和推理")}</span><span class="switch"><input type="checkbox" id="fold-session-controls" data-chrome="foldSessionControls"${chrome.foldSessionControls ? " checked" : ""}><i></i></span></label>
     </div>

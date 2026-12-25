@@ -1,3 +1,5 @@
+import * as path from "path";
+
 /** Match tiers keep exact filenames ahead of fuzzy matches and recent files. */
 function subsequence(text:string,query:string): number {
   let cursor=0,first=-1,last=-1;
@@ -14,6 +16,19 @@ export function rankWorkspaceFiles(files:string[],query:string,limit=40,recent:s
   return {file,tier,gap,recent:recentOrder.get(full)??Infinity};
  }).filter(item=>item.gap>=0).sort((a,b)=>a.tier-b.tier||a.recent-b.recent||a.gap-b.gap||a.file.length-b.file.length||a.file.localeCompare(b.file)).slice(0,limit).map(item=>item.file);
 }
+/** Directories containing the given workspace-relative files (excluding the workspace root). */
+export function workspaceDirectories(files: readonly string[]): string[] {
+  const directories = new Set<string>();
+  for (const file of files) {
+    for (let directory = path.dirname(file); directory && directory !== "." && directory !== path.sep && !path.isAbsolute(directory); directory = path.dirname(directory)) {
+      if (directory === ".." || directory.startsWith(".." + path.sep)) break;
+      directories.add(directory);
+      if (path.dirname(directory) === directory) break;
+    }
+  }
+  return [...directories];
+}
+
 function literal(character:string):string {
  if(/[a-z]/i.test(character))return `[${character.toLowerCase()}${character.toUpperCase()}]`;
  return /[\[\]{}*?]/.test(character)?`[${character}]`:character;

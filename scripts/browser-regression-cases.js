@@ -3807,13 +3807,13 @@ await test('reply selections survive VS Code clipboard command focus recovery',(
   input.setSelectionRange(input.value.length,input.value.length);
   input.dispatchEvent(new Event('input'));
   const popup=document.getElementById('file-mentions');
-  check(!popup.hidden&&popup.textContent.includes('正在搜索文件')&&!popup.textContent.includes('没有匹配的文件或会话'),
+  check(!popup.hidden&&popup.textContent.includes('正在搜索文件')&&!popup.textContent.includes('没有匹配的文件、文件夹或会话'),
    'loading mention popup showed contradictory empty state');
   await new Promise(resolve=>setTimeout(resolve,150));
   const search=[...sent].reverse().find(item=>item.type==='searchWorkspaceFiles');
   check(search,'mention search did not fire');
   emit({type:'workspace_files',requestId:search.requestId,sessionId:search.sessionId,files:[]});
-  check(!popup.hidden&&popup.textContent.includes('没有匹配的文件或会话'),'empty mention state missing');
+  check(!popup.hidden&&popup.textContent.includes('没有匹配的文件、文件夹或会话'),'empty mention state missing');
   input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
   check(popup.hidden,'unmatched mention stayed open on Enter');
   check(sent.some(item=>item.type==='send'&&item.text==='Explain @MissingToken'),'Enter did not submit prompt with unmatched @ token');
@@ -3912,6 +3912,58 @@ await test('reply selections survive VS Code clipboard command focus recovery',(
   check(tip.classList.contains('show'),'tooltip did not appear');
   document.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
   check(!tip.classList.contains('show'),'tooltip stayed stuck on pointerdown');
+ });
+ await test('per-file revert respects canRewind, model initials relocalize on language switch, and compact blocks while generating',()=>{
+  reset('pr11-fixes');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  emit({type:'models',current:{providerId:'p',modelId:'deepseek-v4.1-flash'},models:[{providerId:'p',modelId:'deepseek-v4.1-flash',label:'deepseek-v4.1-flash',providerName:'P',hasKey:true}]});
+  emit({type:'model_initials_only',enabled:true});
+  const chip=document.getElementById('model-chip');
+  check(chip.textContent==='D','zh-CN initials label mismatch: '+chip.textContent);
+  const chipStyle=getComputedStyle(chip);
+  check(chipStyle.paddingLeft===chipStyle.paddingRight,'model chip padding is asymmetric: '+chipStyle.paddingLeft+' vs '+chipStyle.paddingRight);
+  emit({type:'ui_language',language:'en',setting:'en'});
+  check(chip.textContent==='D','en initials label changed unexpectedly: '+chip.textContent);
+  emit({type:'model_initials_only',enabled:false});
+  emit({type:'composer_chrome',chrome:{foldSessionControls:true}});
+  const foldedStyle=getComputedStyle(chip);
+  check(foldedStyle.paddingLeft===foldedStyle.paddingRight,'folded model chip padding is asymmetric: '+foldedStyle.paddingLeft+' vs '+foldedStyle.paddingRight);
+  emit({type:'composer_chrome',chrome:{foldSessionControls:false}});
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+
+  emit({type:'history',sessionId:'pr11-fixes',viewGen:gen,items:[
+   {id:'q1',role:'user',turnId:'old-turn',text:'Old turn'},
+   {id:'a1',role:'assistant',turnId:'old-turn',text:'Done'},
+  ]});
+  emit({type:'conversation_sync',sessionId:'pr11-fixes',editable:null,turns:[{
+   turnId:'old-turn',userText:'Old turn',
+   fileChanges:{target:{rowId:2,entityId:'old-turn'},canRewind:false,summary:{files:1,additions:1,deletions:0,state:'applied'}}
+  }]});
+  const card=messages.querySelector('.git-changes[data-turn-id="old-turn"]');
+  check(card&&card.dataset.canRewind==='0','non-rewindable card missing');
+  card.querySelector('.git-head').click();
+  const req=[...sent].reverse().find(m=>m.type==='loadFileChanges');
+  emit({type:'file_changes',turnId:'old-turn',requestId:req?.requestId,files:[{path:'a.ts',additions:1,deletions:0,patches:[]}]});
+  check(!card.querySelector('[data-git-file-rewind]'),'non-rewindable turn exposed per-file revert button');
+
+  emit({type:'status',sessionId:'pr11-fixes',status:'running'});
+  type('/compact');
+  const beforeSend=sent.filter(m=>m.type==='send'||m.type==='insert').length;
+  sendBtn.click();
+  check(sent.filter(m=>m.type==='send'||m.type==='insert').length===beforeSend,'/compact dispatched while response is running');
+  check(document.getElementById('toast').textContent.includes('当前正在生成回复'),'running compact did not show toast');
+
+  emit({type:'status',sessionId:'pr11-fixes',status:'completedSuccess'});
+  emit({type:'session_controls',mode:'build',baseMode:'build'});
+  document.getElementById('mode-chip').click();
+  [...document.querySelectorAll('#popover-list .overlay-item')].find(el=>(el.textContent||'').includes('计划模式')).click();
+  check(!document.getElementById('plan-indicator').hidden,'plan indicator did not show');
+  type('/compact');
+  const sentBefore=sent.length;
+  sendBtn.click();
+  const compactReq=sent.slice(sentBefore).find(m=>m.type==='send');
+  check(compactReq&&!compactReq.planMode,'/compact unexpectedly carried planMode: true');
+  check(!document.getElementById('plan-indicator').hidden,'/compact unexpectedly cleared the active plan chip');
  });
  await new Promise(r=>setTimeout(r,30));
  clearInterval(window.auditFrameKeepAlive);

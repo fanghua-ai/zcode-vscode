@@ -133,6 +133,7 @@ test("nested attachments, patches, file changes, chips and references are checke
     [{ type: "openDiff", fileChange: { path: "a.ts", kind: "delete" } }, "fileChange"],
     [{ type: "openDiff", fileChange: { path: "a\0b", kind: "edit" } }, "fileChange"],
     [{ type: "send", chips: [{ relPath: "a" }] }, "chips"],
+    [{ type: "send", chips: [{ path: "/w/dir", relPath: "dir", isDirectory: "yes" }] }, "chips"],
     [{ type: "send", sessionRefs: [{ sessionId: 1, title: "t" }] }, "sessionRefs"],
     [{ type: "loadPreviewFiles", previewCandidates: [{}] }, "previewCandidates"],
   ];
@@ -141,6 +142,10 @@ test("nested attachments, patches, file changes, chips and references are checke
   }
   assert.equal(parseWebviewMessage({ type: "openDiff", fileChange: { path: "a.ts", kind: "edit", before: "x", after: "y" } }).ok, true);
   assert.equal(parseWebviewMessage({ type: "send", chips: [{ path: "/w/a.ts", relPath: "a.ts", selectionStart: 1 }] }).ok, true);
+  const folder = { path: "/w/dir", relPath: "dir", isDirectory: true };
+  const parsedFolder = parseWebviewMessage({ type: "send", chips: [folder] });
+  assert.equal(parsedFolder.ok, true);
+  assert.deepEqual(parsedFolder.ok && parsedFolder.message.chips, [folder]);
 });
 
 test("sensitive message types require their essential fields", () => {
@@ -163,4 +168,28 @@ test("session page requests accept only boolean load-more flags", () => {
   assert.deepEqual(parseWebviewMessage({type:"listSessions",listVisible:true,loadMore:true}),
     {ok:true,message:{type:"listSessions",listVisible:true,loadMore:true}});
   assert.equal(parseWebviewMessage({type:"listSessions",loadMore:"all"}).ok,false);
+});
+
+test("per-file rewind messages carry a turn path and row identity", () => {
+  assert.deepEqual(parseWebviewMessage({
+    type: "rewindFile", sessionId: "A", rowId: 7, entityId: "turn-A", turnId: "turn-A", path: "src/a.ts",
+  }), {
+    ok: true,
+    message: { type: "rewindFile", sessionId: "A", rowId: 7, entityId: "turn-A", turnId: "turn-A", path: "src/a.ts" },
+  });
+  assert.equal(parseWebviewMessage({ type: "rewindFile", sessionId: "A", path: "src/a\0.ts" }).ok, false);
+  assert.deepEqual(parseWebviewMessage({
+    type: "rewindFiles", sessionId: "A", rowId: 8, entityId: "turn-A", turnId: "turn-A", skipPaths: ["src/a.ts"],
+  }), {
+    ok: true,
+    message: { type: "rewindFiles", sessionId: "A", rowId: 8, entityId: "turn-A", turnId: "turn-A", skipPaths: ["src/a.ts"] },
+  });
+  assert.equal(parseWebviewMessage({ type: "rewindFiles", skipPaths: [1] }).ok, false);
+});
+
+test("model initials-only setting messages accept only boolean enabled flags", () => {
+  assert.deepEqual(parseWebviewMessage({ type: "setModelInitialsOnly", enabled: true }),
+    { ok: true, message: { type: "setModelInitialsOnly", enabled: true } });
+  assert.deepEqual(parseWebviewMessage({ type: "setModelInitialsOnly", enabled: "true" }),
+    { ok: false, rejection: { reason: "bad-field", field: "enabled" } });
 });

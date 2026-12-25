@@ -122,6 +122,32 @@ test("Explorer files wait for the composer and preserve unsaved text in a multi-
   ]);
 });
 
+test("Explorer folders wait for the composer and keep path-only references", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-explorer-folders-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const a = path.join(root, "a");
+  const nested = path.join(root, "b", "nested");
+  fs.mkdirSync(a);
+  fs.mkdirSync(nested, { recursive: true });
+  const fileInFolder = path.join(a, "file.ts");
+  fs.writeFileSync(fileInFolder, "content");
+  const uri = (value: string) => Uri.file(value) as unknown as vscode.Uri;
+  const f = fixture();
+  t.after(f.dispose);
+  Object.assign(f.provider, { workspacePath: root });
+  Object.assign(f.state.client, { refreshSkillCatalog() {}, refreshSubagentCatalog() {} });
+  f.state.pushSessionState = async () => {};
+  await f.provider.insertExplorerFolders([uri(a), uri(fileInFolder), uri(nested), uri(root)]);
+  assert.equal(f.posted.some(msg => msg.type === "addChip"), false);
+  assert.equal(recoveryCalls.at(-1)?.command, "workbench.view.extension.zcode-sidebar");
+  await f.state.onWebviewMessage({ type: "ready" });
+  assert.deepEqual(f.posted.filter(msg => msg.type === "addChip").map(msg => msg.chip), [
+    { path: a, relPath: "a", isDirectory: true },
+    { path: nested, relPath: path.join("b", "nested"), isDirectory: true },
+    { path: root, relPath: ".", isDirectory: true },
+  ]);
+});
+
 test("terminal command without a selection preserves non-text clipboard formats", async t => {
   const f = fixture();
   t.after(f.dispose);
@@ -1776,12 +1802,25 @@ test("workspace mention search stays scoped and responses retain request ownersh
  const f = fixture(); const state = f.state as typeof f.state & {workspacePath:string}; state.workspacePath=path.resolve("/test/work");
  setTestFiles([path.join(state.workspacePath,"src","main.ts"),path.join(state.workspacePath,".vscode","settings.json")]);
  await state.onWebviewMessage({type:"searchWorkspaceFiles",requestId:"search-A",sessionId:"A",text:"main"});
- assert.deepEqual(f.posted.pop(),{type:"workspace_files",requestId:"search-A",sessionId:"A",files:[{path:path.join(state.workspacePath,"src","main.ts"),relPath:path.join("src","main.ts")}]});
+ assert.deepEqual(f.posted.pop(),{type:"workspace_files",requestId:"search-A",sessionId:"A",files:[{path:path.join(state.workspacePath,"src","main.ts"),relPath:path.join("src","main.ts")}],folders:[]});
  f.switchToB();
  await state.onWebviewMessage({type:"searchWorkspaceFiles",requestId:"search-B",sessionId:"B",text:"settings"});
- assert.deepEqual(f.posted.pop(),{type:"workspace_files",requestId:"search-B",sessionId:"B",files:[{path:path.join(state.workspacePath,".vscode","settings.json"),relPath:path.join(".vscode","settings.json")}]});
+ assert.deepEqual(f.posted.pop(),{type:"workspace_files",requestId:"search-B",sessionId:"B",files:[{path:path.join(state.workspacePath,".vscode","settings.json"),relPath:path.join(".vscode","settings.json")}],folders:[]});
  assert.deepEqual(f.posted,[]); setTestFiles([]);
   f.dispose();
+});
+
+test("workspace mention search lists matching folders alongside files", async () => {
+ const f=fixture(); const state=f.state as typeof f.state & {workspacePath:string}; state.workspacePath=path.resolve("/test/work");
+ setTestFiles([path.join(state.workspacePath,"src","foo","a.ts"),path.join(state.workspacePath,"src","main.ts")]);
+ await state.onWebviewMessage({type:"searchWorkspaceFiles",requestId:"search-folder",sessionId:"A",text:"foo"});
+ assert.deepEqual(f.posted.pop(),{
+   type:"workspace_files",requestId:"search-folder",sessionId:"A",
+   files:[{path:path.join(state.workspacePath,"src","foo","a.ts"),relPath:path.join("src","foo","a.ts")}],
+   folders:[{path:path.join(state.workspacePath,"src","foo"),relPath:path.join("src","foo")}],
+ });
+ setTestFiles([]);
+ f.dispose();
 });
 
 test("typed file search uses targeted native patterns and cancels stale queries", async () => {
@@ -2671,4 +2710,236 @@ test("settleStartupLogin persists and reuses explicit API-key recovery models ac
   });
   assert.equal(view3.recoveringAccountPlan, false);
   assert.equal(globalStore.has("zcode.planRecoveryModel"), false);
+});
+
+test("single-file rewind restores one modified file and reports its revert", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-file-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "a.ts");
+  fs.writeFileSync(file, "after\n");
+  const f = fixture();
+  t.after(f.dispose);
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  const client = f.state.client as unknown as { conversationFileChanges: () => Promise<unknown>; conversationFileRewindPreview: () => Promise<unknown> };
+  client.conversationFileChanges = async () => [{
+    path: "a.ts", additions: 1, deletions: 1,
+    patches: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-before", "+after"] }],
+  }];
+  client.conversationFileRewindPreview = async () => ({
+    canApply: true, safeFiles: [{ path: "a.ts", action: "restore" }], unsafeFiles: [], ignoredFiles: [],
+  });
+  await f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "a.ts" });
+  assert.equal(fs.readFileSync(file, "utf8"), "before\n");
+  assert.deepEqual(f.posted.filter(message => message.type === "file_reverted"), [
+    { type: "file_reverted", sessionId: "A", turnId: "turn-A", path: "a.ts" },
+  ]);
+});
+
+test("single-file rewind deletes files the turn created", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-create-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "created.ts");
+  fs.writeFileSync(file, "created\n");
+  const f = fixture();
+  t.after(f.dispose);
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  const client = f.state.client as unknown as { conversationFileChanges: () => Promise<unknown>; conversationFileRewindPreview: () => Promise<unknown> };
+  client.conversationFileChanges = async () => [{
+    path: "created.ts", additions: 1, deletions: 0,
+    patches: [{ oldStart: 0, oldLines: 0, newStart: 1, newLines: 1, lines: ["+created"] }],
+  }];
+  client.conversationFileRewindPreview = async () => ({
+    canApply: true, safeFiles: [{ path: "created.ts", action: "delete" }], unsafeFiles: [], ignoredFiles: [],
+  });
+  await f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "created.ts" });
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(f.posted.some(message => message.type === "file_reverted"), true);
+});
+
+test("single-file rewind deletes empty files the turn created without a preview", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-empty-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "empty.txt");
+  fs.writeFileSync(file, "");
+  const f = fixture();
+  t.after(f.dispose);
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  const client = f.state.client as unknown as { conversationFileChanges: () => Promise<unknown>; conversationFileRewindPreview: () => Promise<unknown> };
+  client.conversationFileChanges = async () => [{
+    path: "empty.txt", additions: 0, deletions: 0, patches: [],
+  }];
+  client.conversationFileRewindPreview = async () => { throw new Error("unsupported"); };
+  await f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "empty.txt" });
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(f.posted.filter(message => message.type === "file_reverted"), [
+    { type: "file_reverted", sessionId: "A", turnId: "turn-A", path: "empty.txt" },
+  ]);
+});
+
+test("unified rewind after a per-file revert restores only the remaining files", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-remaining-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const modified = path.join(root, "a.ts");
+  const empty = path.join(root, "empty.txt");
+  const already = path.join(root, "done.ts");
+  fs.writeFileSync(modified, "after\n");
+  fs.writeFileSync(empty, "");
+  fs.writeFileSync(already, "before\n");
+  const f = fixture();
+  t.after(f.dispose);
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  let backendRewinds = 0;
+  const client = f.state.client as unknown as {
+    conversationFileChanges: () => Promise<unknown>;
+    conversationFileRewindPreview: () => Promise<unknown>;
+    rewindTurnFiles: () => Promise<void>;
+  };
+  client.rewindTurnFiles = async () => { backendRewinds++; };
+  client.conversationFileChanges = async () => [{
+    path: "a.ts", additions: 1, deletions: 1,
+    patches: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-before", "+after"] }],
+  }, {
+    path: "empty.txt", additions: 0, deletions: 0, patches: [],
+  }, {
+    path: "done.ts", additions: 1, deletions: 1,
+    patches: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-before", "+after"] }],
+  }];
+  client.conversationFileRewindPreview = async () => ({
+    canApply: true,
+    safeFiles: [
+      { path: "a.ts", action: "restore" },
+      { path: "empty.txt", action: "delete" },
+    ],
+    unsafeFiles: [{ path: "done.ts", reason: "external_modified" }],
+    ignoredFiles: [],
+  });
+  await f.state.onWebviewMessage({
+    type: "rewindFiles", sessionId: "A", rowId: 8, entityId: "turn-A", turnId: "turn-A", skipPaths: ["done.ts"],
+  });
+  assert.equal(backendRewinds, 0);
+  assert.equal(fs.readFileSync(modified, "utf8"), "before\n");
+  assert.equal(fs.existsSync(empty), false);
+  assert.equal(fs.readFileSync(already, "utf8"), "before\n");
+  assert.deepEqual(f.posted.filter(message => message.type === "files_reverted"), [
+    { type: "files_reverted", sessionId: "A", turnId: "turn-A", paths: ["a.ts", "empty.txt"] },
+  ]);
+  assert.equal(f.posted.some(message => message.type === "toast" && String(message.text).includes("已撤销")), true);
+});
+
+test("single-file rewind refuses files changed by another operation", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-stale-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "a.ts");
+  fs.writeFileSync(file, "external\n");
+  const f = fixture();
+  t.after(f.dispose);
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  const client = f.state.client as unknown as { conversationFileChanges: () => Promise<unknown>; conversationFileRewindPreview: () => Promise<unknown> };
+  client.conversationFileChanges = async () => [{
+    path: "a.ts", additions: 1, deletions: 1,
+    patches: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-before", "+after"] }],
+  }];
+  client.conversationFileRewindPreview = async () => ({
+    canApply: true, safeFiles: [{ path: "a.ts", action: "restore" }], unsafeFiles: [], ignoredFiles: [],
+  });
+  await f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "a.ts" });
+  assert.equal(fs.readFileSync(file, "utf8"), "external\n");
+  assert.equal(f.posted.some(message => message.type === "file_reverted"), false);
+  assert.equal(f.posted.some(message => message.type === "toast"), true);
+});
+
+test("model initials-only setting updates the configuration and pushes webview state", async t => {
+  const f = fixture();
+  t.after(f.dispose);
+  const state = f.state as unknown as { onWebviewMessage: (message: unknown) => Promise<void> };
+  const before = configUpdates.length;
+  await state.onWebviewMessage({ type: "setModelInitialsOnly", enabled: true });
+  assert.deepEqual(configUpdates.slice(before), [{ key: "modelInitialsOnly", value: true, target: 1 }]);
+  assert.deepEqual(f.posted.filter(message => message.type === "model_initials_only").at(-1), { type: "model_initials_only", enabled: true });
+  await state.onWebviewMessage({ type: "setModelInitialsOnly", enabled: false });
+  assert.deepEqual(configUpdates.slice(before + 1), [{ key: "modelInitialsOnly", value: false, target: 1 }]);
+  assert.deepEqual(f.posted.filter(message => message.type === "model_initials_only").at(-1), { type: "model_initials_only", enabled: false });
+  await state.onWebviewMessage({ type: "setModelInitialsOnly", enabled: "yes" });
+  assert.equal(configUpdates.length, before + 2);
+});
+
+test("per-file rewind persists reverted paths for session_ready replay and ignores concurrent rewind requests", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-persist-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "a.ts");
+  fs.writeFileSync(file, "after\n");
+  const f = fixture();
+  t.after(f.dispose);
+  const store = new Map<string, unknown>();
+  Object.assign((f.state as unknown as { context: { workspaceState: unknown } }).context, {
+    workspaceState: {
+      get: (key: string) => store.get(key),
+      update: async (key: string, value: unknown) => { store.set(key, value); },
+    },
+  });
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  let calls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const client = f.state.client as unknown as { conversationFileChanges: () => Promise<unknown>; conversationFileRewindPreview: () => Promise<unknown> };
+  client.conversationFileChanges = async () => {
+    calls++;
+    await gate;
+    return [{
+      path: "a.ts", additions: 1, deletions: 1,
+      patches: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-before", "+after"] }],
+    }];
+  };
+  client.conversationFileRewindPreview = async () => ({
+    canApply: true, safeFiles: [{ path: "a.ts", action: "restore" }], unsafeFiles: [], ignoredFiles: [],
+  });
+  const first = f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "a.ts" });
+  const second = f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "a.ts" });
+  release();
+  await Promise.all([first, second]);
+  assert.equal(calls, 1, "concurrent rewindFile should be ignored while one is in flight");
+  const webviewPosted: Array<Record<string, unknown>> = [];
+  Object.assign(f.provider as unknown as Record<string, unknown>, {
+    view: { webview: { postMessage: (msg: Record<string, unknown>) => { webviewPosted.push(msg); } } },
+  });
+  (ZCodeViewProvider.prototype as unknown as { post: (msg: Record<string, unknown>) => void }).post.call(f.provider, {
+    type: "session_ready", sessionId: "A", title: "A",
+  });
+  assert.deepEqual(
+    webviewPosted.filter(message => message.type === "reverted_turn_files").at(-1),
+    { type: "reverted_turn_files", sessionId: "A", turns: { "turn-A": ["a.ts"] } }
+  );
+});
+
+test("ready pushes model_initials_only and dragged folders attach as directory chips", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-drag-folder-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const folder = path.join(root, "src");
+  fs.mkdirSync(folder);
+  const f = fixture();
+  t.after(f.dispose);
+  Object.assign(f.provider, { workspacePath: root });
+  Object.assign(f.state.client, { refreshSkillCatalog() {}, refreshSubagentCatalog() {} });
+  f.state.pushSessionState = async () => {};
+  const state = f.state as unknown as { onWebviewMessage: (message: unknown) => Promise<void> };
+  await state.onWebviewMessage({ type: "setModelInitialsOnly", enabled: true });
+  t.after(() => { resetConfigValues(); });
+  f.posted.length = 0;
+  await state.onWebviewMessage({ type: "ready" });
+  assert.deepEqual(
+    f.posted.filter(message => message.type === "model_initials_only").at(-1),
+    { type: "model_initials_only", enabled: true }
+  );
+  const attachFiles = (f.state as unknown as {
+    attachFiles: (files: readonly unknown[], client: unknown, owner: string, maxImages?: number, edit?: boolean, editRequestId?: string) => Promise<void>;
+  }).attachFiles.bind(f.provider);
+  f.posted.length = 0;
+  await attachFiles([Uri.file(folder)], f.state.client, "A");
+  assert.deepEqual(
+    f.posted.filter(message => message.type === "file_added").map(message => message.chip),
+    [{ path: folder, relPath: "src", isDirectory: true }]
+  );
+  f.posted.length = 0;
+  await attachFiles([Uri.file(folder)], f.state.client, "A", 8, true, "edit-1");
+  assert.equal(f.posted.some(message => message.type === "file_added"), false);
 });

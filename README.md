@@ -110,16 +110,18 @@ code --install-extension zcode-desktop-chat-<版本>.vsix --force
 - **把选区加入对话** — 钉住选区
 - **把当前文件加入对话** — 钉住文件
 
-在输入框输入 `@` 可搜索当前会话工作区的文件和会话，文件排在前面、会话排在后面；继续输入文件名、路径或会话标题筛选。用上下键选择、Enter／Tab 添加引用，Escape 关闭。文件引用显示在输入框上方；会话引用显示为独立标签，并随草稿和发送失败恢复保留。文件搜索包括 `.vscode` 等隐藏配置文件，跳过 `.git`、依赖和构建目录；支持模糊匹配并优先显示最近打开的文件；输入查询后直接在整个工作区进行定向搜索，不再依赖最初列出的文件。最多展示 40 条文件结果，同一查询缓存约 15 秒；每种搜索模式最多取 5,000 个候选，空查询列出最多 1,000 个文件。失败时可点击重试或按 Enter。含空格的文件名可用 `@"文件 名"` 搜索。技能和子智能体不在此 @ 菜单中；请用 / 搜索。
+在输入框输入 `@` 可搜索当前会话工作区的文件、文件夹和会话，文件排在前面、文件夹其次、会话排在后面；继续输入文件名、目录名、路径或会话标题筛选。用上下键选择、Enter／Tab 添加引用，Escape 关闭。文件与文件夹引用显示在输入框上方；会话引用显示为独立标签，并随草稿和发送失败恢复保留。文件搜索包括 `.vscode` 等隐藏配置文件，跳过 `.git`、依赖和构建目录；支持模糊匹配并优先显示最近打开的文件；输入查询后直接在整个工作区进行定向搜索，不再依赖最初列出的文件。最多展示 40 条文件结果，同一查询缓存约 15 秒；每种搜索模式最多取 5,000 个候选，空查询列出最多 1,000 个文件。失败时可点击重试或按 Enter。含空格的文件名可用 `@"文件 名"` 搜索。技能和子智能体不在此 @ 菜单中；请用 / 搜索。
 
 在 VS Code 文件树选中一个或多个文件，右键选择 **ZCode: 把文件加入对话**。跨工作区文件使用相对实际会话根目录的路径；未保存的文件会携带当前内容，过大的未保存文件请选中所需片段。
+
+选中一个或多个文件夹，右键选择 **ZCode: 把文件夹加入对话**，会把文件夹路径作为引用加入输入框上方，不读取目录内容，由智能体按需访问；引用可单独移除，并随草稿和发送失败恢复保留。文件夹同样使用相对实际会话根目录的路径。
 
 - 在集成终端选中文字，右键选择 **ZCode: 把终端选区加入对话**。
 - 在「问题」面板标题栏打开「…」，选择 **ZCode: 把问题加入对话**，再勾选要引用的诊断。
 
 两项都会添加到草稿，由你确认后发送。等待连接或恢复会话时，也可以先写草稿、用 `@` 加入普通文件引用。
 
-智能体修改文件后，可在对应工具卡片中打开文件或查看 diff。
+智能体修改文件后，可在对应工具卡片中打开文件或查看 diff。轮次末尾的「N 个文件已更改」卡片可展开逐个文件审查；活动轮次里每个文件还有 **撤销**，只恢复该文件并保留同轮其他文件的改动（按该文件记录的补丁恢复或删除本轮新建文件，包括 0 字节空文件；文件已被外部修改、由终端命令改动或记录不完整时会拒绝并提示）。撤销某个文件后，顶部统一撤销仍会保留，用于撤销本轮剩余文件；全部文件都撤销后按钮才隐藏。
 
 回复支持行内公式 `$…$`、`\(...\)` 和独立公式 `$$…$$`、`\[...\]`。公式离线显示；回复旁的「美化公式」会下载约 260 KB 字体，之后可离线使用。宽公式可横向滚动；不支持的语法保留原文，代码块不做公式转换。
 
@@ -146,6 +148,7 @@ code --install-extension zcode-desktop-chat-<版本>.vsix --force
 | `zcode.language` | `auto` | 跟随 VS Code，也可选择简体中文、繁体中文或英文 |
 | `zcode.workspacePath` | 空（当前窗口第一个文件夹） | 发给智能体的工作区根目录。可信工作区可以指定任一已打开文件夹或其子目录。若要使用工作区以外的目录，请打开该目录，或在用户设置中填写对应的绝对路径。 |
 | `zcode.model` | 空（跟桌面默认） | 覆盖项，格式 `providerId/modelId` |
+| `zcode.modelInitialsOnly` | `false` | 选择模型后输入框底部工具栏只显示模型名的大写首字母（如 `deepseek-v4.1-flash` 显示为 `D`）；模型下拉列表仍显示完整名称。也可在聊天右上角设置的「输入区」中切换 |
 | `zcode.allowedDesktopPlugins` | `[]` | 用户级允许列表，工作区不能覆盖。支持 documents、pdf、presentations、spreadsheets、browser-use、computer-use、zcode-site；允许不强制启用桌面端已关闭的插件。浏览器和电脑控制共用 REPL。修改后重启会话 |
 | `zcode.showSuppressedPluginSkills` | `true` | 上述插件关闭时，仍在 `/` 菜单列出文档、PDF、演示文稿、表格和浏览器技能。选中后不发送该技能，可以允许对应插件；选择会记住并重启当前会话 |
 | `zcode.quotaAdapters` | 空 | 自定义供应商额度接口；用 `providerId` 精确匹配，并映射或组合 JSON 返回字段。配置后运行 `ZCode: Set quota API key` 保存密钥。详见[额度适配器说明](docs/quota-adapters.md) |
@@ -374,12 +377,14 @@ Editor context menu:
 
 Select one or more files in VS Code Explorer, then choose **ZCode: Add to Chat** from the context menu. Paths are relative to the actual session workspace, including other workspace roots. Unsaved files include the current editor content; select the needed passage if an unsaved file is too large.
 
+Select one or more folders in VS Code Explorer, then choose **ZCode: Add Folder to Chat** from the context menu to add a path-only folder reference above the input. The folder's contents are not read; the agent can inspect them as needed. Folder references can be removed individually and persist with drafts and rejected-send recovery. Their paths are also relative to the actual session workspace.
+
 - Select text in the integrated terminal, then choose **ZCode: Add Terminal Selection to Chat** from the context menu.
 - Open the **…** menu in the Problems panel header, choose **ZCode: Add Problems to Chat**, and select the diagnostics to include.
 
 Both actions add content to the draft for you to review and send. While connecting or restoring a chat, you can draft a question and use `@` to add regular file references.
 
-After the agent changes a file, the tool card can open the file or show a diff.
+After the agent changes a file, the tool card can open the file or show a diff. Expand the “N files changed” card to review individual files; on an active turn each file also has **Revert** to restore only that file while keeping the other files from the turn unchanged (restoring from the file's recorded patches, or deleting a file created by the turn, including empty 0-byte files; files changed externally, modified by a terminal command, or with incomplete records are refused with a message). The top unified revert stays available after an individual file revert to revert the remaining files in the turn, and is hidden only after every file has been reverted.
 
 Replies support inline math with `$…$` or `\(...\)` and display math with `$$…$$` or `\[...\]`. Formulas render offline with system fonts. Choose Improve formulas beside a reply to download the 260 KB font pack once; later formulas keep those fonts offline. Wide formulas scroll horizontally; unsupported syntax remains readable, and code blocks are unchanged.
 
@@ -408,6 +413,7 @@ Chat settings provide individual controls for Word, PDF, presentations, spreadsh
 | `zcode.language` | `auto` | Follow VS Code, or choose Simplified Chinese, Traditional Chinese, or English |
 | `zcode.workspacePath` | Empty (first folder in the window) | Workspace root sent to the agent. A trusted workspace can select any open folder or one of its subdirectories. To use a directory outside the workspace, open it in VS Code or enter its absolute path in User Settings. |
 | `zcode.model` | Empty (desktop default) | Override as `providerId/modelId` |
+| `zcode.modelInitialsOnly` | `false` | Show only the uppercased first letter of the selected model in the composer toolbar (for example, `deepseek-v4.1-flash` shows as `D`); the model picker still lists full names. Also toggle it under Input in the chat settings menu |
 | `zcode.allowedDesktopPlugins` | `[]` | User-only allowlist: documents, pdf, presentations, spreadsheets, browser-use, computer-use, zcode-site. Allowing does not force-enable plugins disabled by the desktop. Browser and computer use share the REPL. Changes restart the chat |
 | `zcode.showSuppressedPluginSkills` | `true` | While those plugins are off, still list the document, PDF, presentation, spreadsheet, and browser skills in `/`. Choosing one does not send it. Allowing its plugin is remembered, restarts the chat, and still follows desktop preferences |
 | `zcode.quotaAdapters` | Empty | Custom provider quota endpoints, matched by exact `providerId`, with JSON response fields mapped or combined. Run `ZCode: Set quota API key` to store the secret. See [quota adapter guide](docs/quota-adapters.md). |
@@ -523,6 +529,6 @@ Include the following (do not send the contents of `credentials.json` or any API
 - The full sidebar message (a screenshot is fine)
 - The **ZCode: Show Log** section from startup through the error (home-directory user names can be redacted)
 
-Type `@` to search workspace files and conversations, with files first and conversations after them. Continue with a filename, path, or conversation title; use Up/Down and Enter/Tab to add a reference, or Escape to dismiss the menu. File references appear above the composer. Conversation references appear as separate chips and are retained with drafts and rejected-send recovery. File search includes hidden configuration files and skips Git, dependency and build directories. Fuzzy matching prefers recent files. Typed queries search the whole workspace directly rather than relying on the initial listing. Up to 40 file results are shown, with a 15-second query cache, up to 5,000 candidates per pattern and 1,000 files for an empty query. Retry failed searches by clicking Retry or pressing Enter. Use `@"file name"` for names containing spaces. Skills and subagents are not in this @ menu; use / to search for them.
+Type `@` to search workspace files, folders and conversations, in that order. Continue with a filename, directory name, path, or conversation title; use Up/Down and Enter/Tab to add a reference, or Escape to dismiss the menu. File and folder references appear above the composer. Conversation references appear as separate chips and are retained with drafts and rejected-send recovery. File search includes hidden configuration files and skips Git, dependency and build directories. Fuzzy matching prefers recent files. Typed queries search the whole workspace directly rather than relying on the initial listing. Up to 40 file results are shown, with a 15-second query cache, up to 5,000 candidates per pattern and 1,000 files for an empty query. Retry failed searches by clicking Retry or pressing Enter. Use `@"file name"` for names containing spaces. Skills and subagents are not in this @ menu; use / to search for them.
 
 Type `/` to search the current session’s commands, skills, and subagents, then use Up/Down and Tab or Enter to choose. Document and browser skills that are turned off still appear; choosing one can allow its plugin. The choice is remembered, restarts the chat, and still follows desktop preferences. Select multiple skills and subagents, and click their labels below the input to remove them. Hover over a file reference to see its full path, scope and unsaved-change status. Whole-file references use the current editor buffer when sent; selected passages retain their captured snapshot. Image-analysis cards start collapsed and show parameters and full results when expanded.
