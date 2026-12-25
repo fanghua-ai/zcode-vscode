@@ -17,6 +17,8 @@ export function prepareFileContext(
   return chips.map(chip => {
     const prepared = { ...chip, ...(workspaceRoot ? {relPath:path.relative(workspaceRoot, chip.path)} : {}) };
     if (chip.hidden || (chip.selectionStart && chip.selectionEnd)) return prepared;
+    // Folder references are path-only links: never attach editor content to them.
+    if (chip.isDirectory) return prepared;
     const document = documents.find(document => sameWorkspacePath(document.uri.fsPath, chip.path));
     if (!document) return prepared;
     delete prepared.snapshot;

@@ -2,6 +2,7 @@
   "command.addProblems.title": "ZCode: Add Problems to Chat",
   "command.addTerminalSelection.title": "ZCode: Add Terminal Selection to Chat",
   "command.addExplorerFiles.title": "ZCode: Add to Chat",
+  "command.addExplorerFolders.title": "ZCode: Add Folder to Chat",
   "diagnostics.exportHelp": "Copied or exported diagnostics are automatically redacted. Please review them again before sharing.",
   "command.showChromeSettings.title": "ZCode: Open display settings",
   "config.showSuppressedPluginSkills.description": "While those plugins are off, still list the document, PDF, presentation, spreadsheet, and browser skills in /. Choosing one does not send the skill. Enabling is remembered and later startups launch their MCP processes.",

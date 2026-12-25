@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## 未发布 / Unreleased
+
+### 中文
+- 支持在资源管理器右键文件夹（含多选）选择 **ZCode: 把文件夹加入对话**，以路径引用加入对话而不读取目录内容；文件夹引用显示在输入框上方，可单独移除，并随草稿和发送失败恢复保留。`@` 搜索也会列出匹配的文件夹。
+
+### English
+- Add **ZCode: Add Folder to Chat** to the Explorer context menu (including multi-selection) to reference a folder path without reading its contents. Folder chips appear above the composer, can be removed individually, and persist with drafts and rejected-send recovery. `@` search now lists matching folders too.
+
 ## 2.4.2 — 2026-12-20
 
 ### 中文
