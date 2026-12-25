@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## 未发布 / Unreleased
+
+### 中文
+- 文件改动卡片的每个文件新增「撤销」：按该文件的补丁单独恢复或删除本轮新建文件，其他文件保持不变；文件已被外部修改、由终端命令修改或记录不完整时拒绝并提示，整轮撤销仍可用。
+
+### English
+- Add a per-file **Revert** action to the changed-files card: restore or delete only that file from its recorded patches while keeping other files in the turn unchanged; externally modified files, terminal-modified files, and incomplete records are refused with a message, and full-turn revert remains available.
+
 ## 2.4.2 — 2026-12-20
 
 ### 中文

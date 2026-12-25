@@ -2672,3 +2672,69 @@ test("settleStartupLogin persists and reuses explicit API-key recovery models ac
   assert.equal(view3.recoveringAccountPlan, false);
   assert.equal(globalStore.has("zcode.planRecoveryModel"), false);
 });
+
+test("single-file rewind restores one modified file and reports its revert", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-file-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "a.ts");
+  fs.writeFileSync(file, "after\n");
+  const f = fixture();
+  t.after(f.dispose);
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  const client = f.state.client as unknown as { conversationFileChanges: () => Promise<unknown>; conversationFileRewindPreview: () => Promise<unknown> };
+  client.conversationFileChanges = async () => [{
+    path: "a.ts", additions: 1, deletions: 1,
+    patches: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-before", "+after"] }],
+  }];
+  client.conversationFileRewindPreview = async () => ({
+    canApply: true, safeFiles: [{ path: "a.ts", action: "restore" }], unsafeFiles: [], ignoredFiles: [],
+  });
+  await f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "a.ts" });
+  assert.equal(fs.readFileSync(file, "utf8"), "before\n");
+  assert.deepEqual(f.posted.filter(message => message.type === "file_reverted"), [
+    { type: "file_reverted", sessionId: "A", turnId: "turn-A", path: "a.ts" },
+  ]);
+});
+
+test("single-file rewind deletes files the turn created", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-create-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "created.ts");
+  fs.writeFileSync(file, "created\n");
+  const f = fixture();
+  t.after(f.dispose);
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  const client = f.state.client as unknown as { conversationFileChanges: () => Promise<unknown>; conversationFileRewindPreview: () => Promise<unknown> };
+  client.conversationFileChanges = async () => [{
+    path: "created.ts", additions: 1, deletions: 0,
+    patches: [{ oldStart: 0, oldLines: 0, newStart: 1, newLines: 1, lines: ["+created"] }],
+  }];
+  client.conversationFileRewindPreview = async () => ({
+    canApply: true, safeFiles: [{ path: "created.ts", action: "delete" }], unsafeFiles: [], ignoredFiles: [],
+  });
+  await f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "created.ts" });
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(f.posted.some(message => message.type === "file_reverted"), true);
+});
+
+test("single-file rewind refuses files changed by another operation", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-rewind-stale-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "a.ts");
+  fs.writeFileSync(file, "external\n");
+  const f = fixture();
+  t.after(f.dispose);
+  (f.state as typeof f.state & { workspacePath: string }).workspacePath = root;
+  const client = f.state.client as unknown as { conversationFileChanges: () => Promise<unknown>; conversationFileRewindPreview: () => Promise<unknown> };
+  client.conversationFileChanges = async () => [{
+    path: "a.ts", additions: 1, deletions: 1,
+    patches: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-before", "+after"] }],
+  }];
+  client.conversationFileRewindPreview = async () => ({
+    canApply: true, safeFiles: [{ path: "a.ts", action: "restore" }], unsafeFiles: [], ignoredFiles: [],
+  });
+  await f.state.onWebviewMessage({ type: "rewindFile", sessionId: "A", rowId: 3, entityId: "turn-A", turnId: "turn-A", path: "a.ts" });
+  assert.equal(fs.readFileSync(file, "utf8"), "external\n");
+  assert.equal(f.posted.some(message => message.type === "file_reverted"), false);
+  assert.equal(f.posted.some(message => message.type === "toast"), true);
+});

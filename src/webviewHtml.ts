@@ -1872,7 +1872,8 @@ export function getWebviewHtml(
   .git-file .file-path {
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .git-file .git-stat, .git-file [data-git-review] { flex: 0 0 auto; }
+  .git-file .git-stat, .git-file [data-git-review], .git-file [data-git-file-rewind], .git-file .git-reverted { flex: 0 0 auto; }
+  .git-file-confirm { padding: 0 8px 6px; }
   .file-previews { display:grid; gap:6px; margin:12px 0 2px; }
   .file-preview-card {
     display:flex; align-items:center; gap:10px; width:100%; min-width:0;

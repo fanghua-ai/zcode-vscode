@@ -42,6 +42,8 @@ import {
   buildConversationView,
   createWireDecoder,
   readGitFiles,
+  readFileRewindPreview,
+  type FileRewindPreview,
   type GitFileChange,
   type ConversationQueueItem,
   type GoalState,
@@ -3675,6 +3677,37 @@ export class ZCodeClient {
       const result = await query();
       if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
       return readGitFiles(result);
+    }
+  }
+
+  async conversationFileRewindPreview(target: RowTarget): Promise<FileRewindPreview> {
+    if (!this.sessionId) throw new LocalizedError("没有活动会话");
+    const sessionId = this.sessionId;
+    const isCurrent = this.sessionScope();
+    if (!this.lastLogEpoch || this.conversationRevision === null) {
+      await this.subscribeConversation();
+    }
+    const query = () => {
+      if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+      return this.sendRequest("v4/conversation/fileRewindPreview", {
+        sessionId,
+        target,
+        baseRevision: this.conversationRevision ?? this.lastRevision,
+        baseLogEpoch: this.lastLogEpoch,
+      });
+    };
+    try {
+      const result = await query();
+      if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+      return readFileRewindPreview(result);
+    } catch (e) {
+      if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+      const message = (e as Error).message;
+      if (!/staleRevision|staleLogEpoch/.test(message)) throw e;
+      await this.subscribeConversation();
+      const result = await query();
+      if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+      return readFileRewindPreview(result);
     }
   }
 

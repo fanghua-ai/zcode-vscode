@@ -82,6 +82,14 @@ export interface GitFileChange {
   additions: number;
   deletions: number;
   patches: StructuredPatch[];
+  discontinuous?: boolean;
+}
+
+export interface FileRewindPreview {
+  canApply: boolean;
+  safeFiles: Array<{ path: string; action: "restore" | "delete" }>;
+  unsafeFiles: Array<{ path: string; reason: string; message?: string }>;
+  ignoredFiles: Array<{ path: string; reason: string }>;
 }
 
 export interface ConversationTurn {
@@ -484,9 +492,28 @@ export function readGitFiles(result: unknown): GitFileChange[] {
       additions: numberOrZero(item.additions),
       deletions: numberOrZero(item.deletions),
       patches,
+      ...(item.discontinuous === true ? { discontinuous: true } : {}),
     });
   }
   return files;
+}
+
+/** Read the per-file checkpoint preview returned by v4/conversation/fileRewindPreview. */
+export function readFileRewindPreview(result: unknown): FileRewindPreview {
+  const raw = result && typeof result === "object" ? result as Record<string, unknown> : {};
+  const list = (value: unknown): Record<string, unknown>[] =>
+    Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => !!item && typeof item === "object") : [];
+  const safeFiles = list(raw.safeFiles).flatMap((item): Array<{ path: string; action: "restore" | "delete" }> =>
+    typeof item.path === "string" && !!item.path && (item.action === "restore" || item.action === "delete")
+      ? [{ path: item.path, action: item.action }] : []);
+  const unsafeFiles = list(raw.unsafeFiles).flatMap(item =>
+    typeof item.path === "string" && !!item.path
+      ? [{ path: item.path, reason: typeof item.reason === "string" ? item.reason : "unsupported_checkpoint",
+          ...(typeof item.message === "string" ? { message: item.message } : {}) }] : []);
+  const ignoredFiles = list(raw.ignoredFiles).flatMap(item =>
+    typeof item.path === "string" && !!item.path
+      ? [{ path: item.path, reason: typeof item.reason === "string" ? item.reason : "bash_ignored" }] : []);
+  return { canApply: raw.canApply === true, safeFiles, unsafeFiles, ignoredFiles };
 }
 
 /** Rebuild the pre-change text from unified hunks. `afterText` is the file as applied. */
@@ -504,7 +531,50 @@ export function materializeGitDiff(
   return hunkDocuments(patches);
 }
 
-function reverseApply(afterText: string, patches: StructuredPatch[]): string {
+/** Strict reverse apply for single-file rewind; falls back to LF matching for CRLF files. */
+export function reverseApplyGitText(afterText: string, patches: readonly StructuredPatch[]): string | null {
+  try {
+    return reverseApply(afterText, patches);
+  } catch {
+    /* Try line-ending tolerant matching below. */
+  }
+  if (afterText.includes("\r\n")) {
+    try {
+      const normalized = patches.map(hunk => ({
+        ...hunk,
+        lines: hunk.lines.map(line => line.startsWith("\\") ? line : line[0] + line.slice(1).replace(/\r$/, "")),
+      }));
+      return reverseApply(afterText.replace(/\r\n/g, "\n"), normalized).replace(/\n/g, "\r\n");
+    } catch {
+      /* Invalid or mismatched patch. */
+    }
+  }
+  return null;
+}
+
+/** Rebuild a deleted file only when the patches are a complete deletion from line 1. */
+export function restoreDeletedGitText(patches: readonly StructuredPatch[]): string | null {
+  if (!patches.length) return null;
+  const lines: string[] = [];
+  let nextOldStart = 1;
+  let noNewline = false;
+  for (const hunk of [...patches].sort((a, b) => a.oldStart - b.oldStart)) {
+    if (hunk.newLines !== 0 || hunk.oldLines <= 0 || hunk.oldStart !== nextOldStart) return null;
+    let removed = 0;
+    for (const line of hunk.lines) {
+      if (line.startsWith("\\")) { noNewline = true; continue; }
+      if (!line.startsWith("-")) return null;
+      lines.push(line.slice(1));
+      removed += 1;
+    }
+    if (removed !== hunk.oldLines) return null;
+    nextOldStart += hunk.oldLines;
+  }
+  if (!lines.length) return null;
+  return lines.join("\n") + (noNewline ? "" : "\n");
+}
+
+function reverseApply(afterText: string, patches: readonly StructuredPatch[]): string {
   const after = afterText.split("\n");
   const before: string[] = [];
   let cursor = 0;

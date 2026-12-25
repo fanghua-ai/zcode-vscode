@@ -26,7 +26,7 @@ export const KNOWN_WEBVIEW_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   "openFile", "openGitDiff", "openMarkdownFile", "openRecoverySettings", "openWorkspacePathSettings", "permissionAnswer",
   "promptDesktopPluginSkill",
   "pickAttachments", "previewImage", "queueDelete", "queueEdit", "queueReorder", "queueSendNow",
-  "ready", "refreshReferenceCatalog", "renameSession", "responsePainted", "retry", "retryLast", "rewindFiles",
+  "ready", "refreshReferenceCatalog", "renameSession", "responsePainted", "retry", "retryLast", "rewindFile", "rewindFiles",
   "searchWorkspaceFiles", "selectModel", "send", "setChrome", "setDesktopPlugins", "setLanguage", "setMode",
   "setNewSessionDefaults", "setThoughtLevel", "showLog", "stop", "stopBackgroundActivity", "switchSession",
   "thumbnailImage", "unarchiveSession", "uploadImage", "userInputAnswer",

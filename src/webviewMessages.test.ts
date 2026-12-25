@@ -164,3 +164,13 @@ test("session page requests accept only boolean load-more flags", () => {
     {ok:true,message:{type:"listSessions",listVisible:true,loadMore:true}});
   assert.equal(parseWebviewMessage({type:"listSessions",loadMore:"all"}).ok,false);
 });
+
+test("per-file rewind messages carry a turn path and row identity", () => {
+  assert.deepEqual(parseWebviewMessage({
+    type: "rewindFile", sessionId: "A", rowId: 7, entityId: "turn-A", turnId: "turn-A", path: "src/a.ts",
+  }), {
+    ok: true,
+    message: { type: "rewindFile", sessionId: "A", rowId: 7, entityId: "turn-A", turnId: "turn-A", path: "src/a.ts" },
+  });
+  assert.equal(parseWebviewMessage({ type: "rewindFile", sessionId: "A", path: "src/a\0.ts" }).ok, false);
+});

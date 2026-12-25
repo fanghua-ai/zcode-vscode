@@ -5,6 +5,7 @@ import {
   buildConversationView,
   createWireDecoder,
   materializeGitDiff,
+  readFileRewindPreview,
   readGitFiles,
   slimRow,
 } from "./conversation";
@@ -202,6 +203,25 @@ test("file change query items keep structured patches", () => {
   });
   assert.equal(files[0].path, "src/a.ts");
   assert.deepEqual(files[0].patches[0].lines, ["+export {}"]);
+});
+
+test("rewind preview keeps only safe path actions and unsafe or ignored reasons", () => {
+  assert.deepEqual(readFileRewindPreview({
+    canApply: false,
+    safeFiles: [
+      { path: "a.ts", action: "restore", operationCount: 1, toolNames: [] },
+      { path: "b.ts", action: "delete", operationCount: 1, toolNames: [] },
+      { path: "bad.ts", action: "other" },
+    ],
+    unsafeFiles: [{ path: "c.ts", reason: "external_modified", message: "changed" }],
+    ignoredFiles: [{ path: "d.ts", reason: "bash_ignored" }],
+  }), {
+    canApply: false,
+    safeFiles: [{ path: "a.ts", action: "restore" }, { path: "b.ts", action: "delete" }],
+    unsafeFiles: [{ path: "c.ts", reason: "external_modified", message: "changed" }],
+    ignoredFiles: [{ path: "d.ts", reason: "bash_ignored" }],
+  });
+  assert.deepEqual(readFileRewindPreview(null), { canApply: false, safeFiles: [], unsafeFiles: [], ignoredFiles: [] });
 });
 
 test("wire envelopes unwrap a complete frame and reassemble fragments", () => {

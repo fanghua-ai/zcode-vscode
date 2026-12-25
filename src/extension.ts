@@ -50,7 +50,8 @@ import { StartupTiming } from "./startupTiming";
 import { defenderExclusionCommand, isSlowWindowsStartup, pluginScanFolders } from "./startupSlowness";
 import { SendTiming } from "./sendTiming";
 import { locateAppServer } from "./serverPath";
-import { materializeGitDiff, type StructuredPatch } from "./conversation";
+import { materializeGitDiff, type FileRewindPreview, type StructuredPatch } from "./conversation";
+import { planFileRewind } from "./fileRewind";
 import { DiffDocuments } from "./diffDocuments";
 import { sameWorkspacePath, preferredWorkspacePath } from "./workspacePath";
 import { normalizeNewSessionDefaults, type NewSessionDefaults, type SessionModelChoice } from "./newSessionDefaults";
@@ -1565,6 +1566,23 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           }
         }
         break;
+      case "rewindFile":
+        if (this.client && msg.sessionId && msg.sessionId === this.client.currentSessionId &&
+            msg.rowId != null && msg.entityId && msg.path && msg.turnId) {
+          const client = this.client;
+          const sessionId = msg.sessionId;
+          const isCurrent = this.viewScope();
+          try {
+            await this.rewindFile(client, { rowId: msg.rowId, entityId: msg.entityId }, msg.path);
+            if (!isCurrent() || client !== this.client || client.currentSessionId !== sessionId) break;
+            this.post({ type: "file_reverted", sessionId, turnId: msg.turnId, path: msg.path });
+          } catch (e) {
+            if (!isCurrent()) break;
+            logWarn("rewindFile failed", e);
+            this.post({ type: "toast", text: userFacingError(e) });
+          }
+        }
+        break;
       case "openGitDiff":
         if (msg.path && msg.patches) {
           await this.openGitDiff(msg.path, msg.patches, !!msg.reverted);
@@ -2044,6 +2062,71 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       this.diffDocs.release(beforeUri);
       this.diffDocs.release(afterUri);
       throw error;
+    }
+  }
+
+  /** Restore one file from a turn's recorded patches; other files in the turn stay as they are. */
+  private async rewindFile(
+    client: ZCodeClient,
+    target: { rowId: number; entityId: string },
+    filePath: string
+  ): Promise<void> {
+    const resolved = resolveFileTarget(this.workspaceRoots(), filePath);
+    if (!resolved || !resolved.insideWorkspace) throw new Error(t("无法撤销工作区外的文件改动。"));
+    const pathsEqual = (candidatePath: string) => {
+      const candidate = resolveFileTarget(this.workspaceRoots(), candidatePath);
+      return !!candidate && sameWorkspacePath(candidate.absolute, resolved.absolute);
+    };
+    const file = (await client.conversationFileChanges(target)).find(candidate => pathsEqual(candidate.path));
+    if (!file) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+    if (file.discontinuous) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+    const dirty = (vscode.workspace.textDocuments ?? []).some(document =>
+      document.uri.scheme === "file" && document.isDirty && sameWorkspacePath(document.uri.fsPath, resolved.absolute));
+    if (dirty) throw new Error(t("文件在编辑器中有未保存修改，请先处理后再单文件撤销。"));
+    let preview: FileRewindPreview | null = null;
+    try {
+      preview = await client.conversationFileRewindPreview(target);
+    } catch (e) {
+      logWarn("file rewind preview failed", e);
+    }
+    let action: "restore" | "delete" | undefined;
+    if (preview) {
+      const safe = preview.safeFiles.find(entry => pathsEqual(entry.path));
+      if (safe) action = safe.action;
+      else if (preview.ignoredFiles.some(entry => pathsEqual(entry.path))) {
+        throw new Error(t("该文件由终端命令修改，无法单文件撤销。"));
+      } else {
+        const unsafe = preview.unsafeFiles.find(entry => pathsEqual(entry.path));
+        throw new Error(t(unsafe?.reason === "external_modified"
+          ? "文件已被其他操作修改，无法单文件撤销。"
+          : "无法恢复该文件的改动，请使用整轮撤销。"));
+      }
+    }
+    let current: string | null = null;
+    try {
+      const buffer = await fs.promises.readFile(resolved.absolute);
+      if (buffer.includes(0)) throw new Error("binary");
+      current = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+    }
+    if (!action) {
+      // Older desktop runtimes have no fileRewindPreview: infer a created file from its all-additions patch.
+      action = current !== null && file.patches.length > 0 &&
+        file.patches.every(hunk => hunk.oldStart === 0 && hunk.oldLines === 0) ? "delete" : "restore";
+    }
+    if (action === "restore" && !file.patches.length) throw new Error(t("无法恢复该文件的改动，请使用整轮撤销。"));
+    const plan = planFileRewind(action, current, file.patches);
+    if (plan.action === "error") {
+      throw new Error(t(plan.reason === "stale"
+        ? "文件已被其他操作修改，无法单文件撤销。"
+        : "无法恢复该文件的改动，请使用整轮撤销。"));
+    }
+    if (plan.action === "delete") {
+      await fs.promises.rm(resolved.absolute, { force: true });
+    } else {
+      await fs.promises.mkdir(path.dirname(resolved.absolute), { recursive: true });
+      await fs.promises.writeFile(resolved.absolute, plan.content, "utf8");
     }
   }
 
