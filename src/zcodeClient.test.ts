@@ -3049,6 +3049,38 @@ test("submitting /goal uses the desktop goal command instead of a normal prompt"
 });
 
 
+test("submitting /compact uses the manual compaction RPC instead of a normal prompt", async () => {
+  const { client, state } = fixture();
+  state.sendRequest = async (method) => {
+    state.handleConversationFrame({ topic: "conversation/A", subscriptionId: "compact-v4", fromSeq: 0, toSeq: 1, payload: { kind: "snapshot", snapshot: { logEpoch: "compact-v4", seq: 1, rows: { window: [] } } } });
+    return { ack: { subscriptionId: "compact-v4" } };
+  };
+  try {
+    await state.subscribeConversation();
+    state.liveModelReady = true;
+    const calls: Array<{ method: string; params: unknown }> = [];
+    state.sendRequest = async (method, params) => {
+      calls.push({ method, params });
+      if (method === "session/compact") {
+        return { response: "", snapshot: {}, compact: { state: "accepted" } };
+      }
+      return { status: "accepted" };
+    };
+    await client.sendMessage("/compact 保留关键决策", [], "compact-1");
+    await client.insertQueuedMessage("/compress settle remaining tasks", { commandId: "compact-2" });
+    assert.deepEqual(calls, [
+      { method: "session/compact", params: { sessionId: "A", inputId: "compact-1", instructions: "保留关键决策" } },
+      { method: "session/compact", params: { sessionId: "A", inputId: "compact-2", instructions: "settle remaining tasks" } },
+    ]);
+    await assert.rejects(
+      client.sendMessage("/compact", [{ attachmentId: "image" } as never], "compact-3"),
+      /压缩指令不支持图片附件/
+    );
+    state.sendRequest = async () => { throw new Error("ZCode error -32010: Cannot compact while a prompt is running"); };
+    await assert.rejects(client.sendMessage("/compact"), /当前正在生成回复/);
+  } finally { client.dispose(); }
+});
+
 test("new sessions do not inherit plan or full-access controls, while switching back preserves session state", async () => {
   const {client,state} = fixture();
   state.sendRequest = async method => method === "session/list" ? {sessions:[]} : method === "session/create" ? { session: { sessionId: "NEW" } } : {};

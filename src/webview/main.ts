@@ -5464,7 +5464,7 @@ function ensureReplyFooter(anchor: HTMLElement, at?: number): void {
 }
 
 function isCompactCommand(text: string): boolean {
-  return /^\/compact(?:\s|$)/i.test(text.trim());
+  return /^\/(?:compact|compress)(?:\s|$)/i.test(text.trim());
 }
 
 function ensureMessageMeta(el: HTMLElement, options: { copy?: boolean } = {}): void {
@@ -7338,10 +7338,23 @@ function sendMessage(immediate = false): void {
   if (holdStreams || !sessionConnected) return;
   mentions.close();
   inputHistory = undefined;
-  const body = input.value.trim();
-  const planShortcut = draftPlanEnabled;
+  const rawBody = input.value.trim();
+  const typedPlan = !activeCommand && !draftPlanEnabled ? /^\/plan(?:\s+([\s\S]*))?$/i.exec(rawBody) : null;
+  const body = typedPlan ? (typedPlan[1] ?? "").trim() : rawBody;
+  const planShortcut = draftPlanEnabled || !!typedPlan;
   if (activeCommand && (selectedSkills.length || selectedAgents.length)) {
     showToast(t("命令暂不支持技能或子智能体引用，请先移除后重试。"));
+    return;
+  }
+  const commandHasReferences = activeChips().length || explicitSessionRefs.length || selectedSkills.length || selectedAgents.length;
+  const compactCommand = activeCommand?.toLowerCase() === "compact" || /^\/(?:compact|compress)(?:\s|$)/i.test(body);
+  if (compactCommand && commandHasReferences) {
+    showToast(t("压缩指令不支持文件或会话引用，请先移除后重试。"));
+    return;
+  }
+  const goalCommand = activeCommand?.toLowerCase() === "goal" || /^\/(?:goal|target)(?:\s|$)/i.test(body);
+  if (goalCommand && commandHasReferences) {
+    showToast(t("目标指令不支持文件或会话引用，请先移除后重试。"));
     return;
   }
   const prompt = activeCommand ? `/${activeCommand} ${body}`.trim() + (body ? "" : " ") : body;
