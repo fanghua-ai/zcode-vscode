@@ -17,6 +17,8 @@ interface Internals {
   sessionGeneration: number;
   lastControls: SessionControls;
   lastContext: { used: number; max: number } | null;
+  lastCacheHitRate: number | undefined;
+  emitContextUsage: (source: unknown) => void;
   sessionModel: { providerId: string; modelId: string } | null;
   lastQuota: Array<Record<string, unknown>>;
   lastQuotaProviderId: string | undefined;
@@ -3917,4 +3919,44 @@ test("a second dispose does not cancel the pending SIGKILL", t => {
   assert.deepEqual(signals, ["SIGTERM"]);
   t.mock.timers.tick(2000);
   assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+});
+
+test("context_usage carries cumulative cacheHitRate from snapshot or patch and ignores subagents", () => {
+  const { client, events, state } = fixture();
+
+  state.emitContextUsage({
+    usage: { contextWindow: { usedTokens: 1000, maxTokens: 10000, cache: { hitRate: 0.985 } } },
+  });
+  const fromPatch = events.filter(event => event.type === "context_usage").at(-1)?.data as Record<string, unknown>;
+  assert.equal(fromPatch.cacheHitRate, 0.985);
+
+  state.emitContextUsage({
+    runtime: { contextUsage: { used: 2000, size: 10000, cache: { hitRate: 0.75 } } },
+  });
+  const fromSnapshot = events.filter(event => event.type === "context_usage").at(-1)?.data as Record<string, unknown>;
+  assert.equal(fromSnapshot.cacheHitRate, 0.75);
+
+  // Subagent usage must not overwrite the session-level main-turn cache hit rate.
+  state.emitContextUsage({
+    querySource: "subagent",
+    usage: { contextWindow: { usedTokens: 500, maxTokens: 10000, cache: { hitRate: 0.1 } } },
+  });
+  const afterSubagent = events.filter(event => event.type === "context_usage").at(-1)?.data as Record<string, unknown>;
+  assert.equal(afterSubagent.cacheHitRate, 0.75);
+
+  // A source with hitRate: null keeps the previous value, and a fresh session omits the key when null.
+  state.emitContextUsage({
+    usage: { contextWindow: { usedTokens: 2500, maxTokens: 10000, cache: { hitRate: null } } },
+  });
+  const afterNullKeep = events.filter(event => event.type === "context_usage").at(-1)?.data as Record<string, unknown>;
+  assert.equal(afterNullKeep.cacheHitRate, 0.75);
+
+  state.lastCacheHitRate = undefined;
+  state.emitContextUsage({
+    usage: { contextWindow: { usedTokens: 2500, maxTokens: 10000, cache: { hitRate: null } } },
+  });
+  const afterNullFresh = events.filter(event => event.type === "context_usage").at(-1)?.data as Record<string, unknown>;
+  assert.equal("cacheHitRate" in afterNullFresh, false);
+
+  client.dispose();
 });

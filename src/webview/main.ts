@@ -1,4 +1,5 @@
 import { conversationActivityControls } from "./conversationActivity";
+import { formatCacheHitRate } from "../cacheHitRate";
 import { cacheDraftPreview, forgetDraftPreview, cacheImageThumbnail } from "../draftImagePreview";
 import { errorGuidance, type RecoveryStage, type ErrorGuidance } from "../errorGuidance";
 import { lucideIcon } from "../lucideIcons";
@@ -287,6 +288,17 @@ const modelChip = document.getElementById("model-chip") as HTMLButtonElement;
 function modelInitialsOnlyEnabled(): boolean {
   return document.documentElement.dataset.modelInitialsOnly === "true";
 }
+
+type TurnSpeedInfo = {
+  tps: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  requests: number;
+  avgTtftMs: number;
+  genMs: number;
+};
+let showTurnSpeed = document.documentElement.dataset.showTurnSpeed !== "false";
+let turnSpeeds: Record<string, TurnSpeedInfo> = {};
 function refreshModelChipLabel(): void {
   if (!displayedModelId) {
     modelChip.textContent = t("Select model");
@@ -1277,6 +1289,7 @@ let currentUsage: Parameters<typeof setUsageMeter>[0] | undefined;
 function setUsageMeter(msg: {
   used?: number;
   max?: number;
+  cacheHitRate?: number;
   quota?: UsageQuotaLine[];
 }): void {
   currentUsage = msg;
@@ -1457,10 +1470,14 @@ function renderUsagePanel(): void {
     0: msg.used!.toLocaleString(getUiLanguage()), 1: msg.max!.toLocaleString(getUiLanguage()),
     2: Math.max(0, msg.max! - msg.used!).toLocaleString(getUiLanguage())
   }) : "";
-  const contextHover = hasContext ? tipLines([
-    `${t("上下文")}  ${t("已用 {0}%", { 0: formatPercent(percent) })}`,
-    contextDetail,
-  ]) : "";
+  const cacheHitRateText = formatCacheHitRate(msg.cacheHitRate, getUiLanguage());
+  const contextHover = tipLines([
+    ...(hasContext ? [
+      `${t("上下文")}  ${t("已用 {0}%", { 0: formatPercent(percent) })}`,
+      contextDetail,
+    ] : []),
+    ...(cacheHitRateText ? [`${t("平均缓存命中率")}  ${cacheHitRateText}`] : []),
+  ]);
   const quotaDetails = new Map<UsageQuotaLine, string>();
   for (const row of quota) {
     const hasPercent = typeof row.remainingPercent === "number" && Number.isFinite(row.remainingPercent);
@@ -5574,6 +5591,46 @@ function syncMathFontHint(): void {
   hint.setAttribute("aria-busy", hint.disabled ? "true" : "false");
 }
 
+/** A reply continued after a background task stays with the question that started it, so walk back past that boundary. */
+function replyTurnId(meta: HTMLElement): string | undefined {
+  let node = meta.previousElementSibling;
+  while (node instanceof HTMLElement) {
+    if (node.classList.contains("message") && node.classList.contains("user")) {
+      return node.dataset.taskId || undefined;
+    }
+    node = node.previousElementSibling;
+  }
+  return undefined;
+}
+
+function updateFooterTurnSpeed(meta: HTMLElement): void {
+  let el = meta.querySelector<HTMLElement>(":scope > .msg-tps");
+  const turnId = replyTurnId(meta);
+  const stats = showTurnSpeed && turnId ? turnSpeeds[turnId] : undefined;
+  if (!stats || !Number.isFinite(stats.tps) || stats.tps <= 0 || !(stats.genMs > 0)) {
+    el?.remove();
+    return;
+  }
+  if (!el) {
+    el = document.createElement("span");
+    el.className = "msg-tps";
+    meta.append(el);
+  }
+  const tps = stats.tps.toFixed(1);
+  const genSec = (stats.genMs / 1000).toFixed(1);
+  const ttftSec = (stats.avgTtftMs / 1000).toFixed(1);
+  el.textContent = `⚡ ${tps} tok/s`;
+  el.title = t("本回合生成速度：输出 {0} token / 生成 {1} 秒 = {2} tok/s（{3} 次模型请求，平均首 token 延迟 {4} 秒；不含工具执行与首 token 等待）", {
+    0: stats.outputTokens, 1: genSec, 2: tps, 3: stats.requests, 4: ttftSec,
+  });
+}
+
+function syncTurnSpeedFooters(): void {
+  for (const meta of messagesEl.querySelectorAll<HTMLElement>(":scope > .msg-meta.reply-meta")) {
+    updateFooterTurnSpeed(meta);
+  }
+}
+
 function ensureReplyFooter(anchor: HTMLElement, at?: number): void {
   const stamp = turnStartedAt(anchor) ?? (at && at > 0 ? at : undefined);
   let meta = replyFooterNear(anchor);
@@ -5605,6 +5662,7 @@ function ensureReplyFooter(anchor: HTMLElement, at?: number): void {
   }
   meta.hidden = false;
   paintMessageTime(meta, Number(meta.dataset.sentAt));
+  updateFooterTurnSpeed(meta);
 }
 
 function isCompactCommand(text: string): boolean {
@@ -8700,6 +8758,10 @@ modelInitialsOnlyInput?.addEventListener("change", () => {
   refreshModelChipLabel();
   post({ type: "setModelInitialsOnly", enabled: modelInitialsOnlyInput.checked });
 });
+const showTurnSpeedInput = document.getElementById("show-turn-speed") as HTMLInputElement | null;
+showTurnSpeedInput?.addEventListener("change", () => {
+  post({ type: "setShowTurnSpeed", enabled: showTurnSpeedInput.checked });
+});
 function applyComposerChrome(chrome: {
   frostedGlass?: boolean;
   showQuestionJump?: boolean;
@@ -8978,7 +9040,7 @@ window.addEventListener("message", (event) => {
   }
   switch (msg.type) {
     case "session_ready":
-      if (msg.sessionId !== currentSessionId) { slashSkills = []; slashAgents = []; }
+      if (msg.sessionId !== currentSessionId) { slashSkills = []; slashAgents = []; turnSpeeds = {}; }
       workspaceRequired = false;
       lastSetup = null;
       hideSetup();
@@ -9157,6 +9219,8 @@ window.addEventListener("message", (event) => {
       if (msg.sessionId && msg.sessionId !== currentSessionId) break;
       if (typeof msg.viewGen === "number" && msg.viewGen !== viewGen) break;
       confirmSubmittedSends(currentSessionId, msg.items ?? []);
+      // Incremental history posts carry no turn ids of their own; merge instead of wiping.
+      if (msg.turnSpeeds && typeof msg.turnSpeeds === "object") turnSpeeds = { ...turnSpeeds, ...msg.turnSpeeds };
       holdStreams = false;
       if (Array.isArray(msg.queue)) currentQueue = msg.queue;
       if (msg.activity) activityControls.update(msg.activity);
@@ -9201,6 +9265,7 @@ window.addEventListener("message", (event) => {
         if (wasEmpty && hasHistory) {
           showToast(t("会话已恢复"));
         }
+        syncTurnSpeedFooters();
       }
       break;
     case "history_load_failed":
@@ -9473,6 +9538,20 @@ window.addEventListener("message", (event) => {
       document.documentElement.dataset.modelInitialsOnly = String(msg.enabled);
       if (modelInitialsOnlyInput) modelInitialsOnlyInput.checked = msg.enabled;
       refreshModelChipLabel();
+      break;
+    case "show_turn_speed":
+      if (typeof msg.enabled !== "boolean") break;
+      showTurnSpeed = msg.enabled;
+      document.documentElement.dataset.showTurnSpeed = String(msg.enabled);
+      if (showTurnSpeedInput) showTurnSpeedInput.checked = msg.enabled;
+      syncTurnSpeedFooters();
+      break;
+    case "turn_speeds":
+      if (msg.sessionId && msg.sessionId !== currentSessionId) break;
+      if (msg.speeds && typeof msg.speeds === "object") {
+        turnSpeeds = { ...turnSpeeds, ...msg.speeds };
+        syncTurnSpeedFooters();
+      }
       break;
     case "openSettings":
       closeOverlay({ restoreTrigger: false });

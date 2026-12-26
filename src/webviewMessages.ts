@@ -28,7 +28,7 @@ export const KNOWN_WEBVIEW_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   "pickAttachments", "previewImage", "queueDelete", "queueEdit", "queueReorder", "queueSendNow",
   "ready", "refreshReferenceCatalog", "renameSession", "responsePainted", "retry", "retryLast", "rewindFile", "rewindFiles",
   "searchWorkspaceFiles", "selectModel", "send", "setChrome", "setDesktopPlugins", "setLanguage", "setMode", "setModelInitialsOnly",
-  "setNewSessionDefaults", "setThoughtLevel", "showLog", "stop", "stopBackgroundActivity", "switchSession",
+  "setNewSessionDefaults", "setShowTurnSpeed", "setThoughtLevel", "showLog", "stop", "stopBackgroundActivity", "switchSession",
   "thumbnailImage", "unarchiveSession", "uploadImage", "userInputAnswer",
 ]);
 

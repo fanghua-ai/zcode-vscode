@@ -100,6 +100,32 @@ test("a moved task keeps its assigned project even when it is deleted", t => {
   assert.equal(f.db.prepare("SELECT deleted FROM projects WHERE project_id='assigned'").get().deleted, 1);
 });
 
+test("a task assigned to a deleted project for this workspace gets a visible project", t => {
+  const f = fixture(t);
+  f.project("deleted", ["/work/repo"]);
+  f.db.exec(`UPDATE projects SET deleted=1 WHERE project_id='deleted';
+    INSERT INTO tasks(workspace_key,workspace_path,task_id,host_id,root_path,project_id)
+    VALUES('/work/repo','/work/repo','s1','local','/work/repo','deleted')`);
+  assert.equal(f.save(), true);
+  const projectId = f.row().project_id as string;
+  assert.notEqual(projectId, "deleted");
+  assert.equal(f.db.prepare("SELECT deleted FROM projects WHERE project_id=?").get(projectId).deleted, 0);
+  assert.equal(f.db.prepare("SELECT root_path FROM project_roots WHERE project_id=?").get(projectId).root_path, "/work/repo");
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM tasks WHERE provider='glm' AND host_id='local' AND project_id=? AND deleted=0 AND coalesce(cli_deleted,0)=0 AND cli_created_at IS NOT NULL").get(projectId).n, 1);
+});
+
+test("a deleted same-workspace assignment reuses a live project for the same root", t => {
+  const f = fixture(t);
+  f.project("deleted", ["/work/repo"]);
+  f.project("live", ["/work/repo"]);
+  f.db.exec(`UPDATE projects SET deleted=1 WHERE project_id='deleted';
+    INSERT INTO tasks(workspace_key,workspace_path,task_id,host_id,root_path,project_id)
+    VALUES('/work/repo','/work/repo','s1','local','/work/repo','deleted')`);
+  assert.equal(f.save(), true);
+  assert.equal(f.row().project_id, "live");
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM projects").get().n, 2);
+});
+
 test("new roots do not reuse deleted projects, remote projects, or parent-directory projects", t => {
   const f = fixture(t);
   f.project("deleted", ["/work/repo"]);
