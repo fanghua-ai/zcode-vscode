@@ -258,6 +258,7 @@ export const messages: Record<string, string> = {
 
   "展开额度与上下文": "Show quota and context",
   "收起额度与上下文": "Hide quota and context",
+  "模型：{0}": "Model: {0}",
   "额度与上下文": "Quota and context",
   "上下文窗口": "Context window",
   "平均缓存命中率": "Average cache hit rate",

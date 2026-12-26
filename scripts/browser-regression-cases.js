@@ -3945,11 +3945,11 @@ await test('reply selections survive VS Code clipboard command focus recovery',(
   emit({type:'models',current:{providerId:'p',modelId:'deepseek-v4.1-flash'},models:[{providerId:'p',modelId:'deepseek-v4.1-flash',label:'deepseek-v4.1-flash',providerName:'P',hasKey:true}]});
   emit({type:'model_initials_only',enabled:true});
   const chip=document.getElementById('model-chip');
-  check(chip.textContent==='D','zh-CN initials label mismatch: '+chip.textContent);
+  check(chip.textContent==='模型：D','zh-CN initials label mismatch: '+chip.textContent);
   const chipStyle=getComputedStyle(chip);
   check(chipStyle.paddingLeft===chipStyle.paddingRight,'model chip padding is asymmetric: '+chipStyle.paddingLeft+' vs '+chipStyle.paddingRight);
   emit({type:'ui_language',language:'en',setting:'en'});
-  check(chip.textContent==='D','en initials label changed unexpectedly: '+chip.textContent);
+  check(chip.textContent==='Model: D','en initials label changed unexpectedly: '+chip.textContent);
   emit({type:'model_initials_only',enabled:false});
   emit({type:'composer_chrome',chrome:{foldSessionControls:true}});
   const foldedStyle=getComputedStyle(chip);

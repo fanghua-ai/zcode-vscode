@@ -303,7 +303,9 @@ function refreshModelChipLabel(): void {
     modelChip.textContent = t("Select model");
     return;
   }
-  modelChip.textContent = modelChipLabel(displayedModelId, modelInitialsOnlyEnabled());
+  const initialsOnly = modelInitialsOnlyEnabled();
+  const label = modelChipLabel(displayedModelId, initialsOnly);
+  modelChip.textContent = initialsOnly ? t("模型：{0}", { 0: label }) : label;
 }
 const modeChip = document.getElementById("mode-chip")!;
 const thoughtChip = document.getElementById("thought-chip")!;
