@@ -78,3 +78,21 @@ test("diagnostic copy settings explain redaction and review in all localized cat
     assert.ok(order.every((position, index) => position >= 0 && (index === 0 || position > order[index - 1])));
   }
 });
+
+test("average cache hit rate label is localized in English and Traditional Chinese", () => {
+  assert.equal(translate("平均缓存命中率", "en"), "Average cache hit rate");
+  assert.equal(translate("平均缓存命中率", "zh-TW"), "平均快取命中率");
+});
+
+test("reply speed tooltip translates with matching placeholders", () => {
+  const key = "本回合生成速度：输出 {0} token / 生成 {1} 秒 = {2} tok/s（{3} 次模型请求，平均首 token 延迟 {4} 秒；不含工具执行与首 token 等待）";
+  const values = { 0: 4139, 1: "19.3", 2: "214.5", 3: 5, 4: "3.5" };
+  assert.equal(
+    translate(key, "en", values),
+    "Reply generation speed: 4139 output tokens / 19.3 s generating = 214.5 tok/s (5 model requests, average time to first token 3.5 s; excludes tool execution and waiting for the first token)",
+  );
+  assert.equal(
+    translate(key, "zh-TW", values),
+    "本回合生成速度：輸出 4139 token / 生成 19.3 秒 = 214.5 tok/s（5 次模型請求，平均首 token 延遲 3.5 秒；不含工具執行與首 token 等待）",
+  );
+});

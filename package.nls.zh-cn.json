@@ -73,6 +73,7 @@
   "config.formulaFonts.off": "使用系统字体，不再询问",
   "config.allowedDesktopPlugins.description": "允许在扩展中启用的插件，仍遵循桌面端原有开关。修改会重启当前会话。浏览器和电脑控制共用 JavaScript REPL。",
   "config.modelInitialsOnly.description": "选择模型后，输入框底部工具栏只显示模型名的大写首字母（例如 `deepseek-v4.1-flash` 显示为 `D`）。模型下拉列表仍显示完整名称。",
+  "config.showTurnSpeed.description": "在每条已完成助手回复底部的时间戳旁显示本回合的 token 生成速度（token/s）。数据来自本地模型使用记录，不含工具执行时间与首 token 等待时间。",
   "command.sendSelection.title": "ZCode: 把选区加入对话",
   "command.sendCurrentFile.title": "ZCode: 把当前文件加入对话"
 }

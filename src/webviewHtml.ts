@@ -32,7 +32,8 @@ export function getWebviewHtml(
   language: { locale: UiLanguage; setting: LanguageSetting; vscodeLanguage: string } = { locale: "zh-CN", setting: "auto", vscodeLanguage: "zh-CN" },
   chrome: ComposerChrome = defaultChrome,
   desktopPluginsEnabled: readonly string[] = [],
-  modelInitialsOnly = false
+  modelInitialsOnly = false,
+  showTurnSpeed = true
 ): string {
   const t = (text: string) => translate(text, language.locale);
   const scriptUri = webview.asWebviewUri(
@@ -48,7 +49,7 @@ export function getWebviewHtml(
   ].join("; ");
 
   return `<!DOCTYPE html>
-<html lang="${language.locale}" data-ui-language="${language.locale}" data-language-setting="${language.setting}" data-show-question-jump="${chrome.showQuestionJump}" data-show-usage-chevron="${chrome.showUsageChevron}" data-show-context-ring="${chrome.showContextRing}" data-show-five-hour-ring="${chrome.showFiveHourRing}" data-show-connection-status="${chrome.showConnectionStatus}" data-session-controls-icons="${chrome.sessionControlsIcons}" data-fold-session-controls="${chrome.foldSessionControls}" data-frosted-glass="${chrome.frostedGlass}" data-model-initials-only="${modelInitialsOnly}">
+<html lang="${language.locale}" data-ui-language="${language.locale}" data-language-setting="${language.setting}" data-show-question-jump="${chrome.showQuestionJump}" data-show-usage-chevron="${chrome.showUsageChevron}" data-show-context-ring="${chrome.showContextRing}" data-show-five-hour-ring="${chrome.showFiveHourRing}" data-show-connection-status="${chrome.showConnectionStatus}" data-session-controls-icons="${chrome.sessionControlsIcons}" data-fold-session-controls="${chrome.foldSessionControls}" data-frosted-glass="${chrome.frostedGlass}" data-model-initials-only="${modelInitialsOnly}" data-show-turn-speed="${showTurnSpeed}">
 <head>
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
@@ -420,6 +421,12 @@ export function getWebviewHtml(
     background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
   }
   .msg-time { font-variant-numeric: tabular-nums; }
+  .msg-tps {
+    font-variant-numeric: tabular-nums;
+    color: inherit;
+    opacity: 0.85;
+  }
+  .msg-tps[hidden] { display: none; }
   .math-font-hint {
     border: 0; padding: 0; background: transparent; color: inherit;
     font: inherit; cursor: pointer;
@@ -2205,6 +2212,7 @@ export function getWebviewHtml(
         <div class="settings-help">${t("允许后仍遵循桌面端原有开关。修改会重启当前会话；浏览器和电脑控制共用 JavaScript REPL。")}</div></div>
         <div class="settings-section">${t("界面")}</div>
         <label class="settings-switch"><span>${t("毛玻璃效果")}</span><span class="switch"><input type="checkbox" id="frosted-glass" data-chrome="frostedGlass"${chrome.frostedGlass ? " checked" : ""}><i></i></span></label>
+        <label class="settings-switch"><span>${t("显示回复生成速度")}</span><span class="switch"><input type="checkbox" id="show-turn-speed"${showTurnSpeed ? " checked" : ""}><i></i></span></label>
         <div class="settings-item">
           <label id="language-label" for="ui-language">${t("界面语言")}</label>
           <select id="ui-language" aria-labelledby="language-label">
