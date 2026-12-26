@@ -3,7 +3,7 @@ import test, { type TestContext } from "node:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { queryTurnSpeeds, TurnSpeedReader, type TurnSpeedStats } from "./turnSpeed";
+import { queryTurnSpeeds, queryTurnSpeedsWithRoots, TurnSpeedReader, type TurnSpeedStats } from "./turnSpeed";
 
 interface Database {
   exec(sql: string): void;
@@ -252,4 +252,37 @@ test("a 2,000-message session resolves every reply quickly", t => {
   assert.deepEqual(speeds.msg_q0, { tps: 100, outputTokens: 1200, reasoningTokens: 0, requests: 6, avgTtftMs: 1000, genMs: 12000 });
   assert.deepEqual(speeds.msg_q1, { tps: 100, outputTokens: 800, reasoningTokens: 0, requests: 4, avgTtftMs: 1000, genMs: 8000 });
   assert.deepEqual(single.msg_q998, speeds.msg_q998);
+});
+
+test("older databases without model_usage return empty without error", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-turn-speed-old-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "db.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT)");
+  db.close();
+  assert.deepEqual(queryTurnSpeeds(dbPath, SESSION, ["turn_1"]), {});
+  assert.deepEqual(queryTurnSpeedsWithRoots(dbPath, SESSION, ["turn_1"]), { speeds: {}, roots: {} });
+});
+
+test("queryTurnSpeedsWithRoots maps continuations and questions to their root and caches cleanly", t => {
+  const dbPath = fixture(t, [
+    row("q1", "turn_root", { parent_user_message_id: "msg_q", output_tokens: 400, started_at: 0, first_token_at: 100, completed_at: 2100, duration_ms: 2100, time_to_first_token_ms: 100 }),
+    row("q2", "turn_cont", { parent_user_message_id: "msg_bg", output_tokens: 200, started_at: 3000, first_token_at: 3100, completed_at: 4100, duration_ms: 1100, time_to_first_token_ms: 100 }),
+  ], {
+    msg_q: { origin: "realUser", turnId: "turn_root" },
+    msg_bg: { origin: "backgroundResult", turnId: "turn_root" },
+  });
+  const res = queryTurnSpeedsWithRoots(dbPath, SESSION, ["turn_cont"]);
+  assert.equal(res.speeds.turn_root?.outputTokens, 600);
+  assert.equal(res.speeds.msg_q?.outputTokens, 600);
+  assert.equal(res.roots.turn_cont, "turn_root");
+  assert.equal(res.roots.msg_q, "turn_root");
+
+  const reader = new TurnSpeedReader(dbPath);
+  const first = reader.readWithRoots(SESSION, ["msg_q", "turn_cont"]);
+  assert.equal(first.roots.turn_cont, "turn_root");
+  const cached = reader.readWithRoots(SESSION, ["turn_cont"]);
+  assert.equal(cached.roots.turn_cont, "turn_root");
+  assert.equal(cached.speeds.turn_root?.outputTokens, 600);
 });

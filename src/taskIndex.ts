@@ -26,10 +26,13 @@ export interface DesktopTask {
 /** One database was saved; repeating the same operation completes synchronization. */
 export class SessionSyncError extends LocalizedError {}
 
-interface SqliteApi {
-  exec(sql: string): void;
+export interface SqliteReadApi {
   all(sql: string, values?: unknown[]): unknown[];
   get(sql: string, values?: unknown[]): unknown | null;
+}
+
+interface SqliteApi extends SqliteReadApi {
+  exec(sql: string): void;
   run(sql: string, values?: unknown[]): unknown;
   close(): void;
 }
@@ -524,6 +527,11 @@ function openSqlite(dbPath: string, writable = false): SqliteApi {
       throw snapErr;
     }
   }
+}
+
+/** Open a local SQLite database read-only with busy timeout and WAL snapshot fallback. */
+export function withReadOnlySqlite<T>(dbPath: string, fn: (db: SqliteReadApi) => T): T {
+  return withDb(dbPath, fn, false);
 }
 
 function withWritableDb<T>(dbPath: string, fn: (db: SqliteApi) => T): T {

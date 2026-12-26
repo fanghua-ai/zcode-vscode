@@ -422,11 +422,14 @@ export function getWebviewHtml(
   }
   .msg-time { font-variant-numeric: tabular-nums; }
   .msg-tps {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
     font-variant-numeric: tabular-nums;
     color: inherit;
     opacity: 0.85;
   }
-  .msg-tps[hidden] { display: none; }
+  .msg-tps-icon { flex: none; display: block; }
   .math-font-hint {
     border: 0; padding: 0; background: transparent; color: inherit;
     font: inherit; cursor: pointer;
@@ -2212,7 +2215,6 @@ export function getWebviewHtml(
         <div class="settings-help">${t("允许后仍遵循桌面端原有开关。修改会重启当前会话；浏览器和电脑控制共用 JavaScript REPL。")}</div></div>
         <div class="settings-section">${t("界面")}</div>
         <label class="settings-switch"><span>${t("毛玻璃效果")}</span><span class="switch"><input type="checkbox" id="frosted-glass" data-chrome="frostedGlass"${chrome.frostedGlass ? " checked" : ""}><i></i></span></label>
-        <label class="settings-switch"><span>${t("显示回复生成速度")}</span><span class="switch"><input type="checkbox" id="show-turn-speed"${showTurnSpeed ? " checked" : ""}><i></i></span></label>
         <div class="settings-item">
           <label id="language-label" for="ui-language">${t("界面语言")}</label>
           <select id="ui-language" aria-labelledby="language-label">
@@ -2226,8 +2228,9 @@ export function getWebviewHtml(
         <div class="settings-help" id="diagnostics-export-help">${t("复制或导出诊断信息时会自动脱敏；完成后请自行再检查一遍。")}</div>
         <button type="button" class="settings-action" id="copy-log" aria-describedby="log-export-help">${t("复制日志")}</button>
         <div class="settings-help" id="log-export-help">${t("复制本次窗口运行的近期日志并自动脱敏，分享前请再检查一遍。")}</div>
-        <div class="settings-section">${t("问题跳转")}</div>
+        <div class="settings-section">${t("对话")}</div>
         <label class="settings-switch"><span>${t("显示问题跳转按钮")}</span><span class="switch"><input type="checkbox" id="show-question-jump" data-chrome="showQuestionJump"${chrome.showQuestionJump ? " checked" : ""}><i></i></span></label>
+        <label class="settings-switch"><span>${t("显示回复生成速度")}</span><span class="switch"><input type="checkbox" id="show-turn-speed"${showTurnSpeed ? " checked" : ""}><i></i></span></label>
         <div class="settings-section">${t("额度")}</div>
         <label class="settings-switch"><span>${t("允许展开额度窗口")}</span><span class="switch"><input type="checkbox" id="show-usage-chevron" data-chrome="showUsageChevron"${chrome.showUsageChevron ? " checked" : ""}><i></i></span></label>
         <label class="settings-switch"><span>${t("显示上下文圆圈")}</span><span class="switch"><input type="checkbox" id="show-context-ring" data-chrome="showContextRing"${chrome.showContextRing ? " checked" : ""}><i></i></span></label>

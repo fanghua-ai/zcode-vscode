@@ -3610,18 +3610,50 @@ $\htmlStyle{position:fixed}{denied}$`;
   const footers=[...messages.querySelectorAll(':scope > .reply-meta')];
   check(footers.length===2,'expected one assistant footer per turn');
   const speed1=footers[0].querySelector(':scope > .msg-tps');
-  check(speed1?.textContent==='⚡ 214.5 tok/s','turn speed missing or wrongly formatted');
-  check(speed1.title.includes('输出 4139 token')&&speed1.title.includes('19.3 秒')&&speed1.title.includes('5 次模型请求')&&speed1.title.includes('3.5 秒')&&speed1.title.includes('不含工具执行与首 token 等待'),'turn speed tooltip missing details');
+  check(speed1?.textContent==='214.5 tok/s','turn speed missing or wrongly formatted');
+  check(!!speed1?.querySelector('svg[data-lucide="zap"]'),'turn speed missing Lucide zap icon');
+  const tipLines1=speed1.title.split('\n');
+  check(tipLines1.length===4&&tipLines1[0]==='生成速度  214.5 tok/s'&&tipLines1[1].includes('4,139')&&tipLines1[1].includes('19.3 秒')&&tipLines1[2].includes('5 次模型请求')&&tipLines1[2].includes('3.5 秒')&&tipLines1[3]==='不含工具执行与首 token 等待','turn speed tooltip missing structured lines');
   check(!footers[0].querySelector('.msg-time')?.textContent.includes('tok/s'),'turn speed leaked into time element');
   check(!footers[1].querySelector('.msg-tps'),'turn without data rendered a speed element');
   emit({type:'turn_speeds',sessionId:'tps-chat',speeds:{turn_tps_2:{...stats,tps:88.2,outputTokens:900,requests:1,genMs:10200}}});
-  check(footers[1].querySelector(':scope > .msg-tps')?.textContent==='⚡ 88.2 tok/s','real-time turn speed was not applied');
+  check(footers[1].querySelector(':scope > .msg-tps')?.textContent==='88.2 tok/s','real-time turn speed was not applied');
+  emit({type:'ui_language',language:'en',setting:'en'});
+  check(footers[0].querySelector(':scope > .msg-tps')?.title.startsWith('Generation speed  214.5 tok/s\n4,139 output tokens'),'language switch did not relocalize turn speed tooltip');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  check(footers[0].querySelector(':scope > .msg-tps')?.title.startsWith('生成速度  214.5 tok/s\n输出 4,139 tokens'),'switching back to Chinese did not relocalize turn speed tooltip');
+  emit({type:'historyOlder',sessionId:'tps-chat',viewGen:gen,more:false,items:[
+   {id:'q0',role:'user',turnId:'turn_tps_0',text:'OLDER_QUESTION'},
+   {id:'a0',role:'assistant',turnId:'turn_tps_0',text:'OLDER_ANSWER'},
+  ],turnSpeeds:{turn_tps_0:{...stats,tps:120.0,outputTokens:1200,requests:2,genMs:10000}}});
+  const afterOlder=[...messages.querySelectorAll(':scope > .reply-meta')];
+  check(afterOlder.length===3&&afterOlder[0].querySelector(':scope > .msg-tps')?.textContent==='120.0 tok/s','older history page did not render turn speed');
   emit({type:'show_turn_speed',enabled:false});
   check(!messages.querySelector('.msg-tps'),'setting off did not hide turn speeds');
   emit({type:'show_turn_speed',enabled:true});
-  check(messages.querySelectorAll('.msg-tps').length===2,'setting on did not restore turn speeds');
+  check(messages.querySelectorAll('.msg-tps').length===3,'setting on did not restore turn speeds');
   emit({type:'turn_speeds',sessionId:'other-chat',speeds:{turn_tps_1:{...stats,tps:1}}});
-  check(footers[0].querySelector('.msg-tps').textContent==='⚡ 214.5 tok/s','stale session turn speed leaked');
+  check(afterOlder[1].querySelector('.msg-tps').textContent==='214.5 tok/s','stale session turn speed leaked');
+
+  // Background continuation folds into its originating turn once (on the last visible footer)
+  // and does not steal an interleaved question's speed.
+  reset('tps-bg');
+  emit({type:'history',sessionId:'tps-bg',viewGen:gen,items:[
+   {id:'bq1',role:'user',turnId:'turn_bg_1',text:'LAUNCH_BG'},
+   {id:'ba1',role:'assistant',turnId:'turn_bg_1',text:'STARTED_BG'},
+   {id:'bq2',role:'user',turnId:'turn_bg_2',text:'INTERLEAVED_Q'},
+   {id:'ba2',role:'assistant',turnId:'turn_bg_2',text:'INTERLEAVED_A'},
+   {id:'bg_hdr',role:'assistant',turnId:'turn_bg_cont',text:'',backgroundTurnStart:true},
+   {id:'ba1_cont',role:'assistant',turnId:'turn_bg_cont',text:'BG_FINISHED'},
+  ],turnSpeeds:{
+   turn_bg_1:{...stats,tps:150.0,outputTokens:1500,requests:3,genMs:10000},
+   turn_bg_2:{...stats,tps:50.0,outputTokens:500,requests:1,genMs:10000},
+  },turnSpeedRoots:{turn_bg_cont:'turn_bg_1'}});
+  const bgFooters=[...messages.querySelectorAll(':scope > .reply-meta')];
+  check(bgFooters.length===3,'expected 3 footers for original, interleaved, and continuation');
+  check(!bgFooters[0].querySelector(':scope > .msg-tps'),'original footer duplicated combined speed after continuation');
+  check(bgFooters[1].querySelector(':scope > .msg-tps')?.textContent==='50.0 tok/s','interleaved turn lost its own speed');
+  check(bgFooters[2].querySelector(':scope > .msg-tps')?.textContent==='150.0 tok/s','background continuation did not show originating turn combined speed');
  });
  await test('queue edit rejection after switching retains its source draft without touching the new session',()=>{
   reset();const items=[{queueItemId:'owned-queue',text:'BEFORE_EDIT'}];emit({type:'queue_sync',sessionId:'A',items});

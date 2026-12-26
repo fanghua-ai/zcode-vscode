@@ -1006,6 +1006,159 @@ test("history posts carry a reply's speed once, and a snapshot carries every spe
   assert.equal("turnSpeeds" in (lastHistory() ?? {}), false, "another session's history carried the old speeds");
 });
 
+test("running turns are not cached prematurely and turn_completed retries pick up late rows", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture();
+  t.after(f.dispose);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-turn-speed-live-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "db.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE model_usage (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT, assistant_message_id TEXT, parent_user_message_id TEXT,
+    query_source TEXT NOT NULL, status TEXT NOT NULL, started_at INTEGER NOT NULL, first_token_at INTEGER, completed_at INTEGER,
+    duration_ms INTEGER, time_to_first_token_ms INTEGER, output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0, tool_call_count INTEGER NOT NULL DEFAULT 0)`);
+  db.exec(`INSERT INTO model_usage (id,session_id,turn_id,query_source,status,started_at,first_token_at,completed_at,duration_ms,time_to_first_token_ms,output_tokens) VALUES
+    ('r1','A','turn_live','main_turn','completed',0,100,1100,1100,100,200)`);
+  db.close();
+  (f.provider as unknown as { turnSpeeds: TurnSpeedReader }).turnSpeeds = new TurnSpeedReader(dbPath);
+
+  // Mid-turn transcript sync must skip running turns so partial stats never poison the cache.
+  f.state.postHistory({
+    items: [
+      { id: "q1", role: "user", text: "WORK", turnId: "turn_live" },
+      { id: "a1", role: "assistant", text: "working...", turnId: "turn_live", running: true },
+    ],
+    truncated: false,
+  }, 1, "transcript-sync");
+  const midHistory = f.posted.filter(m => m.type === "history").at(-1) as { turnSpeeds?: Record<string, unknown> };
+  assert.equal("turnSpeeds" in midHistory, false, "running turn speed should not be cached or sent mid-turn");
+
+  // Trigger turn_completed while the final request row has not yet landed.
+  const provider = f.provider as unknown as {
+    scheduleTurnSpeedLookup: (sessionId: string, turnId: string) => void;
+  };
+  provider.scheduleTurnSpeedLookup("A", "turn_live");
+  const speedPosts = () => f.posted.filter(m => m.type === "turn_speeds") as unknown as Array<{ speeds: Record<string, { outputTokens: number; requests: number }> }>;
+  assert.equal(speedPosts().length, 1);
+  assert.equal(speedPosts()[0].speeds.turn_live.outputTokens, 200);
+
+  // Final request lands before the 500ms confirmation check.
+  const db2 = new DatabaseSync(dbPath);
+  db2.exec(`INSERT INTO model_usage (id,session_id,turn_id,query_source,status,started_at,first_token_at,completed_at,duration_ms,time_to_first_token_ms,output_tokens) VALUES
+    ('r2','A','turn_live','main_turn','completed',2000,2100,3100,1100,100,400)`);
+  db2.close();
+  t.mock.timers.tick(500);
+  assert.equal(speedPosts().length, 2, "confirmation check must publish late-flushed request");
+  assert.equal(speedPosts()[1].speeds.turn_live.outputTokens, 600);
+  assert.equal(speedPosts()[1].speeds.turn_live.requests, 2);
+
+  // When nothing else changes at 1500ms, no redundant post is emitted.
+  t.mock.timers.tick(1500);
+  assert.equal(speedPosts().length, 2, "unchanged confirmation check should not repost");
+});
+
+test("loadOlder includes turnSpeeds and setShowTurnSpeed rolls back on save error", async t => {
+  const f = fixture();
+  t.after(f.dispose);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-turn-speed-older-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "db.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE model_usage (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT, assistant_message_id TEXT, parent_user_message_id TEXT,
+    query_source TEXT NOT NULL, status TEXT NOT NULL, started_at INTEGER NOT NULL, first_token_at INTEGER, completed_at INTEGER,
+    duration_ms INTEGER, time_to_first_token_ms INTEGER, output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0, tool_call_count INTEGER NOT NULL DEFAULT 0)`);
+  db.exec(`INSERT INTO model_usage (id,session_id,turn_id,query_source,status,started_at,first_token_at,completed_at,duration_ms,time_to_first_token_ms,output_tokens) VALUES
+    ('r_old','A','turn_old','main_turn','completed',0,100,1100,1100,100,300)`);
+  db.close();
+  (f.provider as unknown as { turnSpeeds: TurnSpeedReader }).turnSpeeds = new TurnSpeedReader(dbPath);
+  (f.state.client as unknown as { olderMessages: () => Promise<{ items: unknown[]; more: boolean }> }).olderMessages = async () => ({
+    items: [
+      { id: "q_old", role: "user", text: "OLD", turnId: "turn_old" },
+      { id: "a_old", role: "assistant", text: "OLD_ANS", turnId: "turn_old" },
+    ],
+    more: false,
+  });
+
+  await f.state.onWebviewMessage({ type: "loadOlder", sessionId: "A", viewGen: f.state.switchTicket, oldestId: "q_cur", requestId: "req-1" });
+  const olderPost = f.posted.find(m => m.type === "historyOlder") as { turnSpeeds?: Record<string, { outputTokens: number }> } | undefined;
+  assert.equal(olderPost?.turnSpeeds?.turn_old?.outputTokens, 300, "historyOlder must carry speeds for older turns");
+
+  // Re-enabling showTurnSpeed after loading older pages must still include older turns.
+  f.posted.length = 0;
+  f.provider.pushShowTurnSpeed();
+  const rePush = f.posted.find(m => m.type === "turn_speeds") as { speeds?: Record<string, { outputTokens: number }> } | undefined;
+  assert.equal(rePush?.speeds?.turn_old?.outputTokens, 300, "re-enabling speed should keep older loaded turns");
+
+  // Failed configuration update still pushes back the effective value via finally.
+  f.posted.length = 0;
+  const origGetConfig = workspace.getConfiguration;
+  (workspace as unknown as { getConfiguration: () => unknown }).getConfiguration = () => {
+    const cfg = origGetConfig();
+    return {
+      ...cfg,
+      update: async () => { throw new Error("disk read-only"); },
+    };
+  };
+  t.after(() => { (workspace as unknown as { getConfiguration: typeof origGetConfig }).getConfiguration = origGetConfig; });
+  await f.state.onWebviewMessage({ type: "setShowTurnSpeed", enabled: false });
+  assert.ok(f.posted.some(m => m.type === "show_turn_speed" && m.enabled === true), "failed save did not restore toggle state");
+});
+
+test("setShowTurnSpeed falls back to globalState when configuration is not yet registered and migrates later", async t => {
+  resetConfigValues();
+  t.after(resetConfigValues);
+  const store = new Map<string, unknown>();
+  const globalState = {
+    get: <T>(key: string) => store.get(key) as T | undefined,
+    update: async (key: string, value: unknown) => {
+      if (value === undefined) store.delete(key);
+      else store.set(key, value);
+    },
+  };
+  const provider = new ZCodeViewProvider({
+    extensionUri: "file:///unused",
+    extensionPath: "/unused",
+    subscriptions: [],
+    globalState,
+    workspaceState: { get: () => undefined, update: async () => {} },
+  } as unknown as vscode.ExtensionContext);
+  t.after(() => provider.dispose());
+  const posted: Array<{ type: string; [key: string]: unknown }> = [];
+  const state = provider as unknown as {
+    post: (msg: { type: string }) => void;
+    onWebviewMessage: (msg: unknown) => Promise<void>;
+  };
+  state.post = msg => posted.push(msg);
+
+  // Simulate VS Code after "Restart Extensions" where the newly added setting is unregistered.
+  const origGetConfig = workspace.getConfiguration;
+  (workspace as unknown as { getConfiguration: () => unknown }).getConfiguration = () => {
+    const cfg = origGetConfig();
+    return {
+      ...cfg,
+      update: async () => {
+        throw new Error("Unable to write to User Settings because zcode.showTurnSpeed is not a registered configuration.");
+      },
+    };
+  };
+  t.after(() => { (workspace as unknown as { getConfiguration: typeof origGetConfig }).getConfiguration = origGetConfig; });
+
+  await state.onWebviewMessage({ type: "setShowTurnSpeed", enabled: false });
+  assert.equal(store.get("pendingSetting:showTurnSpeed"), false);
+  assert.ok(posted.some(m => m.type === "show_turn_speed" && m.enabled === false), "toggle did not turn off via globalState fallback");
+
+  // Once VS Code reloads and registers the setting, pending value migrates to User Settings.
+  (workspace as unknown as { getConfiguration: typeof origGetConfig }).getConfiguration = origGetConfig;
+  setConfigInspection("showTurnSpeed", { defaultValue: true });
+  await provider.flushPendingBooleanSettings();
+  assert.equal(store.has("pendingSetting:showTurnSpeed"), false, "pending fallback was not cleared after migration");
+  assert.equal(workspace.getConfiguration().get("showTurnSpeed", true), false, "pending value was not migrated to User Settings");
+});
+
 test("question index is re-read from the database only when delivered user rows change", () => {
   const f = fixture();
   let reads = 0;

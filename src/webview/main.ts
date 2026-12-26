@@ -299,6 +299,8 @@ type TurnSpeedInfo = {
 };
 let showTurnSpeed = document.documentElement.dataset.showTurnSpeed !== "false";
 let turnSpeeds: Record<string, TurnSpeedInfo> = {};
+let turnSpeedRoots: Record<string, string> = {};
+const TURN_SPEED_ICON = lucideIcon("zap", { className: "msg-tps-icon", size: 11, strokeWidth: 2 });
 function refreshModelChipLabel(): void {
   if (!displayedModelId) {
     modelChip.textContent = t("Select model");
@@ -5520,6 +5522,7 @@ function settleReplyFooters(tailRunning = false): void {
     );
     if (anchor && hasAssistantProse) ensureReplyFooter(anchor);
   }
+  syncTurnSpeedFooters();
   // Completion may create reply footers after the history's first folding pass.
   // Reapply turn visibility so newly added copy/time controls stay inside the
   // same folded turn instead of appearing as orphan actions below the fold bar.
@@ -5591,11 +5594,19 @@ function syncMathFontHint(): void {
   hint.setAttribute("aria-busy", hint.disabled ? "true" : "false");
 }
 
-/** A reply continued after a background task stays with the question that started it, so walk back past that boundary. */
+function canonicalTurnSpeedKey(key: string | undefined): string | undefined {
+  if (!key) return undefined;
+  return turnSpeedRoots[key] ?? key;
+}
+
+/** Resolve the turn/reply id owning this footer without crossing a background reply boundary into another question. */
 function replyTurnId(meta: HTMLElement): string | undefined {
   let node = meta.previousElementSibling;
   while (node instanceof HTMLElement) {
-    if (node.classList.contains("message") && node.classList.contains("user")) {
+    if (node.classList.contains("background-reply-boundary")) {
+      return node.dataset.taskId || undefined;
+    }
+    if (node.classList.contains("message") && node.classList.contains("user") && !node.classList.contains("queued")) {
       return node.dataset.taskId || undefined;
     }
     node = node.previousElementSibling;
@@ -5603,31 +5614,64 @@ function replyTurnId(meta: HTMLElement): string | undefined {
   return undefined;
 }
 
-function updateFooterTurnSpeed(meta: HTMLElement): void {
+function turnSpeedStatsFor(rawKey: string | undefined): TurnSpeedInfo | undefined {
+  if (!rawKey) return undefined;
+  const canonical = canonicalTurnSpeedKey(rawKey);
+  return (canonical ? turnSpeeds[canonical] : undefined) ?? turnSpeeds[rawKey];
+}
+
+function updateFooterTurnSpeed(meta: HTMLElement, suppressed = false): void {
   let el = meta.querySelector<HTMLElement>(":scope > .msg-tps");
-  const turnId = replyTurnId(meta);
-  const stats = showTurnSpeed && turnId ? turnSpeeds[turnId] : undefined;
+  const rawKey = replyTurnId(meta);
+  const stats = showTurnSpeed && !suppressed ? turnSpeedStatsFor(rawKey) : undefined;
   if (!stats || !Number.isFinite(stats.tps) || stats.tps <= 0 || !(stats.genMs > 0)) {
-    el?.remove();
+    if (el) {
+      setTitled(el, "");
+      el.remove();
+    }
     return;
   }
-  if (!el) {
+  let textEl = el?.querySelector<HTMLElement>(":scope > .msg-tps-text") ?? null;
+  if (!el || !textEl) {
+    if (el) {
+      setTitled(el, "");
+      el.remove();
+    }
     el = document.createElement("span");
     el.className = "msg-tps";
-    meta.append(el);
+    el.innerHTML = `${TURN_SPEED_ICON}<span class="msg-tps-text"></span>`;
+    textEl = el.querySelector<HTMLElement>(":scope > .msg-tps-text")!;
+    const timeEl = meta.querySelector(":scope > .msg-time");
+    if (timeEl) timeEl.after(el);
+    else meta.append(el);
   }
   const tps = stats.tps.toFixed(1);
   const genSec = (stats.genMs / 1000).toFixed(1);
   const ttftSec = (stats.avgTtftMs / 1000).toFixed(1);
-  el.textContent = `⚡ ${tps} tok/s`;
-  el.title = t("本回合生成速度：输出 {0} token / 生成 {1} 秒 = {2} tok/s（{3} 次模型请求，平均首 token 延迟 {4} 秒；不含工具执行与首 token 等待）", {
-    0: stats.outputTokens, 1: genSec, 2: tps, 3: stats.requests, 4: ttftSec,
-  });
+  const outputText = stats.outputTokens.toLocaleString(getUiLanguage());
+  textEl.textContent = `${tps} tok/s`;
+  setTitled(el, tipLines([
+    `${t("生成速度")}  ${tps} tok/s`,
+    t("输出 {0} tokens · 生成 {1} 秒", { 0: outputText, 1: genSec }),
+    t("{0} 次模型请求 · 平均首 token {1} 秒", { 0: stats.requests, 1: ttftSec }),
+    t("不含工具执行与首 token 等待"),
+  ]));
 }
 
 function syncTurnSpeedFooters(): void {
-  for (const meta of messagesEl.querySelectorAll<HTMLElement>(":scope > .msg-meta.reply-meta")) {
-    updateFooterTurnSpeed(meta);
+  const metas = [...messagesEl.querySelectorAll<HTMLElement>(":scope > .msg-meta.reply-meta")];
+  // A reply continued after a background task folds all its turns into one speed figure.
+  // Show that combined figure once on the reply's last visible footer rather than duplicating it.
+  const lastVisibleByReply = new Map<string, HTMLElement>();
+  for (const meta of metas) {
+    if (meta.hidden) continue;
+    const canonical = canonicalTurnSpeedKey(replyTurnId(meta));
+    if (canonical) lastVisibleByReply.set(canonical, meta);
+  }
+  for (const meta of metas) {
+    const canonical = canonicalTurnSpeedKey(replyTurnId(meta));
+    const suppressed = !!canonical && lastVisibleByReply.get(canonical) !== meta;
+    updateFooterTurnSpeed(meta, suppressed);
   }
 }
 
@@ -6511,6 +6555,7 @@ function renderHistoryItems(items: HistoryViewItem[], activeSince = 0, carriedWo
         const boundary = document.createElement("div");
         boundary.className = "background-reply-boundary";
         boundary.hidden = true;
+        if (item.turnId) boundary.dataset.taskId = item.turnId;
         attachMessage(boundary);
         segmentQuestion = undefined;
         restartAt = 0;
@@ -8760,6 +8805,9 @@ modelInitialsOnlyInput?.addEventListener("change", () => {
 });
 const showTurnSpeedInput = document.getElementById("show-turn-speed") as HTMLInputElement | null;
 showTurnSpeedInput?.addEventListener("change", () => {
+  showTurnSpeed = showTurnSpeedInput.checked;
+  document.documentElement.dataset.showTurnSpeed = String(showTurnSpeed);
+  syncTurnSpeedFooters();
   post({ type: "setShowTurnSpeed", enabled: showTurnSpeedInput.checked });
 });
 function applyComposerChrome(chrome: {
@@ -8903,6 +8951,7 @@ function applyInterfaceLanguage(language: string, setting: LanguageSetting): voi
     time.textContent = messageClock(Number(time.dataset.sentAt));
     time.title = new Date(Number(time.dataset.sentAt)).toLocaleString(getUiLanguage(), { hour12: false });
   }
+  syncTurnSpeedFooters();
   applyControlFold();
   refreshModelChipLabel();
   renderNewSessionSettings();
@@ -9040,7 +9089,7 @@ window.addEventListener("message", (event) => {
   }
   switch (msg.type) {
     case "session_ready":
-      if (msg.sessionId !== currentSessionId) { slashSkills = []; slashAgents = []; turnSpeeds = {}; }
+      if (msg.sessionId !== currentSessionId) { slashSkills = []; slashAgents = []; turnSpeeds = {}; turnSpeedRoots = {}; }
       workspaceRequired = false;
       lastSetup = null;
       hideSetup();
@@ -9221,6 +9270,7 @@ window.addEventListener("message", (event) => {
       confirmSubmittedSends(currentSessionId, msg.items ?? []);
       // Incremental history posts carry no turn ids of their own; merge instead of wiping.
       if (msg.turnSpeeds && typeof msg.turnSpeeds === "object") turnSpeeds = { ...turnSpeeds, ...msg.turnSpeeds };
+      if (msg.turnSpeedRoots && typeof msg.turnSpeedRoots === "object") turnSpeedRoots = { ...turnSpeedRoots, ...msg.turnSpeedRoots };
       holdStreams = false;
       if (Array.isArray(msg.queue)) currentQueue = msg.queue;
       if (msg.activity) activityControls.update(msg.activity);
@@ -9276,6 +9326,8 @@ window.addEventListener("message", (event) => {
       break;
     case "historyOlder":
       if (msg.sessionId !== currentSessionId || msg.viewGen !== viewGen) break;
+      if (msg.turnSpeeds && typeof msg.turnSpeeds === "object") turnSpeeds = { ...turnSpeeds, ...msg.turnSpeeds };
+      if (msg.turnSpeedRoots && typeof msg.turnSpeedRoots === "object") turnSpeedRoots = { ...turnSpeedRoots, ...msg.turnSpeedRoots };
       prependHistory(msg.items ?? [], !!msg.more);
       if (msg.jumpId) {
         pendingJump = "";
@@ -9287,6 +9339,8 @@ window.addEventListener("message", (event) => {
       break;
     case "cleared":
       loadedHistory = [];
+      turnSpeeds = {};
+      turnSpeedRoots = {};
       currentQueue = undefined;
       queueZoneEl.replaceChildren();
       queueZoneEl.hidden = true;
@@ -9401,6 +9455,8 @@ window.addEventListener("message", (event) => {
       applyGoalState(null);
       activityControls.reset();
       loadedHistory = [];
+      turnSpeeds = {};
+      turnSpeedRoots = {};
       historyTruncated = false;
       historyActiveSince = 0;
       prepareComposerSwitch(msg.clear ? newChatDraftKey : msg.targetSessionId ?? "");
@@ -9548,6 +9604,9 @@ window.addEventListener("message", (event) => {
       break;
     case "turn_speeds":
       if (msg.sessionId && msg.sessionId !== currentSessionId) break;
+      if (msg.roots && typeof msg.roots === "object") {
+        turnSpeedRoots = { ...turnSpeedRoots, ...msg.roots };
+      }
       if (msg.speeds && typeof msg.speeds === "object") {
         turnSpeeds = { ...turnSpeeds, ...msg.speeds };
         syncTurnSpeedFooters();

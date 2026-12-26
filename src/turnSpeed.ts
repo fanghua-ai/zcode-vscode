@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { cliDir } from "./credentials";
 import { logWarn } from "./log";
+import { nativeSqliteAvailable, withReadOnlySqlite } from "./taskIndex";
 
 export interface TurnSpeedStats {
   tps: number;
@@ -14,18 +15,10 @@ export interface TurnSpeedStats {
 
 export type TurnSpeedMap = Record<string, TurnSpeedStats>;
 
-interface SqliteStatement {
-  all(...values: unknown[]): unknown[];
-  get(...values: unknown[]): unknown;
-}
-
-interface SqliteDb {
-  prepare(sql: string): SqliteStatement;
-  close(): void;
-}
-
-interface SqliteModule {
-  DatabaseSync: new (file: string, options?: { readOnly?: boolean }) => SqliteDb;
+export interface TurnSpeedResult {
+  speeds: TurnSpeedMap;
+  /** Maps continuation turn ids and user question ids to their canonical root turn id. */
+  roots: Record<string, string>;
 }
 
 interface AggregateRow {
@@ -53,19 +46,20 @@ const MAX_CACHE = 2000;
 // Guards against a cyclic anchor chain; real replies nest two or three levels at most.
 const MAX_HOPS = 16;
 
+let warnedNoSqlite = false;
+
 /** Mirrors taskIndex.sessionDbPath(): chat bodies live in ~/.zcode/cli/db/db.sqlite. */
 export function turnSpeedDbPath(): string {
   return path.join(cliDir(), "db", "db.sqlite");
 }
 
-function loadSqlite(): SqliteModule | null {
-  try {
-    const mod = require("node:sqlite") as SqliteModule;
-    return typeof mod?.DatabaseSync === "function" ? mod : null;
-  } catch (error) {
-    logWarn("turnSpeed: node:sqlite unavailable; token/s stays hidden", error);
-    return null;
+function hasSqlite(): boolean {
+  if (nativeSqliteAvailable()) return true;
+  if (!warnedNoSqlite) {
+    warnedNoSqlite = true;
+    logWarn("turnSpeed: node:sqlite unavailable; token/s stays hidden");
   }
+  return false;
 }
 
 // One row per model request, aggregated per turn. Deduplicate retries that share an
@@ -151,6 +145,101 @@ function mergeStats(parts: TurnSpeedStats[]): TurnSpeedStats {
 }
 
 /**
+ * Read-only, reply-level token/s aggregation plus continuation/question-to-root mappings.
+ * Never writes, checkpoints or indexes. Any database failure degrades silently to empty.
+ */
+export function queryTurnSpeedsWithRoots(
+  dbPath: string,
+  sessionId: string,
+  keys: string[]
+): TurnSpeedResult {
+  const speeds: TurnSpeedMap = {};
+  const rootsMap: Record<string, string> = {};
+  const requested = [...new Set(keys)].filter(id => typeof id === "string" && id.length > 0 && id.length <= 256);
+  if (!sessionId || !requested.length) return { speeds, roots: rootsMap };
+  if (!fs.existsSync(dbPath)) return { speeds, roots: rootsMap };
+  if (!hasSqlite()) return { speeds, roots: rootsMap };
+  try {
+    withReadOnlySqlite(dbPath, db => {
+      const tableRows = db.all(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('model_usage', 'message')"
+      ) as Array<{ name?: string }>;
+      const tables = new Set(tableRows.map(row => row.name));
+      // Older ZCode desktops predate model_usage; stay quiet instead of warning on every read.
+      if (!tables.has("model_usage")) return;
+      const hasMessageTable = tables.has("message");
+
+      // Without the message table each turn stands alone, which is still a correct figure.
+      const edges = new Map<string, string>();
+      const turnByMessage = new Map<string, string>();
+      // The question the transcript labels a reply with, by the turn that started it.
+      const questionByTurn = new Map<string, string>();
+      if (hasMessageTable) {
+        for (const row of db.all(EDGES_SQL, [sessionId]) as EdgeRow[]) {
+          if (row.turn_id && row.anchor) edges.set(String(row.turn_id), String(row.anchor));
+        }
+        for (const row of db.all(USER_MESSAGES_SQL, [sessionId]) as UserMessageRow[]) {
+          if (!row.id || !row.turn_id) continue;
+          const turnId = String(row.turn_id);
+          turnByMessage.set(String(row.id), turnId);
+          if (row.origin === "realUser" && !questionByTurn.has(turnId)) questionByTurn.set(turnId, String(row.id));
+        }
+      }
+      const rootOf = (turnId: string): string => {
+        let current = turnId;
+        for (let hop = 0; hop < MAX_HOPS; hop++) {
+          const parent = edges.get(current);
+          if (!parent || parent === current) break;
+          current = parent;
+        }
+        return current;
+      };
+      const requestedTurns = requested.map(key => turnByMessage.get(key) ?? key);
+      // A completion event may name the continued turn; resolve every request to its reply first.
+      const roots = new Set(requestedTurns.map(rootOf));
+      const ids = new Set<string>(roots);
+      for (const turnId of [...edges.keys(), ...edges.values()]) {
+        if (roots.has(rootOf(turnId))) ids.add(turnId);
+      }
+
+      const parts = new Map<string, TurnSpeedStats[]>();
+      const chunkList = [...ids];
+      for (let offset = 0; offset < chunkList.length; offset += CHUNK_SIZE) {
+        const chunk = chunkList.slice(offset, offset + CHUNK_SIZE);
+        const rows = db.all(aggregateSql(chunk.map(() => "?").join(",")), [sessionId, ...chunk]) as AggregateRow[];
+        for (const row of rows) {
+          const stats = toStats(row);
+          if (!stats) continue;
+          const turnId = String(row.turn_id);
+          const root = rootOf(turnId);
+          const list = parts.get(root);
+          if (list) list.push(stats);
+          else parts.set(root, [stats]);
+          if (turnId !== root) rootsMap[turnId] = root;
+        }
+      }
+      for (const [root, list] of parts) {
+        const stats = list.length === 1 ? list[0] : mergeStats(list);
+        speeds[root] = stats;
+        const question = questionByTurn.get(root);
+        if (question) {
+          speeds[question] = stats;
+          if (question !== root) rootsMap[question] = root;
+        }
+      }
+      for (const turnId of edges.keys()) {
+        const root = rootOf(turnId);
+        if (turnId !== root && root in speeds) rootsMap[turnId] = root;
+      }
+    });
+  } catch (error) {
+    logWarn("turnSpeed query failed; token/s stays hidden", error);
+    return { speeds: {}, roots: {} };
+  }
+  return { speeds, roots: rootsMap };
+}
+
+/**
  * Read-only, reply-level token/s aggregation. Never writes, checkpoints or indexes.
  * Accepts turn ids or the ids of the user messages that started the replies, and returns
  * each reply under both keys. Any database failure degrades silently to an empty result.
@@ -160,119 +249,71 @@ export function queryTurnSpeeds(
   sessionId: string,
   keys: string[]
 ): TurnSpeedMap {
-  const result: TurnSpeedMap = {};
-  const requested = [...new Set(keys)].filter(id => typeof id === "string" && id.length > 0 && id.length <= 256);
-  if (!sessionId || !requested.length) return result;
-  if (!fs.existsSync(dbPath)) return result;
-  const sqlite = loadSqlite();
-  if (!sqlite) return result;
-  let db: SqliteDb | undefined;
-  try {
-    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    const hasMessageTable = db
-      .prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'message'")
-      .get() != null;
-
-    // Without the message table each turn stands alone, which is still a correct figure.
-    const edges = new Map<string, string>();
-    const turnByMessage = new Map<string, string>();
-    // The question the transcript labels a reply with, by the turn that started it.
-    const questionByTurn = new Map<string, string>();
-    if (hasMessageTable) {
-      for (const row of db.prepare(EDGES_SQL).all(sessionId) as EdgeRow[]) {
-        if (row.turn_id && row.anchor) edges.set(String(row.turn_id), String(row.anchor));
-      }
-      for (const row of db.prepare(USER_MESSAGES_SQL).all(sessionId) as UserMessageRow[]) {
-        if (!row.id || !row.turn_id) continue;
-        const turnId = String(row.turn_id);
-        turnByMessage.set(String(row.id), turnId);
-        if (row.origin === "realUser" && !questionByTurn.has(turnId)) questionByTurn.set(turnId, String(row.id));
-      }
-    }
-    const rootOf = (turnId: string): string => {
-      let current = turnId;
-      for (let hop = 0; hop < MAX_HOPS; hop++) {
-        const parent = edges.get(current);
-        if (!parent || parent === current) break;
-        current = parent;
-      }
-      return current;
-    };
-    const requestedTurns = requested.map(key => turnByMessage.get(key) ?? key);
-    // A completion event may name the continued turn; resolve every request to its reply first.
-    const roots = new Set(requestedTurns.map(rootOf));
-    const ids = new Set<string>(roots);
-    for (const turnId of [...edges.keys(), ...edges.values()]) {
-      if (roots.has(rootOf(turnId))) ids.add(turnId);
-    }
-
-    const parts = new Map<string, TurnSpeedStats[]>();
-    const chunkList = [...ids];
-    for (let offset = 0; offset < chunkList.length; offset += CHUNK_SIZE) {
-      const chunk = chunkList.slice(offset, offset + CHUNK_SIZE);
-      const rows = db.prepare(aggregateSql(chunk.map(() => "?").join(",")))
-        .all(sessionId, ...chunk) as AggregateRow[];
-      for (const row of rows) {
-        const stats = toStats(row);
-        if (!stats) continue;
-        const root = rootOf(String(row.turn_id));
-        const list = parts.get(root);
-        if (list) list.push(stats);
-        else parts.set(root, [stats]);
-      }
-    }
-    for (const [root, list] of parts) {
-      const stats = list.length === 1 ? list[0] : mergeStats(list);
-      result[root] = stats;
-      const question = questionByTurn.get(root);
-      if (question) result[question] = stats;
-    }
-  } catch (error) {
-    logWarn("turnSpeed query failed; token/s stays hidden", error);
-    return {};
-  } finally {
-    try { db?.close(); } catch { /* best effort */ }
-  }
-  return result;
+  return queryTurnSpeedsWithRoots(dbPath, sessionId, keys).speeds;
 }
 
 function cacheKey(sessionId: string, turnId: string): string {
   return `${sessionId}\0${turnId}`;
 }
 
+function trimMap<V>(map: Map<string, V>, limit: number): void {
+  while (map.size > limit) {
+    const first = map.keys().next().value;
+    if (first === undefined) break;
+    map.delete(first);
+  }
+}
+
 /** Caches completed turns; retries can force a fresh read when model_usage rows land late. */
 export class TurnSpeedReader {
   private readonly cache = new Map<string, TurnSpeedStats>();
+  private readonly rootCache = new Map<string, string>();
 
-  constructor(private readonly dbPath: string = turnSpeedDbPath()) {}
+  constructor(private readonly dbPath?: string) {}
 
-  read(sessionId: string, turnIds: Iterable<string>, force = false): TurnSpeedMap {
+  readWithRoots(sessionId: string, turnIds: Iterable<string>, force = false): TurnSpeedResult {
     const unique = [...new Set(turnIds)].filter(id => typeof id === "string" && id.length > 0 && id.length <= 256);
-    if (!sessionId || !unique.length) return {};
-    const result: TurnSpeedMap = {};
+    if (!sessionId || !unique.length) return { speeds: {}, roots: {} };
+    const speeds: TurnSpeedMap = {};
+    const roots: Record<string, string> = {};
     const missing: string[] = [];
     for (const turnId of unique) {
       const key = cacheKey(sessionId, turnId);
-      const cached = force ? undefined : this.cache.get(key);
-      if (cached) result[turnId] = cached;
-      else missing.push(turnId);
+      const cachedRoot = force ? undefined : this.rootCache.get(key);
+      const cachedDirect = force ? undefined : this.cache.get(key);
+      const cached = cachedDirect ?? (cachedRoot ? this.cache.get(cacheKey(sessionId, cachedRoot)) : undefined);
+      if (cached) {
+        if (cachedDirect) speeds[turnId] = cachedDirect;
+        if (cachedRoot) {
+          roots[turnId] = cachedRoot;
+          speeds[cachedRoot] = cached;
+        }
+      } else {
+        missing.push(turnId);
+      }
     }
     if (missing.length) {
-      const fresh = queryTurnSpeeds(this.dbPath, sessionId, missing);
-      for (const [turnId, stats] of Object.entries(fresh)) {
+      const fresh = queryTurnSpeedsWithRoots(this.dbPath ?? turnSpeedDbPath(), sessionId, missing);
+      for (const [turnId, stats] of Object.entries(fresh.speeds)) {
         this.cache.set(cacheKey(sessionId, turnId), stats);
-        result[turnId] = stats;
+        speeds[turnId] = stats;
       }
-      while (this.cache.size > MAX_CACHE) {
-        const first = this.cache.keys().next().value;
-        if (first === undefined) break;
-        this.cache.delete(first);
+      for (const [alias, root] of Object.entries(fresh.roots)) {
+        this.rootCache.set(cacheKey(sessionId, alias), root);
+        roots[alias] = root;
       }
+      trimMap(this.cache, MAX_CACHE);
+      trimMap(this.rootCache, MAX_CACHE);
     }
-    return result;
+    return { speeds, roots };
+  }
+
+  read(sessionId: string, turnIds: Iterable<string>, force = false): TurnSpeedMap {
+    return this.readWithRoots(sessionId, turnIds, force).speeds;
   }
 
   clear(): void {
     this.cache.clear();
+    this.rootCache.clear();
   }
 }
