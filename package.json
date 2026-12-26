@@ -907,6 +907,12 @@
           "scope": "application",
           "default": false,
           "markdownDescription": "%config.modelInitialsOnly.description%"
+        },
+        "zcode.showTurnSpeed": {
+          "type": "boolean",
+          "scope": "application",
+          "default": true,
+          "markdownDescription": "%config.showTurnSpeed.description%"
         }
       }
     }

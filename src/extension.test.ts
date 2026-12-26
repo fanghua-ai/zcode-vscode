@@ -10,6 +10,9 @@ import type { PickerModel, ResolvedRuntime } from "./desktop";
 import { readConfiguredProviderApiKey } from "./credentials";
 import { SendStatusUnknownError, ZCodeClient } from "./zcodeClient";
 import { StartupTiming } from "./startupTiming";
+import { TurnSpeedReader } from "./turnSpeed";
+
+const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: new (file: string) => { exec(sql: string): void; close(): void } };
 import type { AvailableModel } from "./zcodeClient";
 import { Uri, env as testEnv, setTestLanguage, setTestFiles, workspace, window as testWindow, commands, recoveryCalls, recoveryNotices, setInformationChoice, configUpdates, resetConfigValues, setConfigInspection } from "./testSupport/vscode";
 import { DiffDocuments } from "./diffDocuments";
@@ -42,7 +45,7 @@ function fixture() {
     onWebviewMessage: (message: unknown) => Promise<void>;
     pushSessionState: (opts?: { forceHistory?: boolean }) => Promise<void>;
     startRunningPoll: () => void;
-    postHistory: (page: { items: unknown[]; truncated: boolean }, viewGen?: number) => void;
+    postHistory: (page: { items: unknown[]; truncated: boolean }, viewGen?: number, renderSource?: "snapshot" | "transcript-sync") => void;
     readSessionQuestions: (sessionId: string) => Array<{ id: string; text: string }>;
     picker: PickerModel[];
     disabledModelKeys: Set<string>;
@@ -968,6 +971,39 @@ test("webview session actions acknowledge only after their operation settles", a
   await assert.rejects(f.state.onWebviewMessage({ type: "deleteSession", sessionId: "A", actionRequestId: "delete-2" }), /delete failed/);
   assert.deepEqual(f.posted, [{ type: "session_action_complete", sessionId: "A", actionRequestId: "delete-2" }], "failed operation left the UI pending");
   f.dispose();
+});
+
+test("history posts carry a reply's speed once, and a snapshot carries every speed again", t => {
+  const f = fixture();
+  t.after(f.dispose);
+  // Point the provider at a throwaway database holding one reply made of two requests.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-turn-speed-post-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "db.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE model_usage (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT, assistant_message_id TEXT, parent_user_message_id TEXT,
+    query_source TEXT NOT NULL, status TEXT NOT NULL, started_at INTEGER NOT NULL, first_token_at INTEGER, completed_at INTEGER,
+    duration_ms INTEGER, time_to_first_token_ms INTEGER, output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0, tool_call_count INTEGER NOT NULL DEFAULT 0)`);
+  db.exec(`INSERT INTO model_usage (id,session_id,turn_id,query_source,status,started_at,first_token_at,completed_at,duration_ms,time_to_first_token_ms,output_tokens) VALUES
+    ('r1','A','turn_1','main_turn','completed',0,100,2100,2100,100,200),
+    ('r2','A','turn_1','main_turn','completed',3000,3100,5100,2100,100,200)`);
+  db.close();
+  (f.provider as unknown as { turnSpeeds: TurnSpeedReader }).turnSpeeds = new TurnSpeedReader(dbPath);
+
+  const page = { items: [{ id: "q1", role: "user", text: "FIRST", turnId: "turn_1" }], truncated: false };
+  type HistoryPost = { turnSpeeds?: Record<string, unknown> };
+  const lastHistory = () => f.posted.filter(message => message.type === "history").at(-1) as HistoryPost | undefined;
+  f.state.postHistory(page, 1);
+  assert.deepEqual(Object.keys(lastHistory()?.turnSpeeds ?? {}), ["turn_1"], "the first post did not carry the reply's speed");
+  f.state.postHistory(page, 1, "transcript-sync");
+  assert.equal("turnSpeeds" in (lastHistory() ?? {}), false, "an incremental sync resent a reply that never changes");
+  f.state.postHistory(page, 1, "snapshot");
+  assert.deepEqual(Object.keys(lastHistory()?.turnSpeeds ?? {}), ["turn_1"], "a snapshot must repaint every speed");
+  f.switchToB();
+  f.state.postHistory(page, 2);
+  assert.equal("turnSpeeds" in (lastHistory() ?? {}), false, "another session's history carried the old speeds");
 });
 
 test("question index is re-read from the database only when delivered user rows change", () => {

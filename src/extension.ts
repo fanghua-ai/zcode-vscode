@@ -41,6 +41,7 @@ import {
 } from "./desktop";
 import { disposeLog, getLog, logDebug, logError, logInfo, logWarn, readRedactedLog } from "./log";
 import { MAX_MESSAGE_TEXT, parseWebviewMessage } from "./webviewMessages";
+import { TurnSpeedReader, type TurnSpeedMap } from "./turnSpeed";
 import { desktopPluginForSkill, withDesktopPluginSkillPrompts } from "./desktopPluginSkillPrompts";
 import {
   MATH_FONT_VERSION, MATH_FONTS_SHA256, formulaFontMode, installMathFontPack,
@@ -276,6 +277,7 @@ export function activate(context: vscode.ExtensionContext) {
       if (e.affectsConfiguration("zcode.language")) provider.pushLanguage();
       if (e.affectsConfiguration("zcode.formulaFonts")) provider.syncMathFonts();
       if (e.affectsConfiguration("zcode.modelInitialsOnly")) provider.pushModelInitialsOnly();
+      if (e.affectsConfiguration("zcode.showTurnSpeed")) provider.pushShowTurnSpeed();
       if (e.affectsConfiguration("zcode.quotaAdapters")) provider.refreshQuota();
       if (["binaryPath", "nodePath", "model", "allowedDesktopPlugins"].some(key => e.affectsConfiguration(`zcode.${key}`))) {
         logInfo("ZCode settings changed; restarting session");
@@ -484,6 +486,13 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   private startPlanModelProvider?: string;
   private recoveringAccountPlan = false;
   private recoveryModel?: SessionModelChoice;
+  private readonly turnSpeeds = new TurnSpeedReader();
+  private readonly turnSpeedTimers = new Set<NodeJS.Timeout>();
+  private lastHistoryTurnIds: string[] = [];
+  // Replies whose speed this webview already holds. A completed reply never changes, so
+  // history posts carry only what is new instead of the whole session every time.
+  private sentTurnSpeedKeys = new Set<string>();
+  private sentTurnSpeedView: { ticket: number | undefined; sessionId: string | null | undefined } | null = null;
 
   private persistedRecoveryModel(): SessionModelChoice | undefined {
     const raw = this.context.globalState?.get<unknown>(PLAN_RECOVERY_MODEL_KEY);
@@ -636,6 +645,49 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
 
   pushModelInitialsOnly(): void {
     this.post({ type: "model_initials_only", enabled: this.modelInitialsOnly() });
+  }
+
+  private showTurnSpeed(): boolean {
+    return vscode.workspace.getConfiguration("zcode").get<boolean>("showTurnSpeed", true) !== false;
+  }
+
+  pushShowTurnSpeed(): void {
+    const enabled = this.showTurnSpeed();
+    this.post({ type: "show_turn_speed", enabled });
+    const sessionId = this.client?.currentSessionId;
+    if (enabled && sessionId && this.lastHistoryTurnIds.length) {
+      const speeds = this.turnSpeeds.read(sessionId, this.lastHistoryTurnIds);
+      if (Object.keys(speeds).length) {
+        this.post({ type: "turn_speeds", sessionId, speeds });
+        for (const key of Object.keys(speeds)) this.sentTurnSpeedKeys.add(key);
+      }
+    }
+  }
+
+  private scheduleTurnSpeedLookup(sessionId: string, turnId: string): void {
+    const delays = [0, 500, 1500];
+    const attempt = (index: number) => {
+      if (this.disposed || this.client?.currentSessionId !== sessionId || !this.showTurnSpeed()) return;
+      // Force a fresh read: model_usage rows may still be landing after turn.completed.
+      // A reply continued after a background task is filed under the turn that started it,
+      // so judge the hit by what came back rather than by the requested turn.
+      const speeds = this.turnSpeeds.read(sessionId, [turnId], true);
+      logDebug("turnSpeed lookup", { hits: Object.keys(speeds).length, attempt: index });
+      if (Object.keys(speeds).length) {
+        this.post({ type: "turn_speeds", sessionId, speeds });
+        for (const key of Object.keys(speeds)) this.sentTurnSpeedKeys.add(key);
+        return;
+      }
+      if (index + 1 < delays.length) {
+        const timer = setTimeout(() => {
+          this.turnSpeedTimers.delete(timer);
+          attempt(index + 1);
+        }, delays[index + 1]);
+        timer.unref?.();
+        this.turnSpeedTimers.add(timer);
+      }
+    };
+    attempt(0);
   }
 
   private currentFormulaFontMode() {
@@ -791,10 +843,31 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     this.client?.noteHistoryDelivered(page.items);
     this.timing?.addCount("historyPosts");
     this.timing?.note("historyItems", page.items.length);
+    const turnIds = page.items
+      .map(item => (item as { turnId?: unknown })?.turnId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0);
+    this.lastHistoryTurnIds = [...new Set(turnIds)];
+    // A snapshot repaints everything, so it carries the whole session. The frequent
+    // transcript syncs only add what is new: a completed reply never changes.
+    const fullSpeeds = renderSource === "snapshot";
+    if (fullSpeeds || viewGen !== this.sentTurnSpeedView?.ticket || sessionId !== this.sentTurnSpeedView?.sessionId) {
+      this.sentTurnSpeedKeys.clear();
+      this.sentTurnSpeedView = { ticket: viewGen, sessionId };
+    }
+    const turnSpeeds: TurnSpeedMap = {};
+    if (sessionId && this.showTurnSpeed() && this.lastHistoryTurnIds.length) {
+      for (const [key, stats] of Object.entries(this.turnSpeeds.read(sessionId, this.lastHistoryTurnIds))) {
+        if (fullSpeeds || !this.sentTurnSpeedKeys.has(key)) turnSpeeds[key] = stats;
+      }
+    }
+    logDebug("turnSpeed history", {
+      source: renderSource, requested: this.lastHistoryTurnIds.length, sent: Object.keys(turnSpeeds).length,
+    });
     this.post({
       type: "history",
       items: page.items,
       truncated: page.truncated,
+      ...(Object.keys(turnSpeeds).length ? { turnSpeeds } : {}),
       queue: page.queue ?? this.client?.queuedMessages(),
       activity: this.client?.conversationActivity?.(),
       renderSource,
@@ -802,6 +875,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       ...(sessionId ? { sessionId } : {}),
       ...(activeSince ? { activeSince } : {}),
     });
+    for (const key of Object.keys(turnSpeeds)) this.sentTurnSpeedKeys.add(key);
     const questionsStarted = Date.now();
     const questions = sessionId ? this.sessionQuestions(sessionId, page.items) : [];
     // A truncated page may contain only assistant rows. The existing question
@@ -988,9 +1062,13 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       this.interfaceLanguage(),
       this.composerChrome(),
       this.allowedDesktopPlugins(),
-      this.modelInitialsOnly()
+      this.modelInitialsOnly(),
+      this.showTurnSpeed()
     );
 
+    // A rebuilt webview starts without any speed data.
+    this.sentTurnSpeedKeys.clear();
+    this.sentTurnSpeedView = null;
     this.viewMessageListener = webviewView.webview.onDidReceiveMessage((raw: unknown) => {
       const parsed = parseWebviewMessage(raw);
       if (!parsed.ok) {
@@ -1212,6 +1290,16 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           logWarn("model initials setting save failed", error);
         } finally {
           this.pushModelInitialsOnly();
+        }
+        break;
+      }
+      case "setShowTurnSpeed": {
+        if (typeof msg.enabled !== "boolean") break;
+        try {
+          await vscode.workspace.getConfiguration("zcode").update("showTurnSpeed", msg.enabled, vscode.ConfigurationTarget.Global);
+          this.pushShowTurnSpeed();
+        } catch (error) {
+          logWarn("turn speed setting save failed", error);
         }
         break;
       }
@@ -4034,6 +4122,13 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       case "session_activity":
         this.post({ type: "session_activity", ...(event.data as object) });
         break;
+      case "turn_completed": {
+        const data = event.data as { sessionId?: string; turnId?: string };
+        if (data.sessionId && data.sessionId === this.client?.currentSessionId && data.turnId && this.showTurnSpeed()) {
+          this.scheduleTurnSpeedLookup(data.sessionId, data.turnId);
+        }
+        break;
+      }
     }
   }
 
@@ -4179,6 +4274,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
 
   dispose(): void {
     this.disposed = true;
+    for (const timer of this.turnSpeedTimers) clearTimeout(timer);
+    this.turnSpeedTimers.clear();
     this.fileSearchCancellation?.cancel();this.fileSearchCancellation?.dispose();
     this.releaseViewListeners();
     this.clearStartupPhase();
