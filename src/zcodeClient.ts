@@ -329,6 +329,7 @@ export interface ZCodeEvent {
     | "goal_state"
     | "conversation_activity"
     | "session_activity"
+    | "turn_completed"
     | "session_defaults_warning"
     | "raw";
   data: unknown;
@@ -553,6 +554,7 @@ export class ZCodeClient {
   private snapshotWait: (() => void) | null = null;
   private snapshotWaitReject: ((error: Error) => void) | null = null;
   private lastContext: { used: number; max: number } | null = null;
+  private lastCacheHitRate: number | undefined;
   private modelWindow: number | null = null;
   private lastQuota: QuotaLine[] = [];
   private lastQuotaProviderId: string | undefined;
@@ -1247,6 +1249,7 @@ export class ZCodeClient {
     this.sessionReadable = false;
     this.sessionAttachment = undefined;
     this.lastContext = null;
+    this.lastCacheHitRate = undefined;
     this.modelWindow = null;
     this.setSessionModel(null);
     this.historyCache = null;
@@ -1315,6 +1318,7 @@ export class ZCodeClient {
     if (changingSession) {
       this.historyCache = null;
       this.lastContext = null;
+      this.lastCacheHitRate = undefined;
       this.modelWindow = null;
       this.setSessionModel(null);
     }
@@ -1474,6 +1478,7 @@ export class ZCodeClient {
   ): Promise<void> {
     if (!this.sessionId) return;
     this.lastContext = null;
+    this.lastCacheHitRate = undefined;
     this.modelWindow = null;
     const requestedRuntime = kind === "created" && applyModel ? createdRuntime : null;
     const reusableSnapshot = kind === "resumed"
@@ -2156,10 +2161,12 @@ export class ZCodeClient {
         synthetic?: boolean;
         visibility?: string;
         semantics?: { uiVisibility?: string };
+        anchor?: { turnId?: string };
         time?: { created?: number; completed?: number };
         finish?: string;
         error?: unknown;
       };
+      anchor?: { turnId?: string };
       time?: { created?: number; completed?: number };
       finish?: string;
       error?: unknown;
@@ -2283,11 +2290,13 @@ export class ZCodeClient {
           ...(interrupted ? { interrupted: true } : {}),
         }
       : undefined;
+    const turnId = msg.info?.anchor?.turnId ?? msg.anchor?.turnId;
     return {
       id,
       role,
       text,
       tools,
+      ...(typeof turnId === "string" && turnId ? { turnId } : {}),
       ...(createdAt ? { createdAt } : {}),
       ...(ended ? { endedAt: ended } : {}),
       ...(running ? { running: true } : {}),
@@ -2315,6 +2324,10 @@ export class ZCodeClient {
 
   private emitContextUsage(source: unknown): void {
     this.noteModelWindow(source);
+    const hitRate = readCacheHitRate(source);
+    if (hitRate !== undefined) {
+      this.lastCacheHitRate = hitRate;
+    }
     const usage = readContextUsage(source);
     const max = chooseContextMax(usage?.max, this.modelWindow);
     const used =
@@ -3046,10 +3059,15 @@ export class ZCodeClient {
   private publishUsage(): void {
     const context =
       this.lastContext && this.lastContext.max > 0 ? this.lastContext : undefined;
+    const cacheHitRate =
+      typeof this.lastCacheHitRate === "number" && Number.isFinite(this.lastCacheHitRate)
+        ? this.lastCacheHitRate
+        : undefined;
     this.opts.onEvent({
       type: "context_usage",
       data: {
         ...(context ? { used: context.used, max: context.max } : {}),
+        ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
         quota: this.lastQuotaProviderId && this.lastQuotaProviderId !== this.sessionModel?.providerId
           ? this.lastPlanQuota
           : this.lastQuota,
@@ -4461,6 +4479,9 @@ export class ZCodeClient {
     };
 
     if (!p?.type) return;
+    if (!replay && p.type === "turn.completed" && p.sessionId && p.turnId) {
+      this.opts.onEvent({ type: "turn_completed", data: { sessionId: p.sessionId, turnId: p.turnId } });
+    }
     if (!replay && (p.type === "turn.completed" || p.type === "turn.failed")) {
       const id = p.sessionId && p.turnId ? JSON.stringify([p.sessionId, p.turnId]) : undefined;
       const failure = p.payload?.error?.attribution;
@@ -4867,6 +4888,29 @@ export class ZCodeClient {
 
 function childIsRunning(proc: ChildProcess): boolean {
   return (proc.pid ?? 0) > 0 && proc.exitCode === null && proc.signalCode === null;
+}
+
+function readCacheHitRate(source: unknown): number | undefined {
+  if (!source || typeof source !== "object") return undefined;
+  const root = source as {
+    querySource?: unknown;
+    runtime?: { contextUsage?: { cache?: { hitRate?: unknown } | null } | null };
+    usage?: { contextWindow?: { cache?: { hitRate?: unknown } | null } | null };
+  };
+  if (typeof root.querySource === "string" && root.querySource !== "main_turn") {
+    return undefined;
+  }
+  // Both session snapshots (runtime.contextUsage.cache) and state.updated patches
+  // (usage.contextWindow.cache) may carry the session-level cumulative hit rate.
+  for (const candidate of [
+    root.runtime?.contextUsage?.cache?.hitRate,
+    root.usage?.contextWindow?.cache?.hitRate,
+  ]) {
+    if (typeof candidate === "number" && Number.isFinite(candidate)) {
+      return Math.max(0, candidate);
+    }
+  }
+  return undefined;
 }
 
 function readContextUsage(

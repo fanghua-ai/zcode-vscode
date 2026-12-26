@@ -3597,6 +3597,32 @@ $\htmlStyle{position:fixed}{denied}$`;
   emit({type:'queue_edit_result',sessionId:'A',queueItemId:'retry-queue',requestId:retry.requestId,ok:true});check(!card.querySelector('.queued-edit')&&card.querySelector('.user-body').textContent==='REPLACEMENT_TEXT','accepted text not displayed');
   emit({type:'history',sessionId:'A',viewGen:gen,items:[{id:'after-edit-q',role:'user',text:'QUESTION'},{id:'after-edit-a',role:'assistant',text:'ANSWER_AFTER_EDIT'}]});check(document.querySelector('[data-queue-id="retry-queue"] .user-body')?.textContent==='REPLACEMENT_TEXT','history refresh restored the pre-save queue text');
  });
+ await test('turn speed appears only on completed assistant reply footers and follows its setting',()=>{
+  reset('tps-chat');
+  const items=[
+   {id:'q1',role:'user',turnId:'turn_tps_1',text:'FIRST_QUESTION'},
+   {id:'a1',role:'assistant',turnId:'turn_tps_1',text:'FIRST_ANSWER'},
+   {id:'q2',role:'user',turnId:'turn_tps_2',text:'SECOND_QUESTION'},
+   {id:'a2',role:'assistant',turnId:'turn_tps_2',text:'SECOND_ANSWER'},
+  ];
+  const stats={tps:214.5,outputTokens:4139,reasoningTokens:120,requests:5,avgTtftMs:3500,genMs:19300};
+  emit({type:'history',sessionId:'tps-chat',viewGen:gen,items,turnSpeeds:{turn_tps_1:stats}});
+  const footers=[...messages.querySelectorAll(':scope > .reply-meta')];
+  check(footers.length===2,'expected one assistant footer per turn');
+  const speed1=footers[0].querySelector(':scope > .msg-tps');
+  check(speed1?.textContent==='⚡ 214.5 tok/s','turn speed missing or wrongly formatted');
+  check(speed1.title.includes('输出 4139 token')&&speed1.title.includes('19.3 秒')&&speed1.title.includes('5 次模型请求')&&speed1.title.includes('3.5 秒')&&speed1.title.includes('不含工具执行与首 token 等待'),'turn speed tooltip missing details');
+  check(!footers[0].querySelector('.msg-time')?.textContent.includes('tok/s'),'turn speed leaked into time element');
+  check(!footers[1].querySelector('.msg-tps'),'turn without data rendered a speed element');
+  emit({type:'turn_speeds',sessionId:'tps-chat',speeds:{turn_tps_2:{...stats,tps:88.2,outputTokens:900,requests:1,genMs:10200}}});
+  check(footers[1].querySelector(':scope > .msg-tps')?.textContent==='⚡ 88.2 tok/s','real-time turn speed was not applied');
+  emit({type:'show_turn_speed',enabled:false});
+  check(!messages.querySelector('.msg-tps'),'setting off did not hide turn speeds');
+  emit({type:'show_turn_speed',enabled:true});
+  check(messages.querySelectorAll('.msg-tps').length===2,'setting on did not restore turn speeds');
+  emit({type:'turn_speeds',sessionId:'other-chat',speeds:{turn_tps_1:{...stats,tps:1}}});
+  check(footers[0].querySelector('.msg-tps').textContent==='⚡ 214.5 tok/s','stale session turn speed leaked');
+ });
  await test('queue edit rejection after switching retains its source draft without touching the new session',()=>{
   reset();const items=[{queueItemId:'owned-queue',text:'BEFORE_EDIT'}];emit({type:'queue_sync',sessionId:'A',items});
   const card=document.querySelector('[data-queue-id="owned-queue"]');card.querySelector('[data-qact="edit"]').click();const editor=card.querySelector('.queued-edit');editor.value='SOURCE_RETRY_TEXT';editor.dispatchEvent(new Event('input'));card.querySelector('[data-qact="save"]').click();

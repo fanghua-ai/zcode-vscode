@@ -73,6 +73,7 @@
   "config.formulaFonts.off": "Use system fonts without asking",
   "config.allowedDesktopPlugins.description": "Plugins allowed in the extension. Desktop enablement still applies. Changes restart the current chat. Browser and computer use share the JavaScript REPL.",
   "config.modelInitialsOnly.description": "Show only the uppercased first letter of the selected model name in the composer toolbar (for example, `deepseek-v4.1-flash` shows as `D`). The model picker still shows full names.",
+  "config.showTurnSpeed.description": "Show the turn's token generation speed (tokens per second) next to the timestamp at the bottom of each completed assistant reply. Computed from local model usage records, excluding tool execution time and time to first token.",
   "command.sendSelection.title": "ZCode: Add Selection to Chat",
   "command.sendCurrentFile.title": "ZCode: Add Current File to Chat"
 }

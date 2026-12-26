@@ -4,9 +4,13 @@
 
 ### 中文
 - 修复已删除桌面项目对应的目录在 VS Code 中重新打开时仍不显示项目的问题：当会话关联的本地项目已被删除且项目根目录就是当前工作区时，扩展不再保留这条失效关联，而是复用同目录的现存项目或重新创建项目；移动到其他项目的会话关联仍保持不变。
+- 在每条已完成的助手回复底部时间戳旁显示本回合 token 生成速度（如 ⚡ 214.5 tok/s），按本地模型使用记录聚合主回合输出 token 与首 token 后的生成耗时计算，不含工具执行与首 token 等待，后台任务完成后的续写计入同一条回复；面板设置的「界面」分区新增「显示回复生成速度」开关（默认开启，对应 VS Code 设置项 `zcode.showTurnSpeed`）。
+- 上下文圆环的悬浮提示新增「平均缓存命中率」，为当前会话主回合请求的累计缓存命中比例。
 
 ### English
 - Fix workspaces staying hidden in the ZCode desktop project tree after their project was deleted: when a task's assigned local project is deleted and its root matches the current workspace, the extension now drops that stale assignment and reuses a live project for the same root or creates one. Tasks moved to another project keep their assignment.
+- Show the turn's token generation speed (for example, ⚡ 214.5 tok/s) beside the timestamp at the bottom of each completed assistant reply, aggregated from local main-turn model usage records using output tokens and post-first-token generation time, excluding tool execution and time to first token; a reply continued after a background task is counted as one reply. Add a "Show reply generation speed" switch under Interface in the panel settings (enabled by default; backed by the `zcode.showTurnSpeed` setting).
+- Add "Average cache hit rate" to the context ring tooltip, showing the session's cumulative cache hit rate across main-turn requests.
 
 ## 2.4.3 — 2026-12-25
 
