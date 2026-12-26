@@ -196,7 +196,12 @@ function formatValue(value: unknown, depth = 0): string {
     const structured = formatValue(object.structuredContent, depth + 1);
     if (structured) return structured;
   }
-  if (object.content != null) {
+  const hasDocumentMeta = !!(
+    textField(object.title) ||
+    textField(object.url) || textField(object.href) || textField(object.link) || textField(object.uri) ||
+    textField(object.description) || textField(object.summary) || textField(object.snippet) || textField(object.excerpt)
+  );
+  if (object.content != null && (!hasDocumentMeta || Array.isArray(object.content))) {
     const content = formatValue(object.content, depth + 1);
     if (content) return content;
   }

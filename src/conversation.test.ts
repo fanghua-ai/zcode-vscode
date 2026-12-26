@@ -183,6 +183,21 @@ test("reverse apply rebuilds the previous file and falls back when the disk chan
   ]);
   assert.equal(created.before, "");
   assert.equal(created.after, "hello\n");
+  const crlf = materializeGitDiff("a\r\nB\r\nc\r\n", patches);
+  assert.equal(crlf.before, "a\r\nb\r\nc\r\n");
+  assert.equal(crlf.after, "a\r\nB\r\nc\r\n");
+  const zeroCtxDelete = materializeGitDiff("line1\n", [
+    { oldStart: 2, oldLines: 1, newStart: 1, newLines: 0, lines: ["-line2"] },
+  ]);
+  assert.equal(zeroCtxDelete.before, "line1\nline2\n");
+  const addedEofNewline = materializeGitDiff("hello\n", [
+    { oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-hello", "\\ No newline at end of file", "+hello"] },
+  ]);
+  assert.equal(addedEofNewline.before, "hello");
+  const removedEofNewline = materializeGitDiff("hello", [
+    { oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-hello", "+hello", "\\ No newline at end of file"] },
+  ]);
+  assert.equal(removedEofNewline.before, "hello\n");
 });
 
 test("file change query items keep structured patches", () => {

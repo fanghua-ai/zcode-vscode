@@ -17,6 +17,9 @@ export function cacheDraftPreview(id: string, dataUrl: string): void {
   }
   draftPreviews.set(id, dataUrl); previewBytes += dataUrl.length;
 }
+export function fullDraftPreviewData(image: DraftImage): string | undefined {
+  return draftPreviews.get(image.id);
+}
 export function draftPreviewData(image: DraftImage): string | undefined {
   return draftPreviews.get(image.id) ?? image.thumbnail;
 }

@@ -49,6 +49,7 @@ const THOUGHT_LABELS: Record<string, string> = {
   high: "高",
   xhigh: "极高",
   extra_high: "极高",
+  extraHigh: "极高",
   max: "最高",
 };
 

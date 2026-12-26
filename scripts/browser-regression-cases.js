@@ -4010,6 +4010,37 @@ await test('reply selections survive VS Code clipboard command focus recovery',(
    document.body.style.width=beforeWidth;
   }
  });
+ await test('goal control commands do not wedge generating state and pending action unfolds hidden turns',()=>{
+  reset('audit-batch3');
+  type('/goal clear');
+  sendBtn.click();
+  check(!messages.querySelector('.message.user'),'control /goal clear rendered a user bubble');
+  check(!document.getElementById('stop-btn') || document.getElementById('stop-btn').hidden,'control /goal clear wedged generating state');
+  check(sent.some(m=>m.type==='send'&&m.text==='/goal clear'&&m.keepDraft===false),'control /goal clear did not dispatch control send');
+
+  reset('audit-pending-fold');
+  emit({type:'history',sessionId:'audit-pending-fold',viewGen:gen,items:[{id:'u1',role:'user',text:'Run tool'}]});
+  emit({type:'permission_request',sessionId:'audit-pending-fold',requestId:'perm-fold',toolName:'bash',command:'echo hi',options:[{optionId:'allow',name:'Allow',kind:'allow_once'}]});
+  const collapseBtn=messages.querySelector('.turn-collapse-btn');
+  check(collapseBtn,'turn collapse button missing');
+  collapseBtn.click();
+  const permCard=messages.querySelector('.perm-card');
+  check(permCard&&permCard.closest('.turn-hidden'),'permission card was not inside a folded turn');
+  document.getElementById('pending-action').click();
+  check(!permCard.closest('.turn-hidden')&&!permCard.classList.contains('turn-hidden'),'clicking pending-action did not unfold the hidden turn');
+
+  reset('audit-i18n-roundtrip');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  emit({type:'ui_language',language:'en',setting:'en'});
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  const modeLabel=document.querySelector('label[for="default-session-mode"]')?.textContent;
+  const thoughtLabel=document.querySelector('label[for="default-session-thought"]')?.textContent;
+  check(modeLabel==='权限'&&thoughtLabel==='思考强度','language roundtrip corrupted settings labels: '+modeLabel+' / '+thoughtLabel);
+
+  emit({type:'addChip',chip:{path:'/test/same.ts',relPath:'same.ts',selectionStart:1,selectionEnd:5,selectedText:'abc'}});
+  emit({type:'file_added',sessionId:'audit-i18n-roundtrip',chip:{path:'/test/same.ts',relPath:'same.ts'}});
+  check(document.querySelectorAll('#attachments .ctx-chip').length===2,'file_added dropped whole-file chip when selection chip of same file existed');
+ });
  await new Promise(r=>setTimeout(r,30));
  clearInterval(window.auditFrameKeepAlive);
  const pre=document.createElement('pre');pre.id='audit-results';pre.textContent=JSON.stringify({tests,errors:window.browserErrors || []});document.body.appendChild(pre);if(tests.some(t=>!t.pass)) document.body.setAttribute('data-smoke','failed');

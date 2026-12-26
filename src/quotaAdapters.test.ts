@@ -509,3 +509,35 @@ test("quota request deadline bounds a response that keeps delivering data", asyn
   await rejected;
   assert.equal(destroyed, true);
 });
+
+test("quota adapter resetTimeFormat auto parses stringified Unix timestamps", async t => {
+  const originalRequest = httpsModule.request;
+  httpsModule.request = ((_url: string | URL, _options: unknown, callback: (response: unknown) => void) => {
+    const request = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+    request.destroy = () => {};
+    request.end = () => process.nextTick(() => {
+      const response = new EventEmitter();
+      Object.assign(response, { statusCode: 200, resume: () => {} });
+      callback(response);
+      response.emit("data", JSON.stringify({ remaining: 50, resetAt: "1770000000" }));
+      response.emit("end");
+    });
+    return request;
+  }) as unknown as typeof httpsModule.request;
+  t.after(() => { httpsModule.request = originalRequest; });
+
+  const result = await fetchQuotaAdapter({
+    id: "test-string-unix",
+    providerId: "custom-provider",
+    displayName: "Window",
+    endpoint: "https://quota.example.test/v1/window",
+    auth: "none",
+    fields: [{
+      label: "Window",
+      remainingPercentPath: "/remaining",
+      nextResetTimePath: "/resetAt",
+      resetTimeFormat: "auto",
+    }],
+  });
+  assert.equal(result?.[0]?.nextResetTime, 1770000000 * 1000);
+});

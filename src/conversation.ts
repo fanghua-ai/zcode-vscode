@@ -522,11 +522,8 @@ export function materializeGitDiff(
   patches: StructuredPatch[]
 ): { before: string; after: string } {
   if (afterText !== null) {
-    try {
-      return { before: reverseApply(afterText, patches), after: afterText };
-    } catch {
-      /* The file on disk no longer matches the hunk; show the hunk itself. */
-    }
+    const before = reverseApplyGitText(afterText, patches);
+    if (before !== null) return { before, after: afterText };
   }
   return hunkDocuments(patches);
 }
@@ -575,28 +572,40 @@ export function restoreDeletedGitText(patches: readonly StructuredPatch[]): stri
 }
 
 function reverseApply(afterText: string, patches: readonly StructuredPatch[]): string {
-  const after = afterText.split("\n");
+  const afterEndedWithNewline = afterText.endsWith("\n");
+  const after = afterText === ""
+    ? []
+    : (afterEndedWithNewline ? afterText.slice(0, -1) : afterText).split("\n");
   const before: string[] = [];
   let cursor = 0;
+  let sawBeforeNoNewline = false;
+  let sawAfterNoNewline = false;
   const hunks = [...patches].sort(
     (a, b) => a.newStart - b.newStart || a.oldStart - b.oldStart
   );
   for (const hunk of hunks) {
-    const start = hunk.newStart <= 0 ? cursor : hunk.newStart - 1;
-    if (start < cursor) throw new Error("overlap");
+    const start = hunk.newStart <= 0 ? cursor : hunk.newLines === 0 ? hunk.newStart : hunk.newStart - 1;
+    if (start < cursor || start > after.length) throw new Error("overlap");
     before.push(...after.slice(cursor, start));
     let index = start;
+    let prevPrefix = "";
     for (const line of hunk.lines) {
-      if (line.startsWith("\\")) continue;
+      if (line.startsWith("\\")) {
+        if (prevPrefix === "-") sawBeforeNoNewline = true;
+        else if (prevPrefix === "+") sawAfterNoNewline = true;
+        else if (prevPrefix === " ") { sawBeforeNoNewline = true; sawAfterNoNewline = true; }
+        continue;
+      }
       const prefix = line[0];
       const body = line.slice(1);
+      prevPrefix = prefix;
       if (prefix === "+") {
-        if (after[index] !== body) throw new Error("mismatch");
+        if (index >= after.length || after[index] !== body) throw new Error("mismatch");
         index += 1;
       } else if (prefix === "-") {
         before.push(body);
       } else if (prefix === " ") {
-        if (after[index] !== body) throw new Error("mismatch");
+        if (index >= after.length || after[index] !== body) throw new Error("mismatch");
         before.push(body);
         index += 1;
       } else {
@@ -605,8 +614,18 @@ function reverseApply(afterText: string, patches: readonly StructuredPatch[]): s
     }
     cursor = index;
   }
+  const hasTrailingContext = cursor < after.length;
   before.push(...after.slice(cursor));
-  return before.join("\n");
+  if (!hasTrailingContext && ((sawAfterNoNewline && afterEndedWithNewline) || (sawBeforeNoNewline && !sawAfterNoNewline && !afterEndedWithNewline))) {
+    throw new Error("mismatch");
+  }
+  if (!before.length) return "";
+  let beforeEndedWithNewline = afterEndedWithNewline;
+  if (!hasTrailingContext) {
+    if (sawBeforeNoNewline) beforeEndedWithNewline = false;
+    else if (sawAfterNoNewline || after.length === 0) beforeEndedWithNewline = true;
+  }
+  return before.join("\n") + (beforeEndedWithNewline ? "\n" : "");
 }
 
 function hunkDocuments(patches: StructuredPatch[]): { before: string; after: string } {

@@ -14,6 +14,7 @@ import {
   V2Settings,
   cliDir,
   dataBaseDir,
+  getDesktopCredentialBinary,
   hasPlanOAuthToken,
   maybeDecryptSecret,
   readStoredPlanApiKey,
@@ -143,7 +144,7 @@ export function resolveBinaryPath(configured?: string): string {
     );
   }
 
-  const candidates = [configured, ...extra].filter(
+  const candidates = [configured, getDesktopCredentialBinary(), ...extra].filter(
     (p): p is string => !!p && p.length > 0
   );
   for (const c of candidates) {

@@ -3,7 +3,7 @@ import test from "node:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { existingWorkspaceFile, previewFilesForReply } from "./filePreview";
+import { existingWorkspaceFile, existingWorkspaceTarget, previewFilesForReply } from "./filePreview";
 
 test("generated Markdown gets a card only when this turn changed the existing workspace file", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-preview-"));
@@ -52,4 +52,26 @@ test("workspace preview paths use the shared boundary rules", () => {
     // Windows UNC paths outside the workspace are refused on strings alone (the host does not exist).
     assert.equal(existingWorkspaceFile("C:\\work", "\\\\attacker\\share\\a.md", "win32"), null);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("multi-root workspaces resolve secondary roots and in-workspace directories", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-preview-multiroot-"));
+  try {
+    const rootA = path.join(dir, "root-a");
+    const rootB = path.join(dir, "root-b");
+    fs.mkdirSync(path.join(rootA, "docs"), { recursive: true });
+    fs.mkdirSync(rootB, { recursive: true });
+    const fileB = path.join(rootB, "guide.md");
+    fs.writeFileSync(fileB, "guide");
+    const targetFile = existingWorkspaceTarget([rootA, rootB], fileB);
+    assert.equal(targetFile?.isDirectory, false);
+    assert.equal(targetFile?.relative, "guide.md");
+    const targetDir = existingWorkspaceTarget([rootA, rootB], path.join(rootA, "docs"));
+    assert.equal(targetDir?.isDirectory, true);
+    assert.equal(targetDir?.relative, "docs");
+    assert.deepEqual(
+      previewFilesForReply([rootA, rootB], [fileB, fileB], [fileB], "active").map(c => c.path),
+      ["guide.md"]
+    );
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

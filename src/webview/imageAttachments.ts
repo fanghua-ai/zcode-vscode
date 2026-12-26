@@ -1,9 +1,12 @@
 import { t } from "../i18n";
 import type { DraftImage, ImageAttachment } from "../attachmentTypes";
-import { draftPreviewData, imageThumbnailData, cacheImageThumbnail } from "../draftImagePreview";
+import { draftPreviewData, fullDraftPreviewData, imageThumbnailData, cacheImageThumbnail } from "../draftImagePreview";
 
 export function showDraftPreview(image: DraftImage): boolean {
-  const data = draftPreviewData(image);
+  // Persisted draft thumbnails are 320px WebP previews. When a ref is present
+  // and full bytes are no longer in memory, return false so the caller fetches
+  // the original resolution from desktop storage.
+  const data = image.ref ? fullDraftPreviewData(image) : draftPreviewData(image);
   if (!data) return false;
   showImagePreview(data);
   return true;
@@ -187,18 +190,31 @@ export function showImagePreview(dataUrl: string): void {
   controls.style.cssText = "position:absolute;left:50%;bottom:18px;transform:translateX(-50%);display:flex;align-items:center;gap:2px;padding:4px;background:var(--vscode-editorWidget-background);border:1px solid var(--vscode-editorWidget-border, var(--vscode-panel-border));border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,.25);";
   copyBtn.style.cssText = zoomOut.style.cssText;
   copyBtn.onclick = async () => {
-    // Copy the original bytes, not the zoomed canvas: the clip stays exact.
-    // VS Code's clipboard API is text-only, so this webview path is the only
-    // image route; a failure surfaces as a toast instead of silence.
+    // Copy the original PNG bytes directly; transcode JPEG/WebP/GIF to lossless
+    // PNG because Chromium's async clipboard API only accepts image/png.
     let ok = false;
     try {
       if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
         // fetch() on data: URLs is blocked in webviews; decode via atob instead.
         const match = /^data:([^;]+);base64,(.*)$/s.exec(dataUrl);
         if (match) {
-          const bytes = Uint8Array.from(atob(match[2]), ch => ch.charCodeAt(0));
-          const blob = new Blob([bytes], { type: match[1] });
-          await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
+          let blob: Blob;
+          if (match[1].toLowerCase() === "image/png") {
+            const bytes = Uint8Array.from(atob(match[2]), ch => ch.charCodeAt(0));
+            blob = new Blob([bytes], { type: "image/png" });
+          } else {
+            if (!image.complete || !image.naturalWidth) await image.decode();
+            const canvas = document.createElement("canvas");
+            canvas.width = image.naturalWidth;
+            canvas.height = image.naturalHeight;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) throw new Error("Canvas context unavailable");
+            ctx.drawImage(image, 0, 0);
+            blob = await new Promise<Blob>((resolve, reject) => {
+              canvas.toBlob(result => (result ? resolve(result) : reject(new Error("PNG encode failed"))), "image/png");
+            });
+          }
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
           ok = true;
         }
       }
@@ -282,10 +298,18 @@ export function showImagePreview(dataUrl: string): void {
   close.innerHTML = CLOSE;
   close.setAttribute("aria-label", t("关闭图片预览"));
   const onResize = () => { if (overlay.isConnected && fit) paint(); };
+  const onWindowKeydown = (event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    dismiss();
+  };
   window.addEventListener("resize", onResize);
+  window.addEventListener("keydown", onWindowKeydown, true);
   const dismiss = () => {
     dismissImagePreview = undefined;
     window.removeEventListener("resize", onResize);
+    window.removeEventListener("keydown", onWindowKeydown, true);
     overlay.remove();
     (previous?.isConnected ? previous : document.getElementById("input"))?.focus();
   };
@@ -313,12 +337,23 @@ export function showImagePreview(dataUrl: string): void {
 
 /** Update extension-owned labels without touching attachment names or chat text. */
 export function refreshImageLabels(): void {
-  for (const button of document.querySelectorAll<HTMLButtonElement>(".user-images button")) {
-    button.title = `${t("查看图片")} · ${button.querySelector("span")?.textContent || ""}`;
+  for (const button of document.querySelectorAll<HTMLButtonElement>(".user-images button.image-chip, .user-images button.image-preview-btn")) {
+    const name = button.querySelector(".image-name")?.textContent || "";
+    button.title = `${t("查看图片")} · ${name}`;
+    button.setAttribute("aria-label", button.title);
+  }
+  for (const button of document.querySelectorAll<HTMLButtonElement>(".user-images .image-remove")) {
+    const removed = button.closest<HTMLElement>(".image-chip")?.dataset.removed === "1";
+    button.setAttribute("aria-label", removed ? t("恢复图片") : t("移除图片"));
   }
   const preview = document.getElementById("image-preview");
   preview?.setAttribute("aria-label", t("查看图片"));
-  preview?.querySelector("button")?.setAttribute("aria-label", t("关闭图片预览"));
+  preview?.querySelector("button.toolbar-btn")?.setAttribute("aria-label", t("关闭图片预览"));
   const image = preview?.querySelector("img");
   if (image) image.alt = t("查看图片");
+  const fitBtn = preview?.querySelector<HTMLButtonElement>(".image-zoom-fit");
+  if (fitBtn) {
+    fitBtn.textContent = t("适应窗口");
+    fitBtn.setAttribute("aria-label", t("适应窗口"));
+  }
 }

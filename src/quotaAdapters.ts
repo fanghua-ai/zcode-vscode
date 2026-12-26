@@ -727,12 +727,15 @@ function resetTimeAt(row: unknown, field: QuotaFieldMapping): number | null {
   if (!field.nextResetTimePath) return null;
   const value = readPointerValue(row, field.nextResetTimePath);
   if (typeof value === "string" && field.resetTimeFormat !== "unix-seconds" && field.resetTimeFormat !== "unix-milliseconds") {
-    const date = Date.parse(value);
-    return Number.isFinite(date) && date > 0 && date <= 8.64e15 ? date : null;
+    const trimmed = value.trim();
+    if (!/^\d+(?:\.\d+)?$/.test(trimmed) || field.resetTimeFormat === "iso") {
+      const date = Date.parse(value);
+      return Number.isFinite(date) && date > 0 && date <= 8.64e15 ? date : null;
+    }
   }
   const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : Number.NaN;
   if (!Number.isFinite(numeric) || numeric <= 0) return null;
-  const milliseconds = field.resetTimeFormat === "unix-seconds" || field.resetTimeFormat === "auto" && numeric < 1e12;
+  const milliseconds = field.resetTimeFormat === "unix-seconds" || (field.resetTimeFormat ?? "auto") === "auto" && numeric < 1e12;
   const normalized = milliseconds ? numeric * 1000 : numeric;
   return Number.isFinite(normalized) && normalized <= 8.64e15 ? normalized : null;
 }

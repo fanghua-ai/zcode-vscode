@@ -2943,3 +2943,45 @@ test("ready pushes model_initials_only and dragged folders attach as directory c
   await attachFiles([Uri.file(folder)], f.state.client, "A", 8, true, "edit-1");
   assert.equal(f.posted.some(message => message.type === "file_added"), false);
 });
+
+test("mixed explorer multi-selection adds both files and folders; editLast rejects stale guards cleanly", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-mixed-explorer-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fileA = path.join(root, "a.ts");
+  const dirB = path.join(root, "sub");
+  fs.writeFileSync(fileA, "export const a = 1;");
+  fs.mkdirSync(dirB);
+  const f = fixture();
+  t.after(f.dispose);
+  Object.assign(f.provider, { workspacePath: root });
+  Object.assign(f.state.client, { refreshSkillCatalog() {}, refreshSubagentCatalog() {} });
+  f.state.pushSessionState = async () => {};
+  await f.provider.insertExplorerResources([Uri.file(fileA) as unknown as vscode.Uri, Uri.file(dirB) as unknown as vscode.Uri]);
+  await f.state.onWebviewMessage({ type: "ready" });
+  assert.deepEqual(f.posted.filter(msg => msg.type === "addChip").map(msg => msg.chip), [
+    { path: fileA, relPath: "a.ts" },
+    { path: dirB, relPath: "sub", isDirectory: true },
+  ]);
+
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({
+    type: "editLast", sessionId: "A", viewGen: f.state.switchTicket + 9,
+    editRequestId: "edit-stale", commandId: "cmd-stale", rowId: 1, entityId: "user-1", text: "updated",
+  });
+  assert.equal(f.posted.some(msg => msg.type === "query_edit_rejected" && msg.editRequestId === "edit-stale"), true);
+
+  let rewritten = "";
+  (f.state.client as unknown as { editUserQuery: (_target: unknown, text: string) => Promise<void> }).editUserQuery = async (_target, text) => { rewritten = text; };
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({
+    type: "editLast", sessionId: "A", viewGen: f.state.switchTicket,
+    editRequestId: "edit-archived-ref", commandId: "cmd-archived-ref", rowId: 1, entityId: "user-1",
+    text: "follow up", sessionRefs: [{ sessionId: "sess_archived_missing", title: "Old Archived Chat" }],
+  });
+  assert.match(rewritten, /\[#Old Archived Chat\]\(#sess_archived_missing\)/);
+  assert.equal(f.posted.some(msg => msg.type === "query_rewound" && msg.editRequestId === "edit-archived-ref"), true);
+
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({ type: "openMarkdownFile", path: dirB, sessionId: "A" });
+  assert.equal(recoveryCalls.at(-1)?.command, "revealInExplorer");
+});

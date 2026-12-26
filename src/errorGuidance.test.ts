@@ -38,6 +38,11 @@ test("common diagnostics map to actionable recovery instead of log-only errors",
   assert.notEqual(errorGuidance("会话同步失败").category,"compatibility");
   assert.equal(errorGuidance("会话同步失败：401 Unauthorized").category,"login");
   assert.equal(errorGuidance("Session sync failed: ZCode error -32602: Invalid params").category,"compatibility");
+  assert.equal(errorGuidance("会话同步失败：request timed out").category,"synchronization");
+  assert.equal(errorGuidance("已设置的 zcode.binaryPath 是目录，请填写 resources/glm/zcode.cjs 的完整路径：/opt/ZCode").category,"installation");
+  assert.equal(errorGuidance("無可用模型").category,"model");
+  assert.equal(errorGuidance("無法沿用目前 ZCode 桌面端登入。").category,"login");
+  assert.equal(errorGuidance("Connected on port 40100 in 11130ms").category,"general");
   assert.notEqual(errorGuidance("Model API returned invalid params").category,"compatibility");
   assert.match(errorGuidance('ZCode error -32602: Invalid params').hint,/回退到之前可用的桌面端版本/);
 });

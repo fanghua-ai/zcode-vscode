@@ -25,29 +25,29 @@ export function errorGuidance(message: string, stage?: RecoveryStage): ErrorGuid
     category:"installation", title:"没有找到 ZCode 安装文件", action:"binaryPath", label:"设置 ZCode 路径",
     hint:"请确认已安装 ZCode。自定义安装位置请在设置 zcode.binaryPath 中填写 resources/glm/zcode.cjs 的完整路径，而不是安装文件夹；保存后重新连接。",
   };
-  if (/1113|余额不足|无可用资源包|insufficient.*(?:balance|quota)|quota|rate.?limit|\b429\b|额度.*(?:不足|用尽)/i.test(message)) return {
+  if (/\b1113\b|余额不足|餘額不足|无可用资源包|無可用資源包|insufficient.*(?:balance|quota)|quota|rate.?limit|\b429\b|额度.*(?:不足|用尽)|額度.*(?:不足|用盡)/i.test(message)) return {
     category:"quota", title:"当前额度暂时无法使用", action:"retry", label:"重新读取登录",
     hint:"请在桌面端检查剩余额度和重置时间。可以稍后重试，或切换到仍有额度的项目后重新读取登录。",
   };
-  if (/401|403|unauthorized|oauth|login|credentials|api.?key|登录|凭据|憑證|鉴权|无法复用团队套餐|無法沿用團隊方案|Could not reuse/i.test(message)) return {
+  if (/\b(?:401|403)\b|unauthorized|oauth|login|credentials|api.?key|API\s*金鑰|登录|登入|凭据|憑據|憑證|鉴权|無法沿用|无法复用团队套餐|無法沿用團隊方案|Could not reuse/i.test(message)) return {
     category:"login", title:"需要重新确认 ZCode 登录", action:"retry", label:"重新读取登录",
     hint:"请打开 ZCode 桌面端，确认已登录且当前项目有可用模型，再点击重新读取登录后重试。",
   };
-  if (/-32031|no.*(?:available |usable )?model|没有.*模型|模型.*(?:不可用|未就绪)|无可用模型|model.*(?:unavailable|not.?found|not.*available|no longer.*available)|provider\.notInRegistry|config\.invalid/i.test(message)) return {
+  if (/-32031|no.*(?:available |usable )?model|[没沒]有.*模型|模型.*(?:不可用|未就绪|未就緒)|[无無]可用模型|model.*(?:unavailable|not.?found|not.*available|no longer.*available)|provider\.notInRegistry|config\.invalid/i.test(message)) return {
     category:"model", title:"模型尚未准备好", action:"pickModel", label:"切换模型",
     hint:"请先重新选择一次模型后重试。若仍没有可用模型，请在桌面端确认模型能正常对话，再重新读取登录。",
-  };
-  if (/ETIMEDOUT|ECONN|ENOTFOUND|fetch failed|network|timed? ?out|timeout|网络|超时|process exited|进程已退出|app-server.*退出/i.test(message)) return {
-    category:"network", title:"暂时无法连接到 ZCode 或模型服务", action:"retry", label:"重新连接",
-    hint:"请检查网络、代理和桌面端是否能正常对话，再重新连接后重试。",
-  };
-  if (/EACCES|EPERM|permission denied|access denied|拒绝访问|权限不足/i.test(message)) return {
-    category:"access", title:"当前文件或目录无法访问", action:"retry", label:"重新连接",
-    hint:"请检查工作区、ZCode 安装目录和用户数据目录的读写权限，以及是否被安全软件拦截，处理后重试。",
   };
   if (/会话同步失败|會話同步失敗|Session sync failed/i.test(message)) return {
     category:"synchronization", title:"会话暂时未能同步", action:"retry", label:"重新连接",
     hint:"请重新连接以恢复当前会话的聊天记录。若仍无法同步，请复制诊断信息并反馈。",
+  };
+  if (/ETIMEDOUT|ECONN|ENOTFOUND|fetch failed|network|timed? ?out|timeout|网络|網路|超时|逾時|process exited|进程已退出|處理程序已結束|app-server.*(?:退出|結束)/i.test(message)) return {
+    category:"network", title:"暂时无法连接到 ZCode 或模型服务", action:"retry", label:"重新连接",
+    hint:"请检查网络、代理和桌面端是否能正常对话，再重新连接后重试。",
+  };
+  if (/EACCES|EPERM|permission denied|access denied|拒绝访问|拒絕存取|权限不足|權限不足/i.test(message)) return {
+    category:"access", title:"当前文件或目录无法访问", action:"retry", label:"重新连接",
+    hint:"请检查工作区、ZCode 安装目录和用户数据目录的读写权限，以及是否被安全软件拦截，处理后重试。",
   };
   if (stage === "create") return {
     category: "create", title: "未能创建新会话", hint: "请重试新建会话。若问题持续，请展开错误详情并复制脱敏日志反馈。",

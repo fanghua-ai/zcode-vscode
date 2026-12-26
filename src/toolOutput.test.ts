@@ -91,3 +91,17 @@ test("complete JSON followed by tool log text is preserved instead of truncating
   const raw = '{"stdout":"build started"}\nERROR: process killed';
   assert.equal(formatToolOutput(raw), raw);
 });
+
+test("full web-reader JSON preserves title, URL, description and content together", () => {
+  const raw = JSON.stringify({
+    title: "API Guide",
+    url: "https://example.test/api",
+    description: "Short overview.",
+    content: "Detailed body text.",
+  });
+  const output = formatToolOutput(raw);
+  assert.match(output, /API Guide/);
+  assert.match(output, /https:\/\/example\.test\/api/);
+  assert.match(output, /Short overview\./);
+  assert.match(output, /Detailed body text\./);
+});

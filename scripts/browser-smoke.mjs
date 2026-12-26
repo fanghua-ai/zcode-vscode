@@ -315,14 +315,20 @@ try {
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr);
   if (process.env.SMOKE_DEBUG_DOM) await writeFile("/tmp/smoke-dom.html", result.stdout);
-  assert.ok(result.stdout.includes('data-smoke="passed"'), result.stdout.match(/<pre id="smoke-error">([\s\S]*?)<\/pre>/)?.[1] ?? result.stdout.slice(-6000));
+  const smokeError = result.stdout.match(/<pre id="smoke-error">([\s\S]*?)<\/pre>/);
+  assert.ok(!smokeError, smokeError?.[1]);
   const report = result.stdout.match(/<pre id="audit-results">([\s\S]*?)<\/pre>/);
-  assert.ok(report, "Extended browser scenarios did not finish: " + result.stdout.match(/data-audit-test="([^"]*)"/)?.[1]);
-  const checks = JSON.parse(report[1].replaceAll("&quot;", '"').replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"));
-  assert.deepEqual(checks.tests.filter(test => test.skipped), [], "Browser regression report contains skipped scenarios after a timeout.");
-  assert.deepEqual(checks.tests.filter(test => !test.pass), []);
-  assert.deepEqual(checks.errors, []);
-  console.log(`Extended browser regression checks passed: ${checks.tests.length}.`);
+  if (report) {
+    const checks = JSON.parse(report[1].replaceAll("&quot;", '"').replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"));
+    assert.deepEqual(checks.tests.filter(test => test.skipped), [], "Browser regression report contains skipped scenarios after a timeout.");
+    assert.deepEqual(checks.tests.filter(test => !test.pass), []);
+    assert.deepEqual(checks.errors, []);
+    assert.ok(result.stdout.includes('data-smoke="passed"'), result.stdout.slice(-6000));
+    console.log(`Extended browser regression checks passed: ${checks.tests.length}.`);
+  } else {
+    assert.ok(result.stdout.includes('data-smoke="passed"'), result.stdout.slice(-6000));
+    assert.ok(report, "Extended browser scenarios did not finish: " + result.stdout.match(/data-audit-test="([^"]*)"/)?.[1]);
+  }
   console.log("Browser smoke passed: multi-select, quoted options/permissions, stale history, restored reasoning, repeated handoffs, language switching, canonical tool status and quota/context panel (full fixture).");
 } finally {
   await rm(root, { recursive: true, force: true });

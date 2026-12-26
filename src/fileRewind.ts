@@ -28,7 +28,14 @@ export function planFileRewind(
   current: string | null,
   patches: readonly StructuredPatch[],
 ): FileRewindPlan {
-  if (action === "delete") return current === null ? { action: "error", reason: "missing" } : { action: "delete" };
+  if (action === "delete") {
+    if (current === null) return { action: "error", reason: "missing" };
+    if (patches.length) {
+      const before = reverseApplyGitText(current, patches);
+      if (before !== "") return { action: "error", reason: "stale" };
+    }
+    return { action: "delete" };
+  }
   if (current !== null) {
     const before = reverseApplyGitText(current, patches);
     return before === null ? { action: "error", reason: "stale" } : { action: "write", content: before };

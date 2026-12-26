@@ -12,6 +12,7 @@ import { t, setUiLanguage, getUiLanguage, resolveUiLanguage, relocalizeUiText, t
 import { ComposerDrafts, type ComposerDraft, type SkillReference, type AgentReference } from "../composerDrafts";
 import { renderMarkdown } from "./markdown";
 import { localMarkdownFileLink } from "../markdownFileLink";
+import { parseGoalCommand } from "../goalCommand";
 import { QuestionAnswers } from "../userInput";
 import { MAX_MESSAGE_REFERENCES, parseWebviewMessage } from "../webviewMessages";
 import type { FileChange } from "../toolFiles";
@@ -333,6 +334,7 @@ let currentAssistantEl: HTMLElement | null = null;
 type OverlayMode = "sessions" | "models" | "setup-models" | "mode" | "thought";
 let overlayMode: OverlayMode | null = null;
 let showArchived = false;
+let renderedArchived = false;
 let sessions: Session[] = [];
 let referenceSessions: SessionReference[] = [];
 let sessionListHasMore = false;
@@ -510,11 +512,13 @@ function restoreComposerDraft(draft: ComposerDraft): void {
   draftPlanEnabled = draft.planEnabled === true;
   const restored = draft.skills?.length ? { text: draft.text, skills: draft.skills } : extractLeadingSkills(draft.text);
   const persisted = /^\/([a-zA-Z][a-zA-Z0-9_-]*) ([\s\S]*)$/.exec(restored.text);
-  const known = !!persisted && slashCommands.some(item => item.name === persisted[1]);
-  activeCommand = persisted && persisted[1].toLowerCase() !== "plan" && (known || !slashCommands.length) ? persisted[1] : undefined;
+  const matched = persisted ? slashCommands.find(item => item.name.toLowerCase() === persisted[1].toLowerCase()) : undefined;
+  activeCommand = persisted && persisted[1].toLowerCase() !== "plan" && (matched || !slashCommands.length)
+    ? (matched?.name ?? persisted[1])
+    : undefined;
   input.value = activeCommand ? persisted![2] : restored.text;
   if (activeCommand) {
-    const entry = slashCommands.find(item => item.name === activeCommand);
+    const entry = slashCommands.find(item => item.name.toLowerCase() === activeCommand!.toLowerCase());
     input.placeholder = entry ? commandDescription(entry) : composerPlaceholder();
   } else input.placeholder = composerPlaceholder();
   updateActiveCommandChip();
@@ -800,10 +804,10 @@ function alignQuestionToTop(question: HTMLElement): void {
   const delta = question.getBoundingClientRect().top - edge;
   stickToBottom = false;
   cancelPromptFollow();
+  updateJumpLatest();
   if (Math.abs(delta) < 1) return;
   ignoreScroll = true;
   messagesEl.scrollTop += delta;
-  updateJumpLatest();
   const epoch = messageEpoch;
   requestAnimationFrame(() => {
     if (epoch !== messageEpoch) return;
@@ -914,11 +918,15 @@ function refreshPendingAction(): void {
 
 function revealPrompt(el: HTMLElement, focus = false): void {
   if (!el.isConnected || el.classList.contains("resolved") || !messagesEl.contains(el)) return;
+  if (focus && (el.classList.contains("turn-hidden") || el.closest(".turn-hidden"))) {
+    expandTurn(el);
+  }
   const fold = el.closest<HTMLElement>(".work-fold");
   if (fold) {
     if (!focus && fold.dataset.userToggle === "closed") return;
     if (focus) fold.dataset.userToggle = "open";
     fold.classList.add("open");
+    paintWorkFold(fold);
     workBody(fold).scrollTop = workBody(fold).scrollHeight;
   }
   // The action row can be below a very long command. Reveal controls, not just
@@ -1141,7 +1149,7 @@ function ensureWorkingIndicator(): void {
 }
 
 function composerHasText(): boolean {
-  return input.value.trim().length > 0 || imageDrafts.length > 0 || selectedSkills.length > 0 || selectedAgents.length > 0;
+  return input.value.trim().length > 0 || Boolean(activeCommand) || imageDrafts.length > 0 || selectedSkills.length > 0 || selectedAgents.length > 0;
 }
 
 function updateComposerActions(): void {
@@ -1284,8 +1292,16 @@ function applyUsageVisibility(): void {
   usagePanel.hidden = !enabled || !usagePanelOpen;
   const label = usagePanelOpen ? t("收起额度与上下文") : t("展开额度与上下文");
   contextMeter.title = enabled ? label : "";
-  contextMeter.setAttribute("aria-label", label);
-  contextMeter.setAttribute("aria-expanded", String(enabled && usagePanelOpen));
+  contextMeter.setAttribute("aria-label", enabled ? label : t("上下文窗口"));
+  if (enabled) {
+    contextMeter.tabIndex = 0;
+    contextMeter.setAttribute("aria-controls", "usage-panel");
+    contextMeter.setAttribute("aria-expanded", String(usagePanelOpen));
+  } else {
+    contextMeter.tabIndex = -1;
+    contextMeter.removeAttribute("aria-controls");
+    contextMeter.removeAttribute("aria-expanded");
+  }
   const showContext = document.documentElement.dataset.showContextRing !== "false";
   const showFiveHour = document.documentElement.dataset.showFiveHourRing !== "false" && !fiveHourRingTip.hidden;
   contextMeter.hidden = !enabled && !showContext && !showFiveHour;
@@ -1295,8 +1311,7 @@ function tipLines(lines: Array<string | undefined>): string {
   return lines.filter((line): line is string => !!line && line.trim().length > 0).join("\n");
 }
 function setTip(el: HTMLElement, text: string): void {
-  if (text) el.title = text;
-  else el.removeAttribute("title");
+  setTitled(el, text);
 }
 
 function ensureQuotaCell(index: number): HTMLElement {
@@ -1712,9 +1727,18 @@ function clearMessages(): void {
   syncQuestionRail();
 }
 
+function cleanUserProse(el: HTMLElement): string {
+  const raw = el.dataset.rawText;
+  if (raw) {
+    const parsed = parsePromptDisplay(raw);
+    const body = parsed.body.trim();
+    if (body) return body;
+  }
+  return (el.querySelector(".user-body")?.textContent || raw || "").trim();
+}
+
 function questionLabel(el: HTMLElement): string {
-  const body = el.querySelector(".user-body");
-  const text = (body?.textContent || el.dataset.rawText || "").replace(/\s+/g, " ").trim();
+  const text = cleanUserProse(el).replace(/\s+/g, " ").trim();
   return text || t("（无文字）");
 }
 
@@ -1879,6 +1903,9 @@ function updateQuestionRailActive(): void {
   markActiveQuestion(active.dataset.jump || "", !questionDrag && !questionRail.matches(":hover"));
 }
 
+let jumpScrollTimer = 0;
+let jumpFlashTimer = 0;
+
 function jumpToQuestion(id: string): void {
   releaseCompletedReveal();
   cancelPromptFollow();
@@ -1905,9 +1932,14 @@ function jumpToQuestion(id: string): void {
   updateJumpLatest();
   messagesEl.querySelectorAll(".jump-flash").forEach((node) => node.classList.remove("jump-flash"));
   el.classList.add("jump-flash");
-  window.setTimeout(() => el.classList.remove("jump-flash"), 1400);
-  window.setTimeout(() => {
+  window.clearTimeout(jumpFlashTimer);
+  jumpFlashTimer = window.setTimeout(() => el.classList.remove("jump-flash"), 1400);
+  window.clearTimeout(jumpScrollTimer);
+  jumpScrollTimer = window.setTimeout(() => {
+    jumpScrollTimer = 0;
     ignoreScroll = false;
+    stickToBottom = isNearBottom();
+    updateJumpLatest();
     updateQuestionRailActive();
   }, 400);
 }
@@ -1943,7 +1975,9 @@ function isTurnPiece(el: HTMLElement): boolean {
     el.classList.contains("ask-card") ||
     el.classList.contains("git-changes") ||
     el.classList.contains("msg-meta") ||
-    el.classList.contains("work-fold")
+    el.classList.contains("work-fold") ||
+    el.classList.contains("goal-mark") ||
+    el.classList.contains("compact-mark")
   );
 }
 
@@ -2033,9 +2067,10 @@ function ensureCollapseButton(turn: HTMLElement[]): void {
 
 function foldSource(el: HTMLElement): string {
   if (el.classList.contains("tool-call")) return "";
-  const nodes = el.classList.contains("user")
-    ? [...el.querySelectorAll(".user-body")]
-    : [...el.querySelectorAll(":scope > .md")];
+  if (el.classList.contains("user")) {
+    return cleanUserProse(el).replace(/\s+/g, " ").trim();
+  }
+  const nodes = [...el.querySelectorAll(":scope > .md")];
   return nodes
     .map((node) => node.textContent || "")
     .join(" ")
@@ -2044,13 +2079,20 @@ function foldSource(el: HTMLElement): string {
 }
 
 function expandTurn(el: HTMLElement): void {
-  const turn = groupTurns().find((items) => items.includes(el));
+  const turn = groupTurns().find((items) => items.some((item) => item === el || item.contains(el)));
   if (!turn) return;
   pinActiveQuestionUntil = 0;
   if (allTurnsCollapsed) resetAllTurnCollapse();
   turn[0].dataset.turnOpen = "1";
   unfoldElements(turn);
+  const prev = turn[0].previousElementSibling;
+  if (prev instanceof HTMLElement && prev.classList.contains("model-mark")) prev.classList.remove("turn-hidden");
   ensureCollapseButton(turn);
+  for (const item of turn) {
+    if (item.classList.contains("user") && !item.classList.contains("queued")) {
+      syncQuestionFoldControl(item, item.dataset.questionExpanded === "1");
+    }
+  }
   requestAnimationFrame(updateQuestionRailActive);
 }
 
@@ -2065,6 +2107,7 @@ function foldOldTurns(): void {
   // Pagination can insert content between an old bar and its first element.
   // Rebuild all bars so no detached/stale turn remains clickable.
   messagesEl.querySelectorAll(":scope > .turn-fold-bar").forEach(bar => bar.remove());
+  messagesEl.querySelectorAll<HTMLElement>(":scope > .model-mark.turn-hidden").forEach(mark => mark.classList.remove("turn-hidden"));
   const turns = groupTurns();
   const userTurns = turns.filter((turn) =>
     turn.some((el) => el.classList.contains("user") && !el.classList.contains("queued"))
@@ -2090,6 +2133,10 @@ function foldOldTurns(): void {
     bar.append(label, makeChevron(false));
     bar.addEventListener("click", () => expandTurn(turn[0]));
     turn[0].before(bar);
+    const beforeBar = bar.previousElementSibling;
+    if (beforeBar instanceof HTMLElement && beforeBar.classList.contains("model-mark")) {
+      beforeBar.classList.add("turn-hidden");
+    }
     for (const el of turn) {
       el.classList.add("turn-hidden");
       const questionFold = messageAction(el, ".question-fold-btn");
@@ -2169,6 +2216,7 @@ function restoreTurnViewport(anchor: typeof preCollapseViewport): void {
 }
 
 function toggleAllTurns(): void {
+  releaseCompletedReveal();
   pinActiveQuestionUntil = 0;
   const turns = groupTurns();
   if (allTurnsCollapsed) {
@@ -2204,19 +2252,31 @@ function toggleAllTurns(): void {
   });
 }
 
-function errorActions(guidance: ErrorGuidance, allowRetryLast: boolean): Array<{ act: string; label: string }> {
+function errorActions(guidance: ErrorGuidance, allowRetryLast: boolean, hasRetryTarget = false): Array<{ act: string; label: string }> {
   const actions: Array<{ act:string; label:string }> = [{ act: guidance.action, label: guidance.label }];
-  if (allowRetryLast && sentQuestions().at(-1)) actions.push({ act: "retryLast", label: "重试" });
+  if (allowRetryLast && (hasRetryTarget || sentQuestions().at(-1))) actions.push({ act: "retryLast", label: "重试" });
   if (guidance.action !== "retry") actions.push({ act: "retry", label: guidance.category === "model" || guidance.category === "general" ? "重新读取登录" : "重新连接" });
   actions.push({ act: "showLog", label: "打开日志" }, { act: "copyDiagnostics", label: "复制诊断信息" }, { act: "community", label: "社区提问" });
   return actions;
 }
 
-function addErrorMessage(text: string, rejectedDraft?: ComposerDraft, allowRetryLast = true, guidance = errorGuidance(text)): void {
+function addErrorMessage(
+  text: string,
+  rejectedDraft?: ComposerDraft,
+  allowRetryLast = true,
+  guidance = errorGuidance(text),
+  rejectedPrompt?: { text: string; images: ImageAttachment[]; chips: ContextChip[]; sessionRefs: SessionReference[] }
+): void {
   const question = sentQuestions().at(-1);
   const ownerSessionId = currentSessionId;
   const ownerViewGen = viewGen;
-  const failedPrompt = question?.dataset.retryText ?? question?.dataset.rawText;
+  const failedPrompt = rejectedPrompt?.text ?? question?.dataset.retryText ?? question?.dataset.rawText;
+  const failedImages = rejectedPrompt?.images ?? readImageAttachments(JSON.parse(question?.dataset.images || "[]"));
+  const failedChips = rejectedPrompt?.chips ?? (() => {
+    try { return JSON.parse(question?.dataset.retryChips || "[]") as ContextChip[]; } catch { return []; }
+  })();
+  const failedSessionRefs = rejectedPrompt?.sessionRefs ?? [];
+  const hasRetryTarget = !!(failedPrompt || failedImages.length);
   finalizeAssistantMessage();
   const empty = messagesEl.querySelector(".empty");
   empty?.remove();
@@ -2224,7 +2284,7 @@ function addErrorMessage(text: string, rejectedDraft?: ComposerDraft, allowRetry
   const el = document.createElement("div");
   el.className = "message error";
   el.dataset.sessionId = ownerSessionId;
-  const actions = errorActions(guidance, allowRetryLast)
+  const actions = errorActions(guidance, allowRetryLast, hasRetryTarget)
     .map(
       (a) =>
         `<button type="button" data-act="${escapeText(a.act)}" ${uiLabelAttributes(a.label)}>${escapeText(t(a.label))}</button>`
@@ -2238,17 +2298,18 @@ function addErrorMessage(text: string, rejectedDraft?: ComposerDraft, allowRetry
     btn.addEventListener("click", () => {
       if (currentSessionId !== ownerSessionId || viewGen !== ownerViewGen) return;
       const act = btn.dataset.act;
-      if (act === "retryLast" && question && (failedPrompt || readImageAttachments(JSON.parse(question.dataset.images || "[]")).length)) {
+      if (act === "retryLast" && (failedPrompt || failedImages.length)) {
         if (holdStreams || isGenerating || !sessionConnected) return;
-        const images = readImageAttachments(JSON.parse(question?.dataset.images || "[]"));
+        const images = failedImages;
         const commandId = crypto.randomUUID();
-        const request = { type: "retryLast", commandId, sessionId: ownerSessionId, text: failedPrompt || "", chips: [], attachments: images,
+        const request = { type: "retryLast", commandId, sessionId: ownerSessionId, text: failedPrompt || "", chips: failedChips,
+          ...(failedSessionRefs.length ? { sessionRefs: failedSessionRefs } : {}), attachments: images,
           ...(rejectedDraft ? { recoveryText: rejectedDraft.text, ...(rejectedDraft.planEnabled ? { planMode: true } : {}) } : {}) };
         if (!validateSendRequest(request)) return;
         btn.disabled = true;
         const { text: retryText, skills } = extractLeadingSkills(failedPrompt || "");
         const draft = rejectedDraft ?? {
-          ...extractLeadingAgents(retryText), skills, chips: [],
+          ...extractLeadingAgents(retryText), skills, chips: failedChips,
           images: images.map(image => ({ ...image, id: crypto.randomUUID(), sessionId: ownerSessionId, status: "ready" as const })),
         };
         if (rejectedDraft) persistComposerDraft();
@@ -2259,7 +2320,7 @@ function addErrorMessage(text: string, rejectedDraft?: ComposerDraft, allowRetry
           restoreComposerDraft({ text: "", chips: [] });
           persistComposerDraft();
         }
-        addUserMessage(failedPrompt || "", [], false, undefined, undefined, undefined, undefined, images);
+        addUserMessage(failedPrompt || "", failedChips, false, undefined, undefined, undefined, commandId, images, undefined, false, failedSessionRefs);
         setGenerating(true);
         post(request);
       } else if (act === "showLog") post({ type: "showLog" });
@@ -2307,7 +2368,10 @@ function addUserMessage(
   el.dataset.images = JSON.stringify(images);
   const shownSessionRefs = sessionRefs.length ? sessionRefs : parsed.sessionRefs;
   el.dataset.sessionRefs = JSON.stringify(shownSessionRefs);
-  el.dataset.retryText = parsed.sessionRefs.length ? text : chips.length || sessionRefs.length ? buildPrompt(text, chips, sessionRefs) : text;
+  const dynamicWholeFileChips = chips.filter(chip => !chip.hidden && !chip.isDirectory && chip.snapshot === undefined && !chip.selectionStart);
+  const inlineRetryChips = chips.filter(chip => !dynamicWholeFileChips.includes(chip));
+  if (dynamicWholeFileChips.length) el.dataset.retryChips = JSON.stringify(dynamicWholeFileChips);
+  el.dataset.retryText = parsed.sessionRefs.length ? text : inlineRetryChips.length || sessionRefs.length ? buildPrompt(text, inlineRetryChips, sessionRefs) : text;
   const parsedSkills = parsed.chips.filter(chip => chip.label.startsWith("$"));
   const shown = chips.length
     ? chips
@@ -2378,10 +2442,11 @@ function sameQuery(el: HTMLElement, serverText: string, images: ImageAttachment[
   const server = serverText.trim();
   const raw = (el.dataset.rawText || "").trim();
   if (raw && raw === server) return true;
-  const shown = (el.querySelector(".user-body")?.textContent || "").trim();
   const parsed = parsePromptDisplay(server).body.trim();
+  if (raw && parsed && parsePromptDisplay(raw).body.trim() === parsed) return true;
+  const shown = (el.querySelector(".user-body")?.textContent || "").trim();
   if (shown && parsed && shown === parsed) return true;
-  if (raw && server.endsWith(raw)) return true;
+  if (raw && (server.endsWith("\n\n" + raw) || server.endsWith("\n" + raw))) return true;
   return false;
 }
 
@@ -2655,6 +2720,9 @@ async function addEditImageFile(el: HTMLElement, file: File): Promise<void> {
     if (!chip.isConnected || owner !== draftSessionId || editRequestId !== el.dataset.editRequestId) return;
     if (!thumbnail) {
       chip.dataset.status = "error";
+      const label = chip.querySelector<HTMLElement>(".image-name");
+      if (label) label.textContent = t("图片添加失败，请重新添加。");
+      chip.title = `${t("图片添加失败，请重新添加。")} · ${file.name || "image.png"}`;
       showToast(t("图片无法解码，请选择有效的图片。"));
       return;
     }
@@ -2663,14 +2731,22 @@ async function addEditImageFile(el: HTMLElement, file: File): Promise<void> {
     const img = document.createElement("img");
     img.src = thumbnail;
     img.alt = "";
-    preview?.replaceChildren(img);
+    const label = document.createElement("span");
+    label.className = "image-name";
+    label.textContent = file.name || "image.png";
+    preview?.replaceChildren(img, label);
     if (preview instanceof HTMLButtonElement) {
       preview.disabled = false;
       preview.onclick = event => { event.stopPropagation(); showDraftPreview({ id, sessionId: draftSessionId, fileName: file.name || "image.png", mime: file.type, bytes: file.size, status: "uploading" }); };
     }
     post({ type: "uploadImage", imageId: id, sessionId: owner, fileName: file.name, dataUrl, edit:true, editRequestId });
   } catch {
-    if (chip.isConnected) chip.dataset.status = "error";
+    if (chip.isConnected) {
+      chip.dataset.status = "error";
+      const label = chip.querySelector<HTMLElement>(".image-name");
+      if (label) label.textContent = t("图片添加失败，请重新添加。");
+      chip.title = `${t("图片添加失败，请重新添加。")} · ${file.name || "image.png"}`;
+    }
     showToast(t("图片添加失败，请重新添加。"));
   }
 }
@@ -2678,8 +2754,13 @@ async function addEditImageFile(el: HTMLElement, file: File): Promise<void> {
 function bindEditImageInput(el: HTMLElement, ta: HTMLTextAreaElement): void {
   const take = (files: File[], event: Event) => {
     if (ta.readOnly) { event.preventDefault(); return; }
+    if (!files.length) return;
     const images = files.filter(file => file.type.startsWith("image/"));
-    if (!images.length) return;
+    if (!images.length) {
+      event.preventDefault();
+      showToast(t("请选择 PNG、JPEG、WebP 或 GIF 图片。"));
+      return;
+    }
     event.preventDefault();
     for (const image of images) void addEditImageFile(el, image);
   };
@@ -2718,6 +2799,9 @@ function applyEditImageMessage(msg: { type?: string; edit?: boolean; sessionId?:
   }
   if (msg.type === "image_failed") {
     chip.dataset.status = "error";
+    const label = chip.querySelector<HTMLElement>(".image-name");
+    if (label) label.textContent = t("图片添加失败，请重新添加。");
+    chip.title = `${t("图片添加失败，请重新添加。")} · ${chip.title}`;
     showToast(msg.message || t("图片添加失败，请重新添加。"));
     return true;
   }
@@ -2725,14 +2809,21 @@ function applyEditImageMessage(msg: { type?: string; edit?: boolean; sessionId?:
     const attachment = readImageAttachments([msg.attachment])[0];
     if (!attachment) {
       chip.dataset.status = "error";
+      const label = chip.querySelector<HTMLElement>(".image-name");
+      if (label) label.textContent = t("图片添加失败，请重新添加。");
       showToast(t("图片添加失败，请重新添加。"));
       return true;
     }
     chip.dataset.status = "ready";
     chip.dataset.attachment = JSON.stringify(attachment);
+    chip.title = attachment.fileName;
     const preview = chip.querySelector(".image-preview-btn");
+    const existingLabel = preview?.querySelector<HTMLElement>(".image-name");
+    if (existingLabel) existingLabel.textContent = attachment.fileName;
     if (preview instanceof HTMLButtonElement) {
       preview.disabled = false;
+      preview.title = `${t("查看图片")} · ${attachment.fileName}`;
+      preview.setAttribute("aria-label", preview.title);
       preview.onclick = event => {
         event.stopPropagation();
         if (!showDraftPreview({ id: msg.imageId!, sessionId: draftSessionId, fileName: attachment.fileName, mime: attachment.mime, bytes: attachment.bytes, status: "ready", ref: attachment.ref })) {
@@ -2747,7 +2838,10 @@ function applyEditImageMessage(msg: { type?: string; edit?: boolean; sessionId?:
         const img = document.createElement("img");
         img.src = thumbnail;
         img.alt = "";
-        preview?.replaceChildren(img);
+        const label = document.createElement("span");
+        label.className = "image-name";
+        label.textContent = attachment.fileName;
+        preview?.replaceChildren(img, label);
       });
     }
     return true;
@@ -2860,6 +2954,29 @@ function beginUserEdit(el: HTMLElement): void {
   ta.setSelectionRange(ta.value.length, ta.value.length);
 }
 
+function refreshUserChipsFromText(el: HTMLElement, text: string): void {
+  const parsed = parsePromptDisplay(text);
+  const fileHtml = parsed.chips.filter(c => !c.label.startsWith("$")).map(c =>
+    `<span class="ctx-chip" title="${escapeText(c.title)}">${c.label.endsWith("/") ? FOLDER_REF_ICON : ""}<span>${escapeText(c.label)}</span></span>`
+  ).join("");
+  const sessionRefHtml = parsed.sessionRefs.map(reference =>
+    `<span class="ctx-chip session-ref-chip" title="${escapeText(reference.title)}">${SESSION_REF_ICON}<span>${escapeText(reference.title)}</span></span>`
+  ).join("");
+  const existing = el.querySelector<HTMLElement>(":scope > .user-chips");
+  if (!fileHtml && !sessionRefHtml) {
+    existing?.remove();
+    return;
+  }
+  const container = existing ?? document.createElement("div");
+  container.className = "user-chips";
+  container.innerHTML = `${fileHtml}${sessionRefHtml}`;
+  if (!existing) {
+    const images = el.querySelector(":scope > .user-images");
+    if (images) images.after(container);
+    else el.prepend(container);
+  }
+}
+
 function cancelUserEdit(el: HTMLElement): void {
   el.classList.remove("editing");
   delete el.dataset.editRequestId;
@@ -2867,11 +2984,11 @@ function cancelUserEdit(el: HTMLElement): void {
   el.style.removeProperty("width");
   const text = el.dataset.serverText || el.dataset.rawText || "";
   const ta = el.querySelector(".user-edit");
-  const parsed = parsePromptDisplay(text);
   const body = document.createElement("div");
   body.className = "user-body";
-  body.innerHTML = renderSubmittedBody(text);
+  body.innerHTML = renderSubmittedBody(text, true);
   ta?.replaceWith(body);
+  refreshUserChipsFromText(el, text);
   disarmEditImageRemoval(el);
   el.querySelector(".user-actions")?.remove();
   const pen = messageAction(el, ".turn-edit-btn");
@@ -2932,12 +3049,13 @@ function applyQueryRewind(el: HTMLElement, text: string, attachments: ImageAttac
   const ta = el.querySelector(".user-edit");
   const body = document.createElement("div");
   body.className = "user-body";
-  body.innerHTML = renderSubmittedBody(text);
+  body.innerHTML = renderSubmittedBody(text, true);
   if (ta) ta.replaceWith(body);
   else {
     const existing = el.querySelector(".user-body");
-    if (existing) existing.innerHTML = renderSubmittedBody(text);
+    if (existing) existing.innerHTML = renderSubmittedBody(text, true);
   }
+  refreshUserChipsFromText(el, text);
   disarmEditImageRemoval(el);
   el.dataset.images = JSON.stringify(attachments);
   delete el.dataset.imageSignature;
@@ -2946,7 +3064,12 @@ function applyQueryRewind(el: HTMLElement, text: string, attachments: ImageAttac
   let node = el.nextElementSibling;
   while (node) {
     const next = node.nextElementSibling;
-    if (!node.classList.contains("queued")) node.remove();
+    const isOwnMeta = node instanceof HTMLElement
+      && node.classList.contains("msg-meta")
+      && node.classList.contains("outside")
+      && !!el.dataset.jump
+      && node.dataset.anchor === el.dataset.jump;
+    if (!node.classList.contains("queued") && !isOwnMeta) node.remove();
     node = next;
   }
   currentAssistantEl = null;
@@ -2983,10 +3106,8 @@ function previewCandidatesForTurn(bubble: HTMLElement): string[] {
   for (const assistant of assistantElementsInTurn(bubble)) {
     for (const link of assistant.querySelectorAll<HTMLAnchorElement>(".md a[href]")) {
       const href = link.getAttribute("href") || "";
-      if (!href || href.startsWith("//") || /^(?![a-zA-Z]:[\\/])[a-zA-Z][a-zA-Z\d+.-]*:/.test(href)) continue;
-      let filePath = href;
-      try { filePath = decodeURIComponent(href); } catch { /* Literal percent sign. */ }
-      if (PREVIEW_FILE_EXTENSION.test(filePath)) candidates.push(filePath);
+      const local = localMarkdownFileLink(href);
+      if (local && PREVIEW_FILE_EXTENSION.test(local.path)) candidates.push(local.path);
     }
   }
   return candidates.slice(0, 15);
@@ -3013,11 +3134,14 @@ function renderTurnPreviews(bubble: HTMLElement, cards: ReplyPreviewFile[]): voi
     button.type = "button";
     button.className = "file-preview-card";
     button.title = file.path;
+    button.dataset.previewName = file.name;
     button.setAttribute("aria-label", `${t("打开")} ${file.name}`);
     button.innerHTML = '<span class="file-preview-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.75h8l4 4V21.25H6z"/><path d="M14 2.75v4h4M9 12h6M9 16h6"/></svg></span><span class="file-preview-copy"><span class="file-preview-name"></span><span class="file-preview-subtitle"></span></span><span class="file-preview-open"></span>';
     button.querySelector(".file-preview-name")!.textContent = file.name;
-    button.querySelector(".file-preview-subtitle")!.textContent = file.kind === "markdown" ? t("文档 · MD") : t("文件 · {0}", { 0: file.extension });
-    button.querySelector(".file-preview-open")!.textContent = t("打开");
+    const subtitle = button.querySelector<HTMLElement>(".file-preview-subtitle")!;
+    if (file.kind === "markdown") setUiLabel(subtitle, "文档 · MD");
+    else setUiLabel(subtitle, "文件 · {0}", { 0: file.extension });
+    setUiLabel(button.querySelector<HTMLElement>(".file-preview-open")!, "打开");
     button.addEventListener("click", () => post({ type: "openMarkdownFile", path: file.path, sessionId: owner }));
     container.append(button);
   }
@@ -4489,6 +4613,7 @@ function applySessionControls(data: {
     sessionThoughtOptions = thoughtLevels;
     thoughtEnabled = data.thoughtEnabled !== false && thoughtLevels.length > 0;
     thoughtChip.style.display = thoughtEnabled ? "" : "none";
+    if (!thoughtEnabled && overlayMode === "thought") closePicker();
   }
   if (data.thoughtLevel) currentThought = data.thoughtLevel;
   if (thoughtEnabled) {
@@ -4586,12 +4711,12 @@ function fillPlanCardEl(
   el.dataset.rawOutput = data.outputText ?? "";
   const approved = /approved/i.test(data.outputText ?? "");
   const rejected = data.status === "error" || /rejected|declined/i.test(data.outputText ?? "");
-  const statusLabel = rejected ? t("已拒绝") : approved ? t("已批准") : data.status === "running" ? t("等待批准") : t("已批准");
+  const statusKey = rejected ? "已拒绝" : approved ? "已批准" : data.status === "running" ? "等待批准" : "已批准";
   el.innerHTML = `
     <div class="plan-head">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6Z"/><path d="M14 3v5a1 1 0 0 0 1 1h5"/><path d="M9 13h6M9 17h6"/></svg>
-      <span class="plan-title">${t("计划")}</span>
-      <span class="plan-status ${rejected ? "rejected" : approved ? "approved" : "waiting"}">${statusLabel}</span>
+      <span class="plan-title" ${uiLabelAttributes("计划")}>${t("计划")}</span>
+      <span class="plan-status ${rejected ? "rejected" : approved ? "approved" : "waiting"}" ${uiLabelAttributes(statusKey)}>${t(statusKey)}</span>
     </div>
     <div class="plan-body"></div>`;
   const planPath = planFilePath(currentSessionId);
@@ -4924,6 +5049,7 @@ function renderSubagentTimelineEntries(
   for (const existing of [...timeline.querySelectorAll<HTMLElement>(":scope > [data-subagent-timeline-id]")]) {
     if (!keep.has(existing.dataset.subagentTimelineId ?? "")) existing.remove();
   }
+  let cursor: ChildNode | null = timeline.firstChild;
   for (const entry of entries) {
     let row = [...timeline.querySelectorAll<HTMLElement>(":scope > [data-subagent-timeline-id]")]
       .find(item => item.dataset.subagentTimelineId === entry.id);
@@ -4952,10 +5078,19 @@ function renderSubagentTimelineEntries(
         row.append(content);
       }
       const content = row.querySelector<HTMLElement>(entry.kind === "text" ? ".subagent-answer" : ".subagent-timeline-text")!;
-      if (entry.kind === "text") content.innerHTML = renderMarkdown(entry.text, streaming);
-      else content.textContent = entry.text;
+      if (entry.kind === "text") {
+        const streamingFlag = streaming ? "1" : "0";
+        if (content.dataset.renderedText !== entry.text || content.dataset.renderedStreaming !== streamingFlag) {
+          content.innerHTML = renderMarkdown(entry.text, streaming);
+          content.dataset.renderedText = entry.text;
+          content.dataset.renderedStreaming = streamingFlag;
+        }
+      } else if (content.textContent !== entry.text) {
+        content.textContent = entry.text;
+      }
     }
-    timeline.appendChild(row);
+    if (row !== cursor) timeline.insertBefore(row, cursor);
+    else cursor = row.nextSibling;
   }
 }
 
@@ -5007,22 +5142,22 @@ function renderSubagentBody(body: HTMLElement, activity: SubagentActivity): void
       const content = document.createElement("div"); content.className = "subagent-summary-text";
       summary.append(label, content);
     }
-    summary.querySelector<HTMLElement>(".subagent-summary-text")!.textContent = activity.summary;
-    body.appendChild(summary);
+    const summaryText = summary.querySelector<HTMLElement>(".subagent-summary-text")!;
+    if (summaryText.textContent !== activity.summary) summaryText.textContent = activity.summary;
   } else {
     summary?.remove();
     summary = null;
   }
   if (activity.detailsState === "loading") {
     if (!notice) { notice = document.createElement("div"); notice.className = "subagent-notice"; }
-    notice.textContent = t("正在读取子智能体记录…");
-    body.appendChild(notice);
+    const text = t("正在读取子智能体记录…");
+    if (notice.textContent !== text) notice.textContent = text;
   } else if (activity.detailsState === "unavailable") {
     if (!notice) { notice = document.createElement("div"); notice.className = "subagent-notice"; }
-    notice.textContent = activity.summary
+    const text = activity.summary
       ? t("无法读取子智能体命令详情，任务摘要仍可查看。")
       : t("无法读取子智能体命令详情。可能是旧会话或当前桌面端不支持。");
-    body.appendChild(notice);
+    if (notice.textContent !== text) notice.textContent = text;
   } else {
     notice?.remove();
     notice = null;
@@ -5032,7 +5167,6 @@ function renderSubagentBody(body: HTMLElement, activity: SubagentActivity): void
       tools = document.createElement("div"); tools.className = "subagent-tools";
       const label = document.createElement("div"); label.className = "subagent-label"; setUiLabel(label, "工具调用");
       tools.appendChild(label);
-      body.appendChild(tools);
     }
     const ids = new Set(activity.tools.map((tool, index) => tool.toolCallId || `snapshot:${index}`));
     for (const existing of [...tools.querySelectorAll<HTMLElement>(":scope > .subagent-tool")]) {
@@ -5061,8 +5195,11 @@ function renderSubagentBody(body: HTMLElement, activity: SubagentActivity): void
     tools?.remove();
     tools = null;
   }
+  let sectionCursor: ChildNode | null = body.firstChild;
   for (const section of [prompt, timeline, thinking, tools, summary, notice]) {
-    if (section) body.appendChild(section);
+    if (!section) continue;
+    if (section !== sectionCursor) body.insertBefore(section, sectionCursor);
+    else sectionCursor = section.nextSibling;
   }
   wireCopyButtons(body);
 }
@@ -5235,7 +5372,7 @@ function messageProse(el: HTMLElement): string {
   }
   const editing = el.querySelector<HTMLTextAreaElement>(".user-edit");
   if (editing) return editing.value;
-  return el.querySelector(".user-body")?.textContent || "";
+  return cleanUserProse(el);
 }
 
 function messageClock(ts: number): string {
@@ -5525,6 +5662,7 @@ const QUESTION_FOLD_ICON =
   '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 7.5 6 4l3.5 3.5"/></svg>';
 
 function syncQuestionFoldControl(question: HTMLElement, expanded = question.dataset.questionExpanded === "1"): void {
+  if (question.classList.contains("turn-hidden")) return;
   const body = question.querySelector<HTMLElement>(":scope > .user-body");
   const meta = messageMeta(question);
   const existing = meta?.querySelector<HTMLButtonElement>(":scope > .question-fold-btn");
@@ -5729,12 +5867,39 @@ function focusOverlayItem(index: number): void {
 function moveOverlayItem(delta: number): void {
   const items = overlayItemButtons();
   if (!items.length) return;
-  const current = items.indexOf(document.activeElement as HTMLButtonElement);
+  const activeItem = (document.activeElement as Element | null)?.closest<HTMLButtonElement>("button.overlay-item") ?? null;
+  const current = activeItem ? items.indexOf(activeItem) : -1;
   const start = current === -1 ? (delta > 0 ? -1 : items.length) : current;
   focusOverlayItem(start + delta);
 }
 
+function dialogFocusables(container: HTMLElement): HTMLElement[] {
+  return [...container.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], summary, [tabindex]:not([tabindex="-1"])')].filter(el => {
+    if (el.hasAttribute("disabled") || el.getAttribute("aria-hidden") === "true") return false;
+    return !el.closest("[hidden]") && el.getClientRects().length > 0;
+  });
+}
+
+function trapDialogTab(container: HTMLElement, event: KeyboardEvent): void {
+  if (event.key !== "Tab") return;
+  const items = dialogFocusables(container);
+  if (!items.length) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (event.shiftKey && (document.activeElement === first || !container.contains(document.activeElement))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (document.activeElement === last || !container.contains(document.activeElement))) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 function onOverlayKeydown(event: KeyboardEvent): void {
+  if (overlay.classList.contains("open") && event.key === "Tab") {
+    trapDialogTab(overlay, event);
+    return;
+  }
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
   if (!overlay.classList.contains("open") && !popover.classList.contains("open")) return;
   event.preventDefault();
@@ -5995,7 +6160,7 @@ function rebuildOverlay(query: string, resetScroll = false): void {
             item.running ? `<span class="oi-live">${t("运行中")}</span>` : ""
           }</div><div class="oi-sub">${escapeText(item.sub ?? "")}</div>`;
     if (overlayMode === "sessions") {
-      const archived = showArchived;
+      const archived = renderedArchived;
       const pendingAction = pendingSessionActions.get(item.id)?.action;
       el.innerHTML = `<div class="oi-row"><div class="oi-main">${body}</div><div class="oi-actions">
         ${pendingAction ? sessionActionButton(pendingAction, sessionActionLabel(pendingAction), pendingAction) : `${archived ? "" : sessionActionButton("rename", "重命名")}${sessionActionButton(archived ? "unarchive" : "archive", archived ? "恢复" : "归档")}${archived ? sessionActionButton("delete", "删除") : ""}`}
@@ -6062,7 +6227,7 @@ function selectOverlay(idx: number): void {
   if (!item || item.disabled) return;
   if (overlayMode === "sessions") {
     if (pendingSessionActions.has(item.id)) return;
-    if (showArchived) {
+    if (renderedArchived) {
       showToast(t("请先取消归档再打开"));
       return;
     }
@@ -6412,7 +6577,8 @@ function renderAssistantTurn(items: HistoryViewItem[], activeSince = 0, continua
     ? span ?? carriedWorkMs
     : workDurationMs ?? (span ?? (reasoningDurationMs > 0 ? reasoningDurationMs : carriedWorkMs));
   const visibleDuration = duration !== undefined && (splitTurn || !continuation) ? duration : undefined;
-  if (beforeWork.length) {
+  const answerHasBuiltinTools = !!answer.trim() && splitZaiBuiltin(answer).some(part => part.kind === "tool");
+  if (beforeWork.length || answerHasBuiltinTools) {
     const fold = createWorkFold(
       interrupted ? "interrupted" : "completed",
       clock || undefined
@@ -6420,7 +6586,7 @@ function renderAssistantTurn(items: HistoryViewItem[], activeSince = 0, continua
     if (continuation) fold.dataset.continuation = "1";
     if (visibleDuration !== undefined) fold.dataset.durationMs = String(visibleDuration);
     attachMessage(fold);
-    appendHistoryPieces(fold, beforeWork, true);
+    if (beforeWork.length) appendHistoryPieces(fold, beforeWork, true);
     // A visible insert ends this segment even if it has no final answer. Keep
     // the old work folded by default so the newly inserted prompt starts clear.
     if (!continuation && (!answer.trim() || interrupted)) fold.classList.add("open");
@@ -6546,6 +6712,8 @@ function appendHistoryPieces(
         : t(piece.passed ? "目标已完成，任务结束" : "目标未达成");
       mark.setAttribute("aria-label", label.textContent ?? "");
       mark.dataset.goalKey = goalMarkKey(piece.passed, piece.iteration ?? 0);
+      mark.dataset.goalPassed = piece.passed ? "1" : "0";
+      mark.dataset.goalIteration = String(piece.iteration ?? 0);
       historyGoalKeys.add(mark.dataset.goalKey);
       attachMessage(mark);
       continue;
@@ -6557,6 +6725,8 @@ function appendHistoryPieces(
       mark.innerHTML = `${COMPACT_ICON}<span></span>`;
       const label = mark.querySelector("span")!;
       label.textContent = compactStatusLabel(piece.status, piece.origin);
+      mark.dataset.compactStatus = piece.status;
+      mark.dataset.compactOrigin = piece.origin ?? "";
       mark.setAttribute("aria-label", label.textContent ?? "");
       attachMessage(mark);
       continue;
@@ -7177,10 +7347,13 @@ function skillRefsHtml(chips: Array<{ label: string; title: string }>): string {
   ).join(" ");
 }
 
-function renderSubmittedBody(text: string): string {
+function renderSubmittedBody(text: string, allowCommandBadge = false): string {
   const parsed = parsePromptDisplay(text);
   const skills = skillRefsHtml(parsed.chips);
-  const body = renderUserText(parsed.body);
+  const commandParts = allowCommandBadge ? splitCommandBody(parsed.body) : undefined;
+  const body = commandParts
+    ? `${commandParts.badge}${renderUserText(commandParts.rest)}`
+    : renderUserText(parsed.body);
   return `${skills}${skills && body ? " " : ""}${body}`;
 }
 
@@ -7375,6 +7548,27 @@ function sendMessage(immediate = false): void {
     return;
   }
   const prompt = activeCommand ? `/${activeCommand} ${body}`.trim() + (body ? "" : " ") : body;
+  const parsedGoal = !commandHasReferences && !imageDrafts.length ? parseGoalCommand(prompt) : null;
+  if (parsedGoal && parsedGoal.kind !== "set") {
+    input.value = "";
+    clearActiveCommand();
+    persistComposerDraft();
+    resizeComposerInput();
+    updateComposerActions();
+    sendGoalAction(parsedGoal.kind);
+    return;
+  }
+  if (parsedGoal && parsedGoal.kind === "set" && isGenerating) {
+    const commandId = crypto.randomUUID();
+    input.value = "";
+    clearActiveCommand();
+    persistComposerDraft();
+    resizeComposerInput();
+    updateComposerActions();
+    post({ type: "insert", text: prompt, chips: [], attachments: [], immediate: true, queueItemId: commandId, sessionId: draftSessionId, keepDraft: false });
+    showToast(t("已立即发送"));
+    return;
+  }
   const agentPrompt = [...selectedAgents.map(agent => `@${agent.name}`), prompt].filter(Boolean).join(" ");
   const text = [...selectedSkills.map(skillReferenceMarkdown), agentPrompt].filter(Boolean).join("\n\n");
   if (!text.trim() && !imageDrafts.length) return;
@@ -7419,7 +7613,7 @@ function sendMessage(immediate = false): void {
     updateComposerActions();
     return;
   }
-  addUserMessage(text, chips, false, undefined, undefined, undefined, undefined, attachments, undefined, true, refs);
+  addUserMessage(text, chips, false, undefined, undefined, undefined, commandId, attachments, undefined, true, refs);
   setGenerating(true);
   if (!isCompactCommand(text)) {
     ensureTurnWorkFold();
@@ -7556,12 +7750,14 @@ window.addEventListener("pointermove", (event) => {
 });
 function toggleUsagePanel(): void {
   if (!usagePanelEnabled()) return;
+  releaseCompletedReveal();
   usagePanelOpen = !usagePanelOpen;
   vscode.setState({ ...(vscode.getState() ?? {}), usagePanelOpen });
   applyUsageVisibility();
 }
 contextMeter.addEventListener("click", toggleUsagePanel);
 railToggle.addEventListener("click", () => {
+  releaseCompletedReveal();
   rememberRailOpen(!questionRailOpen);
   applyQuestionRailVisibility();
   if (!questionRail.hidden) {
@@ -7684,6 +7880,8 @@ function buildGoalMark(passed: boolean, iteration: number): HTMLElement {
   label.textContent = iteration > 0
     ? t(passed ? "第 {0} 次迭代 · 目标已完成，任务结束" : "第 {0} 次迭代 · 目标未达成", { 0: iteration })
     : t(passed ? "目标已完成，任务结束" : "目标未达成");
+  mark.dataset.goalPassed = passed ? "1" : "0";
+  mark.dataset.goalIteration = String(iteration);
   mark.setAttribute("aria-label", label.textContent ?? "");
   return mark;
 }
@@ -8116,10 +8314,12 @@ function activateCommand(name: string): void {
   activeCommand = name;
   input.value = "";
   closeSlashMenu();
-  const entry = slashCommands.find(item => item.name === name);
+  const entry = slashCommands.find(item => item.name.toLowerCase() === name.toLowerCase());
   input.placeholder = entry ? commandDescription(entry) : composerPlaceholder();
   updateActiveCommandChip();
+  resizeComposerInput();
   updateComposerActions();
+  persistComposerDraft();
   input.focus();
 }
 
@@ -8132,7 +8332,9 @@ function clearActiveCommand(): void {
   activeCommand = undefined;
   input.placeholder = composerPlaceholder();
   updateActiveCommandChip();
+  resizeComposerInput();
   updateComposerActions();
+  persistComposerDraft();
 }
 
 /** Title updates for elements that may be showing the custom card: route
@@ -8140,11 +8342,18 @@ function clearActiveCommand(): void {
  *  browser tooltip next to the card. */
 function setTitled(el: HTMLElement, title: string): void {
   if (tooltipSource === el) {
+    if (!title.trim()) {
+      delete el.dataset.tipBackup;
+      hideTooltip();
+      el.removeAttribute("title");
+      return;
+    }
     el.dataset.tipBackup = title;
     if (tooltipEl.classList.contains("show")) showTooltipFor(el);
     return;
   }
-  el.title = title;
+  if (title) el.title = title;
+  else el.removeAttribute("title");
 }
 
 function updateActiveCommandChip(): void {
@@ -8204,9 +8413,15 @@ function maybeActivateTypedCommand(): void {
   const match = /^\/([a-zA-Z][a-zA-Z0-9_-]*)\s$/.exec(input.value);
   if (!match) return;
   const name = match[1].toLowerCase();
-  if (name === "plan" || !slashCommands.some(item => item.name.toLowerCase() === name)) return;
-  activateCommand(name);
+  const entry = slashCommands.find(item => item.name.toLowerCase() === name);
+  if (name === "plan" || !entry) return;
+  activateCommand(entry.name);
 }
+
+input.addEventListener("compositionend", () => {
+  maybeActivateTypedCommand();
+  renderSlashMenu();
+});
 
 input.addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return;
@@ -8222,7 +8437,7 @@ input.addEventListener("keydown", (e) => {
       renderSlashMenu();
       return;
     }
-    if ((e.key === "Tab" || e.key === "Enter") && items[slashIndex]) {
+    if ((e.key === "Tab" || e.key === "Enter") && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && items[slashIndex]) {
       e.preventDefault();
       applySlashMenuEntry(items[slashIndex]);
       return;
@@ -8273,13 +8488,15 @@ input.addEventListener("keydown", (e) => {
   }
 });
 
-input.addEventListener("input", () => {
+input.addEventListener("input", (event) => {
   inputHistory = undefined;
+  releaseCompletedReveal();
   resizeComposerInput();
-  maybeActivateTypedCommand();
+  const composing = (event as InputEvent).isComposing === true;
+  if (!composing) maybeActivateTypedCommand();
   updateComposerActions();
   persistComposerDraft();
-  renderSlashMenu();
+  if (!composing) renderSlashMenu();
 });
 input.addEventListener("click", () => renderSlashMenu());
 input.addEventListener("keyup", (event) => {
@@ -8337,6 +8554,7 @@ titleEl.addEventListener("keydown", (e) => {
     finishTitleEdit(true);
   } else if (e.key === "Escape") {
     e.preventDefault();
+    e.stopPropagation();
     finishTitleEdit(false);
   }
 });
@@ -8359,7 +8577,10 @@ function settingsThoughtChoices(): ThoughtOption[] {
   if (newSessionDefaults.model && sameSessionModel(newSessionDefaults.model, currentSessionModel)) {
     return sessionThoughtOptions;
   }
-  return ["off", "low", "medium", "high", "xhigh", "max"].map(value => ({ value, label: thoughtLabel(value) }));
+  if (!newSessionDefaults.model && sessionThoughtOptions.length) {
+    return sessionThoughtOptions;
+  }
+  return ["off", "noThink", "on", "low", "medium", "high", "xhigh", "max"].map(value => ({ value, label: thoughtLabel(value) }));
 }
 
 function renderNewSessionSettings(): void {
@@ -8510,6 +8731,7 @@ function applyControlFold(): void {
   }
   const open = fold && sessionControlsOpen;
   document.documentElement.dataset.sessionControlsOpen = String(open);
+  if (fold && !open && (overlayMode === "mode" || overlayMode === "thought")) closePicker();
   const label = open ? t("收起权限和推理") : t("展开权限和推理");
   controlsToggle.title = label;
   controlsToggle.setAttribute("aria-label", label);
@@ -8535,9 +8757,10 @@ for (const input of settingsMenu.querySelectorAll<HTMLInputElement>("input[data-
     post({ type: "setChrome", chromeKey: input.dataset.chrome, enabled: input.checked });
   });
 }
-document.addEventListener("click", event => {
+document.addEventListener("pointerdown", event => {
+  if (settingsMenu.hidden) return;
   if (!settingsMenu.contains(event.target as Node) && !settingsButton.contains(event.target as Node)) closeSettings();
-});
+}, true);
 settingsMenu.addEventListener("keydown", event => {
   if (event.key === "Escape") {
     event.preventDefault();
@@ -8569,7 +8792,7 @@ function applyInterfaceLanguage(language: string, setting: LanguageSetting): voi
   // Refresh only extension-owned controls. Chat text, question choices, tool
   // input/output, drafts and session names remain untouched.
   const labels = "button,option,#language-label,.settings-select-label,.settings-help,.settings-switch > span,.settings-section,#conn-label,#overlay-title,#setup-title,.empty-title,.overlay-empty,.queued-tag,.git-title,.git-loading,.git-reverted,.perm-title,.tool-status";
-  const owned = (node: Element) => !node.classList.contains("tool-preview") && (node.classList.contains("copy-btn") || node.hasAttribute("data-open") || node.hasAttribute("data-diff") || !node.closest(".md,.work-note,.message.user:not(.queued),.tool-body,.ask-q,.perm-reason") && !node.hasAttribute("data-q"));
+  const owned = (node: Element) => !node.classList.contains("tool-preview") && !node.classList.contains("file-path") && !node.closest(".file-path") && (node.classList.contains("copy-btn") || node.hasAttribute("data-open") || node.hasAttribute("data-diff") || !node.closest(".md,.work-note,.message.user:not(.queued),.tool-body,.ask-q,.perm-reason") && !node.hasAttribute("data-q"));
   for (const node of document.querySelectorAll<HTMLElement>(labels)) {
     if (!owned(node) || node.dataset.i18nKey) continue;
     for (const child of [...node.childNodes]) {
@@ -8583,10 +8806,34 @@ function applyInterfaceLanguage(language: string, setting: LanguageSetting): voi
       if (value) node.setAttribute(attr, relocalizeUiText(value));
     }
   }
-  for (const node of document.querySelectorAll<HTMLElement>(".git-title[data-i18n-key],.perm-title[data-i18n-key],.tool-status[data-i18n-key],.tool-name[data-i18n-key],.reasoning-head [data-i18n-key],.process-group [data-i18n-key],.tool-section-label[data-i18n-key],.file-meta[data-i18n-key],.ask-summary [data-i18n-key],.message.error [data-i18n-key],#overlay-title[data-i18n-key],#setup-title[data-i18n-key],#setup-hint[data-i18n-key],#setup-recovery [data-i18n-key],.math-font-hint[data-i18n-key]")) {
-    if (node.closest(".md,.work-note,.message.user,.tool-body,.ask-q,.perm-reason") && !node.matches(".tool-section-label,.file-meta") && node.dataset.i18nKey !== "分析图片") continue;
+  for (const node of document.querySelectorAll<HTMLElement>(".settings-select-label[data-i18n-key],.plan-open[data-i18n-key],.plan-title[data-i18n-key],.plan-status[data-i18n-key],.subagent-activity [data-i18n-key],.file-preview-card [data-i18n-key],.git-title[data-i18n-key],.perm-title[data-i18n-key],.tool-status[data-i18n-key],.tool-name[data-i18n-key],.reasoning-head [data-i18n-key],.process-group [data-i18n-key],.tool-section-label[data-i18n-key],.file-meta[data-i18n-key],.ask-summary [data-i18n-key],.message.error [data-i18n-key],#overlay-title[data-i18n-key],#setup-title[data-i18n-key],#setup-hint[data-i18n-key],#setup-recovery [data-i18n-key],.math-font-hint[data-i18n-key]")) {
+    if (node.closest(".md,.work-note,.message.user,.tool-body,.ask-q,.perm-reason") && !node.matches(".tool-section-label,.file-meta") && !node.closest(".subagent-activity") && node.dataset.i18nKey !== "分析图片") continue;
     node.textContent = t(node.dataset.i18nKey!, JSON.parse(node.dataset.i18nValues || "{}"));
   }
+  for (const card of document.querySelectorAll<HTMLElement>(".file-preview-card[data-preview-name]")) {
+    card.setAttribute("aria-label", `${t("打开")} ${card.dataset.previewName || ""}`);
+  }
+  for (const mark of document.querySelectorAll<HTMLElement>(".goal-mark[data-goal-passed]")) {
+    const passed = mark.dataset.goalPassed === "1";
+    const iteration = Number(mark.dataset.goalIteration) || 0;
+    const label = mark.querySelector("span");
+    const text = iteration > 0
+      ? t(passed ? "第 {0} 次迭代 · 目标已完成，任务结束" : "第 {0} 次迭代 · 目标未达成", { 0: iteration })
+      : t(passed ? "目标已完成，任务结束" : "目标未达成");
+    if (label) label.textContent = text;
+    mark.setAttribute("aria-label", text);
+  }
+  for (const mark of document.querySelectorAll<HTMLElement>(".compact-mark[data-compact-status]")) {
+    const text = compactStatusLabel(mark.dataset.compactStatus || "", mark.dataset.compactOrigin || undefined);
+    const label = mark.querySelector("span");
+    if (label) label.textContent = text;
+    mark.setAttribute("aria-label", text);
+  }
+  renderGoalStrip();
+  refreshModelSwitchLabels();
+  renderUnconfirmedSends();
+  updateActiveCommandChip();
+  updatePlanChip();
   renderUsagePanel();
   syncQuestionRail();
   syncQuestionFoldControls();
@@ -8677,6 +8924,9 @@ overlaySearch.addEventListener("keydown", (e) => {
 });
 overlay.addEventListener("keydown", onOverlayKeydown);
 popover.addEventListener("keydown", onOverlayKeydown);
+setupEl.addEventListener("keydown", event => {
+  if (setupEl.classList.contains("open") && event.key === "Tab") trapDialogTab(setupEl, event);
+});
 connStatus.addEventListener("click", () => reopenSetup());
 connStatus.addEventListener("keydown", (event) => {
   if (!connStatus.classList.contains("actionable")) return;
@@ -8755,6 +9005,17 @@ window.addEventListener("message", (event) => {
         slashCommands = msg.slashCommands.filter((command: { name?: string }) => typeof command?.name === "string" && command.name);
       }
       attachComposerDraft(msg.sessionId ?? "", msg.kind === "created");
+      if (activeCommand && slashCommands.length) {
+        const matched = slashCommands.find(item => item.name.toLowerCase() === activeCommand!.toLowerCase());
+        if (matched) {
+          activeCommand = matched.name;
+          input.placeholder = commandDescription(matched);
+          updateActiveCommandChip();
+        } else {
+          input.value = `/${activeCommand} ${input.value}`;
+          clearActiveCommand();
+        }
+      }
       currentSessionId = msg.sessionId ?? "";
       if (msg.title) setSessionTitle(msg.title);
       if (msg.kind === "created") holdStreams = false;
@@ -8884,7 +9145,10 @@ window.addEventListener("message", (event) => {
         const current = sessions.find((s) => s.sessionId === currentSessionId);
         if (current?.title) setSessionTitle(current.title);
       }
-      if (typeof msg.includeArchived === "boolean") showArchived = msg.includeArchived;
+      if (typeof msg.includeArchived === "boolean") {
+        showArchived = msg.includeArchived;
+        renderedArchived = msg.includeArchived;
+      }
       document.getElementById("tab-active")?.classList.toggle("active", !showArchived);
       document.getElementById("tab-archived")?.classList.toggle("active", showArchived);
       if (overlayMode === "sessions") rebuildOverlay(overlaySearch.value);
@@ -9211,11 +9475,16 @@ window.addEventListener("message", (event) => {
       refreshModelChipLabel();
       break;
     case "openSettings":
+      closeOverlay({ restoreTrigger: false });
+      closePicker();
+      hideSetup();
       settingsMenu.hidden = false;
       settingsButton.setAttribute("aria-expanded", "true");
       if (msg.focus === "enable-desktop-plugins") {
         document.getElementById("desktop-plugin-settings")?.scrollIntoView({ block: "nearest" });
         desktopPluginsInputs[0]?.focus();
+      } else {
+        defaultSessionModelSelect.focus();
       }
       break;
     case "desktop_plugins":
@@ -9343,7 +9612,8 @@ window.addEventListener("message", (event) => {
     }
     case "file_added": {
       persistComposerDraft(); const draft = composerDrafts.get(msg.sessionId);
-      if (draft.chips.some(chip => chip.path === msg.chip.path)) break;
+      const nextKey = chipKey(msg.chip);
+      if (draft.chips.some(chip => chipKey(chip) === nextKey)) break;
       if (draft.chips.length >= MAX_MESSAGE_REFERENCES) {
         if (msg.sessionId === draftSessionId) showToast(t("每条消息最多添加 {0} 个文件引用。", { 0: MAX_MESSAGE_REFERENCES }));
         break;
@@ -9442,12 +9712,27 @@ window.addEventListener("message", (event) => {
           (!msg.sessionId || !submittedDrafts.has(submittedDraftKey(msg.sessionId, msg.commandId)))) break;
       const rejectedDraft = recoverInput(msg);
       if (!msg.sessionId || msg.sessionId === currentSessionId) {
+        const rejectedBubble = msg.commandId
+          ? messagesEl.querySelector<HTMLElement>(`.message.user[data-source-command-id="${CSS.escape(msg.commandId)}"]`)
+          : null;
+        const rejectedPrompt = rejectedBubble ? {
+          text: rejectedBubble.dataset.retryText ?? rejectedBubble.dataset.rawText ?? "",
+          images: readImageAttachments(JSON.parse(rejectedBubble.dataset.images || "[]")),
+          chips: (() => { try { return JSON.parse(rejectedBubble.dataset.retryChips || "[]") as ContextChip[]; } catch { return []; } })(),
+          sessionRefs: [] as SessionReference[],
+        } : undefined;
+        if (rejectedBubble) {
+          messageMeta(rejectedBubble)?.remove();
+          rejectedBubble.remove();
+          syncQuestionRail();
+          foldOldTurns();
+        }
         setGenerating(false);
         removePendingEditPens();
         settleWorkFolds("interrupted");
         settleReplyFooters();
         setStatus("error", msg.message || "");
-        addErrorMessage(msg.message || t("发送失败，内容已保留到草稿。"), rejectedDraft);
+        addErrorMessage(msg.message || t("发送失败，内容已保留到草稿。"), rejectedDraft, true, undefined, rejectedPrompt);
         showToast(t("发送失败，内容已保留到草稿。"));
       }
       break;
@@ -9521,10 +9806,18 @@ window.addEventListener("pagehide", () => { persistComposerDraft(); clearGreetin
 const tooltipEl = document.getElementById("tooltip")!;
 let tooltipTimer = 0;
 let tooltipSource: HTMLElement | null = null;
+let lastTooltipPointerDown = 0;
 
 function showTooltipFor(el: HTMLElement): void {
+  if (!el.isConnected) {
+    hideTooltip();
+    return;
+  }
   const text = (el.dataset.tipBackup ?? "").trim();
-  if (!text) return;
+  if (!text) {
+    hideTooltip();
+    return;
+  }
   tooltipEl.replaceChildren(
     ...text.split("\n").map((line, index) => {
       const row = document.createElement("div");
@@ -9533,12 +9826,14 @@ function showTooltipFor(el: HTMLElement): void {
       return row;
     })
   );
+  tooltipEl.style.left = "0px";
+  tooltipEl.style.top = "0px";
   tooltipEl.classList.add("show");
   const rect = el.getBoundingClientRect();
   const box = tooltipEl.getBoundingClientRect();
-  let left = Math.max(8, Math.min(rect.left + rect.width / 2 - box.width / 2, window.innerWidth - box.width - 8));
+  const left = Math.max(8, Math.min(rect.left + rect.width / 2 - box.width / 2, window.innerWidth - box.width - 8));
   let top = rect.top - box.height - 6;
-  if (top < 8) top = Math.min(rect.bottom + 6, window.innerHeight - box.height - 8);
+  if (top < 8) top = Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - box.height - 8));
   tooltipEl.style.left = `${left}px`;
   tooltipEl.style.top = `${top}px`;
 }
@@ -9604,12 +9899,20 @@ document.addEventListener("mouseout", event => {
   hideTooltip();
 });
 document.addEventListener("focusin", event => {
+  if (Date.now() - lastTooltipPointerDown < 400) return;
   const target = event.target as Element | null;
   const el = target instanceof Element ? target.closest<HTMLElement>("[title]") : null;
-  if (el?.title) armTooltip(el, 0);
+  if (!el?.title || el.matches("input, textarea, select, [contenteditable='true']")) return;
+  armTooltip(el, 0);
 });
 document.addEventListener("focusout", hideTooltip);
-document.addEventListener("pointerdown", () => hideTooltip(), true);
+document.addEventListener("pointerdown", () => {
+  lastTooltipPointerDown = Date.now();
+  hideTooltip();
+}, true);
+window.addEventListener("keydown", event => {
+  if (event.key === "Escape" && (tooltipEl.classList.contains("show") || tooltipSource)) hideTooltip();
+}, true);
 window.addEventListener("blur", () => hideTooltip());
 // Scrolling moves the anchor, so a visible card must hide — but only when
 // the scroll could actually move that anchor: unrelated inner scrollers
@@ -9668,6 +9971,8 @@ new MutationObserver(records => {
   childList: true,
   subtree: true,
   characterData: true,
+  attributes: true,
+  attributeFilter: ["class", "hidden", "style", "open"],
 });
 messagesScrollEl.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;

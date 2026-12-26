@@ -1,5 +1,35 @@
 # 更新日志 / Changelog
 
+## 2.4.4 — 2026-12-26
+
+### 中文
+- 修复文件撤销数据安全与补丁还原问题：单文件撤销在无法获取服务端预览时，也会先校验磁盘内容再决定是否删除本轮新建文件，避免误删用户后续修改；同时修复末尾换行符、零上下文纯删除块与 Windows CRLF 文件的撤销与 Diff 展示，并改进单文件撤销后再点整轮撤销遇到二进制或非连续改动时的提示。
+- 修复高频交互与状态同步问题：
+  - 修复每轮回复完成后额度与余额不会主动刷新的问题；
+  - 修复手动输入 `/goal clear` / `/goal pause` / `/goal resume` 或忙态下提交 `/goal` 导致界面卡在生成态或残留排队卡的问题；
+  - 修复图片预览「复制图片」对 JPEG / WebP / GIF 失败的问题，重载后点击草稿图片改为加载原图而非缩略图；
+  - 修复自定义悬停提示框在窄侧边栏定位错乱/裁切、点击重命名标题时误弹或按 `Esc` 不关闭的问题；
+  - 修复侧边栏展开/折叠内容时自定义滚动条不同步、完成回复后调整界面触发意外跳滚、折叠轮次后点击「需要批准 / 需要选择 · 查看」无反应、以及删除排队消息后残留旧卡片与「加载更早消息」重复插入目标校验标记的问题；
+  - 修复切换界面语言遗漏目标状态条、模型切换横幅、计划卡片、子智能体卡片与文件预览卡片的问题，以及中英来回切换篡改设置项文案和误翻译无扩展名文件名的问题。
+- 改进输入区、渲染与多工作区体验：
+  - 优化窄侧边栏下的目标状态条、连接状态、额度标签、命令芯片与宽 Markdown 表格横向滚动，并为排队区与目标状态条补齐毛玻璃背景；
+  - 完善 `/` 命令菜单的输入法组合输入保护、`Shift+Enter` / `Ctrl+Enter` 行为、草稿命令恢复及选中态焦点管理；
+  - 减少单 `$` 行内公式在货币、括号和环境变量中的误匹配，修复运行中子智能体卡片刷新时打断滚动与选中、直出含内置工具回复出现重复工作栏、复制/折叠 `/command` 消息文字粘连，以及多根工作区链接、目录/二进制文件打开、资源管理器混合多选文件与文件夹、自定义桌面安装路径/数据目录与繁体中文错误提示分类等边缘问题。
+
+### English
+- Fix file-rewind data safety and patch restoration: single-file revert now verifies on-disk content against recorded patches before deleting a turn-created file even when backend preview is unavailable, preventing loss of subsequent user edits; fix end-of-file newline handling, zero-context deletion hunks, and Windows CRLF diff/rewind behavior, and clarify remaining-file revert errors for binary or non-contiguous edits.
+- Fix high-frequency UX and state sync issues:
+  - Refresh plan quota and balance automatically after every completed turn;
+  - Prevent manual `/goal clear`, `/goal pause`, `/goal resume`, and busy `/goal` commands from wedging the composer in generating state or leaving stuck queue cards;
+  - Transcode JPEG/WebP/GIF images to PNG when copying from image preview, and fetch full-resolution images instead of showing 320px thumbnails after reloading a draft;
+  - Fix custom hover tooltip measurement, narrow-sidebar clipping, unwanted popups while renaming a session, and `Esc` dismissal;
+  - Sync the custom transcript scrollbar when folding/expanding content, prevent unexpected jump-scroll after replies complete, unfold hidden turns when clicking pending permission/question banners, prevent deleted queue items from sticking, and avoid duplicating recent goal verification markers when loading older history pages;
+  - Refresh goal strips, model-switch banners, plan cards, subagent cards, and file-preview cards when switching UI language, and stop round-trip language switches from altering settings labels or translating extensionless filenames.
+- Improve composer, rendering, and multi-root workspace polish:
+  - Improve narrow-sidebar layout for goal strips, connection status, quota labels, active command/plan chips, and horizontally scrollable Markdown tables, and add frosted-glass backdrop blur to queue and goal strips;
+  - Add IME composition guards and modifier-key handling to the `/` command menu, revalidate restored command drafts, and improve keyboard/dialog accessibility;
+  - Reduce false single-`$` inline math matches in currency/environment text, avoid resetting scroll/selection during live subagent updates, merge duplicate work bars for built-in tool replies, fix `/command` copy/fold spacing, and improve multi-root workspace links, folder/binary file opening, mixed Explorer file+folder selection, custom desktop install/data directory discovery, and Traditional Chinese error guidance classification.
+
 ## 2.4.3 — 2026-12-25
 
 ### 中文

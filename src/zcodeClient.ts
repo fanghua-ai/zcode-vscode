@@ -949,7 +949,7 @@ export class ZCodeClient {
       return;
     }
     try {
-      await this.openStartupSession(opts);
+      await this.openStartupSession(opts, accountSync);
     } finally {
       await accountSync;
     }
@@ -968,7 +968,7 @@ export class ZCodeClient {
       listed: SessionSummary[],
       rejected: ReadonlySet<string>
     ) => string | undefined;
-  }): Promise<void> {
+  }, accountSync?: Promise<void>): Promise<void> {
     let listed: SessionSummary[] | undefined;
     try {
       listed = await this.listSessions(true);
@@ -978,8 +978,10 @@ export class ZCodeClient {
       logWarn("session/list failed during startup", e);
     }
     // The list can load in parallel, but the session must not become usable
-    // before the selected account or Start Plan has been validated.
+    // before the selected account or Start Plan has been validated and synced.
     if (!(await this.startupLoginAllowsAttach())) return;
+    if (accountSync) await accountSync;
+    if (this.disposed) return;
     if (!listed) {
       const sessionId = opts?.chooseResume
         ? opts.chooseResume([], new Set())
@@ -1418,6 +1420,7 @@ export class ZCodeClient {
     if (this.replica?.seq !== null && this.replica?.topic === `conversation/${this.sessionId}`) {
       this.reconcileProjectionActivity();
       this.conversationViewKey = "";
+      this.queueViewKey = "";
       this.goalViewKey = "";
       this.publishedActivity = undefined;
       this.projectionStatusKey = "";
@@ -2656,15 +2659,18 @@ export class ZCodeClient {
           tools: [tool], steps: [{ kind: "tool", ...tool }] });
       }
     }
-    this.appendStoredGoalSteps(items);
+    this.appendStoredGoalSteps(items, rows === this.conversationRows);
     if (rows === this.conversationRows && this.sessionId) this.historyVersions.set(items, this.historyVersion());
     return items;
   }
 
   /** Verifications saved on the goal, including ones restored from the session store. */
-  private appendStoredGoalSteps(items: HistoryItem[]): void {
+  private appendStoredGoalSteps(items: HistoryItem[], isMainWindow = true): void {
     const verifications = this.replica?.goal?.verifications ?? [];
     if (!verifications.length) return;
+    const rowIds = items.map(item => item.rowId).filter((id): id is number => typeof id === "number");
+    const minRowId = rowIds.length ? Math.min(...rowIds) : undefined;
+    const maxRowId = rowIds.length ? Math.max(...rowIds) : undefined;
     const seen = new Set<string>();
     for (const item of items) {
       for (const step of item.steps ?? []) {
@@ -2674,6 +2680,10 @@ export class ZCodeClient {
     for (const entry of verifications) {
       const key = `${entry.passed ? "pass" : "fail"}:${entry.iteration}`;
       if (seen.has(key)) continue;
+      if (!isMainWindow) {
+        if (typeof entry.anchorRowId !== "number" || minRowId === undefined || maxRowId === undefined) continue;
+        if (entry.anchorRowId < minRowId || entry.anchorRowId > maxRowId) continue;
+      }
       seen.add(key);
       const step: HistoryStep = {
         kind: "goal",
@@ -2706,8 +2716,10 @@ export class ZCodeClient {
   }
 
   private publishTranscript(): void {
+    const queue = this.replica?.queue;
+    if (queue) this.queueViewKey = JSON.stringify(queue);
     this.opts.onEvent({ type: "transcript_sync", data: {
-      sessionId: this.sessionId, items: this.projectionHistory(), truncated: this.projectionTruncated, queue: this.replica?.queue,
+      sessionId: this.sessionId, items: this.projectionHistory(), truncated: this.projectionTruncated, queue,
     } });
   }
 
@@ -3368,7 +3380,9 @@ export class ZCodeClient {
     const option = pending.options.find((o) => o.optionId === optionId);
     const result = permissionDecisionFromOption(option, optionId);
     this.respondToServer(pending.rpcIds, result);
-    this.opts.onEvent({ type: "status", data: { status: "running" } });
+    if (!pending.sessionId || pending.sessionId === this.sessionId) {
+      this.opts.onEvent({ type: "status", data: { ...(pending.sessionId ? { sessionId: pending.sessionId } : {}), status: "running" } });
+    }
     return true;
   }
 
@@ -3380,7 +3394,9 @@ export class ZCodeClient {
     if (!pending) return false;
     this.pendingUserInputs.delete(requestId);
     this.respondToServer(pending.rpcIds, result);
-    this.opts.onEvent({ type: "status", data: { status: "running" } });
+    if (!pending.sessionId || pending.sessionId === this.sessionId) {
+      this.opts.onEvent({ type: "status", data: { ...(pending.sessionId ? { sessionId: pending.sessionId } : {}), status: "running" } });
+    }
     return true;
   }
 
@@ -3395,6 +3411,8 @@ export class ZCodeClient {
         if (sessionId !== this.sessionId) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
         if (parseCompactCommand(content)) throw new LocalizedError("压缩指令不支持图片附件。");
         await this.ensureSessionModel();
+        this.releaseStopWait();
+        this.stopping = false;
         await this.insertQueuedMessage(content, { immediate: true, attachments, commandId });
       } else await this.sendMessageInner(sessionId, content, commandId);
     });
@@ -3924,6 +3942,7 @@ export class ZCodeClient {
     if (!producing) {
       this.stopping = false;
       if (phase) this.publishProjectionStatus(true);
+      else this.opts.onEvent({ type: "status", data: { sessionId, status: "completedInterrupted" } });
       return;
     }
     this.stopWatch = setTimeout(() => {
@@ -4478,7 +4497,11 @@ export class ZCodeClient {
     if (p.type === "model.streaming" && p.payload?.kind !== "tool_call"
         && !(p.sessionId && this.subagentDetails.has(p.sessionId))) return;
     if (p.sessionId === this.sessionId && this.projectionPhase() && (p.type === "turn.started" || p.type === "turn.completed" || p.type === "turn.failed")) {
-      if (p.type !== "turn.started") void this.resyncConversation(true);
+      if (p.type === "turn.started") this.seenToolCallIds.clear();
+      else {
+        if (p.type === "turn.completed") void this.refreshPlanQuota();
+        void this.resyncConversation(true);
+      }
       return;
     }
     const childSession = p.sessionId ? this.subagentDetails.get(p.sessionId) : undefined;
@@ -4533,6 +4556,8 @@ export class ZCodeClient {
       // Reconcile the final text even when a final fragmented frame had no successor to expose a gap.
       void this.resyncConversation(true);
     } else if (p.type === "turn.failed") {
+      this.releaseStopWait();
+      this.stopping = false;
       const payload = p.payload;
       const message =
         payload?.error?.message ||

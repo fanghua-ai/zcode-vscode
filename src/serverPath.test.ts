@@ -263,3 +263,20 @@ test("non-default Windows and macOS installs preserve Chinese names and spaces",
     }), entry);
   }
 });
+
+test("configured zcode.binaryPath folder resolves nested app-server or explains directory error", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-binary-dir-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const installDir = path.join(tmp, "ZCode");
+  const entry = appServerEntry(installDir, process.platform);
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.writeFileSync(entry, "");
+  assert.equal(await locateAppServer(installDir), entry);
+
+  const emptyDir = path.join(tmp, "empty-dir");
+  fs.mkdirSync(emptyDir, { recursive: true });
+  await assert.rejects(
+    () => locateAppServer(emptyDir),
+    /zcode\.binaryPath 是目录/
+  );
+});

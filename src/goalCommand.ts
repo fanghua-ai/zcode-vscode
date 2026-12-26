@@ -24,7 +24,7 @@ export function parseGoalCommand(text: string): GoalCommand | null {
   if (head === "clear") return { kind: "clear" };
   if (head === "replace") {
     const objective = rest.slice(head.length).trim();
-    return { kind: "set", objective, displayText: trimmed };
+    return objective ? { kind: "set", objective, displayText: trimmed } : null;
   }
   return { kind: "set", objective: rest, displayText: trimmed };
 }

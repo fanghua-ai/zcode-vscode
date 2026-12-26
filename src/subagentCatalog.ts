@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { cliDir, zcodeDir } from "./credentials";
 
 export interface SubagentEntry {
   name: string;
@@ -51,11 +52,14 @@ async function readProfiles(root: string, source: "user" | "workspace", disabled
 }
 
 /** Desktop stores local profiles in its configured ZCode root and workspace. */
-export async function localSubagents(workspace: string, home = os.homedir()): Promise<SubagentEntry[]> {
-  const config = await readJson(path.join(home, ".zcode", "cli", "config.json"));
+export async function localSubagents(workspace: string, home?: string): Promise<SubagentEntry[]> {
+  const effectiveHome = home ?? os.homedir();
+  const configPath = home !== undefined ? path.join(home, ".zcode", "cli", "config.json") : path.join(cliDir(), "config.json");
+  const config = await readJson(configPath);
   const storageConfig = object(config.storage);
   const configured = typeof storageConfig.dir === "string" ? storageConfig.dir.trim() : "";
-  const storage = configured.startsWith("~/") ? path.join(home, configured.slice(2)) : configured ? path.resolve(configured) : path.join(home, ".zcode");
+  const defaultStorage = home !== undefined ? path.join(home, ".zcode") : zcodeDir();
+  const storage = configured.startsWith("~/") ? path.join(effectiveHome, configured.slice(2)) : configured ? path.resolve(configured) : defaultStorage;
   const state = await readJson(path.join(storage, "v2", "agents-state.json"));
   const disabled = new Set<string>(Array.isArray(state?.disabledAgentIds) ? state.disabledAgentIds.filter((id: unknown): id is string => typeof id === "string") : []);
   const [users, workspaceAgents] = await Promise.all([

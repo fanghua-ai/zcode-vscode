@@ -23,7 +23,13 @@ export function formulaToken(source: string, block = false): FormulaToken | unde
   if (end < 0) return;
   const text = source.slice(begin, end);
   if (!text.trim() || !display && text.includes("\n")) return;
-  if (open === "$" && (/\s$/.test(text) || /[\d$]/.test(source[end + 1] ?? "") || text.includes("`"))) return;
+  if (open === "$") {
+    const after = source[end + 1] ?? "";
+    if (/\s$/.test(text) || /[A-Za-z0-9_$]/.test(after) || /^\\[A-Za-z]/.test(source.slice(end + 1)) || text.includes("`")) return;
+    if (/(?:^|[^\s\\])[\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]/.test(text)
+      && !/\\(?:text|mathrm|mathbf|operatorname|mbox)\s*\{/.test(text)
+      && !/[=+\-*/^_<>]/.test(text)) return;
+  }
   let length = end + close.length;
   if (block) {
     const rest = source.slice(length);

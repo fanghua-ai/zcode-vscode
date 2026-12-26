@@ -85,8 +85,8 @@ export function getWebviewHtml(
     --z-blur-sheet: none;
   }
   body { overflow: hidden; position: relative; }
-  body.vscode-light { color-scheme: light; }
-  body.vscode-dark { color-scheme: dark; }
+  body.vscode-light, body.vscode-high-contrast-light { color-scheme: light; }
+  body.vscode-dark, body.vscode-high-contrast { color-scheme: dark; }
   input::placeholder, textarea::placeholder { color: var(--z-muted); opacity: 1; }
 
   #settings-menu {
@@ -282,6 +282,7 @@ export function getWebviewHtml(
     position: absolute;
     inset: 0;
     z-index: 0;
+    overflow-x: hidden;
     overflow-y: auto;
     padding: var(--z-messages-pad-top, 56px) 18px var(--z-messages-pad-bottom, 140px);
     display: flex;
@@ -665,7 +666,15 @@ export function getWebviewHtml(
     padding: .2em 0 .2em .8em;
     opacity: .9;
   }
-  .md table { border-collapse: collapse; margin: .6em 0; width: 100%; font-size: 12px; }
+  .md table {
+    display: block;
+    width: fit-content;
+    max-width: 100%;
+    overflow-x: auto;
+    border-collapse: collapse;
+    margin: .6em 0;
+    font-size: 12px;
+  }
   .md th,.md td { border: 1px solid var(--vscode-panel-border, #333); padding: 4px 8px; }
   .md a { color: var(--vscode-textLink-foreground); }
   .md code {
@@ -880,7 +889,9 @@ export function getWebviewHtml(
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    flex-shrink: 0;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 60%;
     padding-top: 2px;
     cursor: default;
     border: 0;
@@ -933,7 +944,7 @@ export function getWebviewHtml(
   .slash-heading:not(:first-child) { margin-top:3px; border-top:1px solid color-mix(in srgb, var(--vscode-foreground) 9%, transparent); padding-top:8px; }
   .slash-icon { display:grid; place-items:center; width:15px; height:15px; color:var(--z-muted); align-self:center; }
   .slash-icon.skill { font-size:11px; font-weight:700; }
-  #selected-skills { display:flex; align-items:center; flex:1 1 0; min-width:24px; overflow-x:auto; scrollbar-width:thin; }
+  #selected-skills { display:flex; align-items:center; flex:0 1 auto; min-width:24px; overflow-x:auto; scrollbar-width:thin; }
   #selected-skills[hidden] { display:none; }
   .selected-skill, .skill-ref-chip, .agent-ref-chip { display:inline-flex; align-items:center; gap:4px; color:var(--vscode-textLink-foreground, var(--z-accent)); font-weight:600; }
   #selected-skills .selected-skill { flex:0 0 auto; gap:2px; max-width:min(132px, 100%); color:var(--vscode-foreground); font-weight:600; }
@@ -949,6 +960,7 @@ export function getWebviewHtml(
   .skill-ref-chip { margin-right:5px; }
   #active-command, #plan-indicator {
     display:inline-flex; align-items:center; gap:2px;
+    flex:0 0 auto;
     color:var(--vscode-foreground); font-weight:600;
   }
   #active-command[hidden], #plan-indicator[hidden] { display:none; }
@@ -1053,7 +1065,7 @@ export function getWebviewHtml(
   #usage-panel[hidden] { display: none; }
   .usage-cell { min-width: 0; }
   .usage-cell-head { display: flex; align-items: center; gap: 3px; white-space: nowrap; }
-  .usage-cell-label { flex-shrink:0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .usage-cell-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .usage-cell-detail { display:flex; justify-content:flex-end; align-items:center; gap:3px; flex:1; min-width:0; overflow:hidden; }
   .usage-cell-detail-text { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .usage-context-symbol { flex-shrink:0; }
@@ -1302,8 +1314,11 @@ export function getWebviewHtml(
     gap: 2px;
     flex: 1;
     min-width: 0;
-    overflow: hidden;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
   }
+  .toolbar-left::-webkit-scrollbar { display: none; }
   .toolbar-btn {
     display: inline-flex;
     align-items: center;
@@ -1323,6 +1338,11 @@ export function getWebviewHtml(
     text-overflow: ellipsis;
     white-space: nowrap;
     transition: background .12s ease, color .12s ease;
+  }
+  #model-chip, #mode-chip:not(.icon-chip), #thought-chip:not(.icon-chip) {
+    display: block;
+    line-height: 20px;
+    text-align: left;
   }
   .toolbar-btn.icon-chip {
     display: inline-flex;
@@ -1362,7 +1382,7 @@ export function getWebviewHtml(
   #controls-toggle svg { width: 7px; height: 7px; display: block; transition: transform .14s ease; }
   html[data-fold-session-controls="true"] #controls-toggle { display: inline-flex; }
   html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #controls-toggle { margin-left: -5px; }
-  html[data-model-initials-only="true"] #model-chip { justify-content: center; min-width: 22px; padding: 4px 5px; font-weight: 600; }
+  html[data-model-initials-only="true"] #model-chip { justify-content: center; text-align: center; min-width: 22px; padding: 4px 5px; font-weight: 600; }
   html[data-session-controls-open="true"] #controls-toggle svg { transform: rotate(180deg); }
   html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #mode-chip,
   html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #thought-chip { display: none !important; }
@@ -1482,8 +1502,11 @@ export function getWebviewHtml(
     display: none;
     flex-direction: column;
     margin: 0 0 -1px;
+    padding: 0 12px;
+  }
+  #composer:has(#rail-toggle:not([hidden])) #goal-zone {
     /* Leave the right edge clear of the question-rail toggle (28px, 8px from the card). */
-    padding: 0 44px;
+    padding-right: 40px;
   }
   #goal-zone:has(#goal-strip:not([hidden])),
   #goal-zone:has(#queue-zone:not([hidden])) { display: flex; }
@@ -1495,6 +1518,8 @@ export function getWebviewHtml(
     border-bottom:0;
     border-radius:12px 12px 0 0;
     background:var(--composer-surface, var(--vscode-input-background));
+    backdrop-filter: var(--z-blur);
+    -webkit-backdrop-filter: var(--z-blur);
     box-shadow:none;
   }
   #goal-zone:has(#queue-zone:not([hidden])) #goal-strip {
@@ -1526,14 +1551,16 @@ export function getWebviewHtml(
   #queue-zone .message.queued.queue-drop-after { box-shadow:inset 0 -2px var(--z-accent); }
   #queue-zone .message.queued.queue-dragging { opacity:.5; }
   #goal-strip {
-    display:flex; align-items:center; gap:6px;
+    display:flex; align-items:center; flex-wrap:wrap; column-gap:6px; row-gap:3px;
     width: 100%;
     min-width: 0;
-    min-height:30px; padding:4px 10px 3px 12px;
+    min-height:30px; padding:4px 8px 3px 10px;
     border:1px solid var(--composer-border, var(--vscode-panel-border, transparent));
     border-bottom: 0;
     border-radius: 12px 12px 0 0;
     background:var(--composer-surface, var(--vscode-input-background));
+    backdrop-filter: var(--z-blur);
+    -webkit-backdrop-filter: var(--z-blur);
     box-shadow: none;
     font-size:13px; color:var(--vscode-foreground);
   }
@@ -1541,8 +1568,8 @@ export function getWebviewHtml(
   #goal-strip .goal-strip-icon { display:grid; place-items:center; color:var(--z-muted); flex:0 0 auto; }
   #goal-strip .goal-strip-icon svg { width:15px; height:15px; }
   #goal-status-text { flex:0 0 auto; font-weight:650; white-space:nowrap; }
-  #goal-objective { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--vscode-foreground); }
-  #goal-strip.expanded #goal-objective { white-space:normal; }
+  #goal-objective { flex:1 1 80px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--vscode-foreground); }
+  #goal-strip.expanded #goal-objective { flex:1 0 100%; order:10; white-space:normal; overflow-wrap:anywhere; }
   #goal-timer { flex:0 0 auto; color:var(--z-muted); white-space:nowrap; }
   #goal-actions { display:inline-flex; align-items:center; gap:2px; flex:0 0 auto; margin-left:auto; }
   #goal-actions button {
@@ -2075,7 +2102,7 @@ export function getWebviewHtml(
     overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
   }
   #tooltip {
-    position: fixed; z-index: 120; max-width: 300px; padding: 6px 10px;
+    position: fixed; z-index: 120; max-width: min(300px, calc(100vw - 16px)); padding: 6px 10px;
     background: var(--vscode-editorWidget-background);
     border: 1px solid var(--vscode-editorWidget-border, var(--vscode-panel-border));
     border-radius: 8px; box-shadow: var(--z-floating-shadow);
@@ -2150,13 +2177,13 @@ export function getWebviewHtml(
     <div id="settings-menu" role="dialog" aria-modal="true" aria-label="${t("设置")}" hidden>
         <div class="settings-section">${t("新会话默认值")}</div>
         <div class="settings-select-group">
-          <label class="settings-select-label" for="default-session-model">${t("模型")}</label>
+          <label class="settings-select-label" for="default-session-model" data-i18n-key="模型">${t("模型")}</label>
           <select class="settings-select" id="default-session-model" aria-label="${t("新会话默认模型")}">
             <option value="desktop">${t("跟随 ZCode 默认")}</option>
           </select>
         </div>
         <div class="settings-select-group">
-          <label class="settings-select-label" for="default-session-mode">${t("权限")}</label>
+          <label class="settings-select-label" for="default-session-mode" data-i18n-key="权限">${t("权限")}</label>
           <select class="settings-select" id="default-session-mode" aria-label="${t("新会话默认权限")}">
             <option value="desktop">${t("跟随 ZCode 默认")}</option>
             <option value="build">${t("变更前确认")}</option>
@@ -2166,7 +2193,7 @@ export function getWebviewHtml(
           </select>
         </div>
         <div class="settings-select-group">
-          <label class="settings-select-label" for="default-session-thought">${t("思考强度")}</label>
+          <label class="settings-select-label" for="default-session-thought" data-i18n-key="思考强度">${t("思考强度")}</label>
           <select class="settings-select" id="default-session-thought" aria-label="${t("新会话默认思考强度")}">
             <option value="desktop">${t("跟随模型默认")}</option>
           </select>
@@ -2297,7 +2324,7 @@ export function getWebviewHtml(
     </section>
   </div>
 
-  <div id="overlay">
+  <div id="overlay" role="dialog" aria-modal="true" aria-labelledby="overlay-title">
     <div class="sheet">
       <div class="sheet-head"><span id="overlay-title">${t("Sessions")}</span><button class="icon-btn" id="overlay-close" title="${t("Close")}" aria-label="${t("Close")}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div>
       <div id="session-tabs" class="session-tabs">
@@ -2312,7 +2339,7 @@ export function getWebviewHtml(
     </div>
   </div>
 
-  <div id="setup">
+  <div id="setup" role="dialog" aria-modal="true" aria-labelledby="setup-title">
     <div class="sheet">
       <div class="sheet-head"><span id="setup-title">${t("Setup")}</span><button class="icon-btn" id="setup-close" title="${t("Close")}" aria-label="${t("Close")}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div>
       <div id="setup-hint"></div>

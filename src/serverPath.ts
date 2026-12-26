@@ -17,6 +17,7 @@ const UNINSTALL_KEYS = [
 
 export interface ServerPathDeps {
   exists?: (filePath: string) => boolean;
+  isDirectory?: (filePath: string) => boolean;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homedir?: string;
@@ -242,6 +243,9 @@ export async function locateAppServer(
   deps: ServerPathDeps = {}
 ): Promise<string> {
   const exists = deps.exists ?? fs.existsSync;
+  const isDirectory = deps.isDirectory ?? ((filePath: string) => {
+    try { return fs.statSync(filePath).isDirectory(); } catch { return false; }
+  });
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
   const homedir = deps.homedir ?? os.homedir();
@@ -250,6 +254,11 @@ export async function locateAppServer(
     const resolved = path.resolve(explicit);
     if (!exists(resolved)) {
       throw new LocalizedError("已设置的 zcode.binaryPath 不存在：{0}", { 0: resolved });
+    }
+    if (isDirectory(resolved)) {
+      const nested = appServerEntry(resolved, platform);
+      if (exists(nested) && !isDirectory(nested)) return nested;
+      throw new LocalizedError("已设置的 zcode.binaryPath 是目录，请填写 resources/glm/zcode.cjs 的完整路径：{0}", { 0: resolved });
     }
     return resolved;
   }

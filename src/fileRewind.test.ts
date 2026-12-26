@@ -12,6 +12,9 @@ test("single-file rewind restores modified files and rejects external edits", ()
 test("single-file rewind deletes files created by the turn", () => {
   assert.deepEqual(planFileRewind("delete", "hello\n", []), { action: "delete" });
   assert.deepEqual(planFileRewind("delete", null, []), { action: "error", reason: "missing" });
+  const createdPatches = [{ oldStart: 0, oldLines: 0, newStart: 1, newLines: 1, lines: ["+hello"] }];
+  assert.deepEqual(planFileRewind("delete", "hello\n", createdPatches), { action: "delete" });
+  assert.deepEqual(planFileRewind("delete", "hello\nuser edit\n", createdPatches), { action: "error", reason: "stale" });
 });
 
 test("created-file inference recognizes empty new files with no hunks", () => {

@@ -171,13 +171,55 @@ async function readShortcutProviderApiKey(providerId: string, templateId?: strin
     if (matches.length !== 1) return null;
     const rule = recordAt(matches[0], "");
     const ruleConfig = recordAt(rule, "config");
-    const access = recordAt(ruleConfig, "access");
+    const ruleAccess = recordAt(ruleConfig, "access");
     const api = recordAt(ruleConfig, "api");
-    if (access?.type !== "api-key") return null;
-    return providerApiKeyAndBase(access.apiKey, api?.baseUrl);
+    let accessType = ruleAccess?.type;
+    if (accessType === undefined && typeof rule?.templateId === "string") {
+      const template = await readBuiltinTemplateConfig(rule.templateId);
+      accessType = recordAt(template, "access")?.type;
+    }
+    if (accessType !== "api-key" && accessType !== "zhipu-coding-plan-api-key") return null;
+    return providerApiKeyAndBase(ruleAccess?.apiKey, api?.baseUrl);
   } catch {
     return null;
   }
+}
+
+async function readBuiltinTemplateConfig(templateId: string): Promise<Record<string, unknown> | null> {
+  const candidates: string[] = [];
+  const runtimeDir = path.join(v2Dir(), "runtime", "provider");
+  const walk = (dir: string) => {
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name === "zcode-builtin.json") candidates.push(full);
+      }
+    } catch { /* Missing runtime provider cache. */ }
+  };
+  walk(runtimeDir);
+  for (const binary of [desktopCredentialBinary, ...defaultCandidatePaths(process.platform, process.env, os.homedir())]) {
+    if (!binary) continue;
+    const dir = path.dirname(path.resolve(binary));
+    for (const rel of [
+      path.join(dir, "provider", "zcode-builtin.json"),
+      path.join(dir, "..", "config", "provider", "zcode-builtin.json"),
+      path.join(dir, "..", "..", "config", "provider", "zcode-builtin.json"),
+    ]) {
+      if (fs.existsSync(rel)) candidates.push(rel);
+    }
+  }
+  for (const file of candidates) {
+    try {
+      const parsed = await readDesktopJsonWithRetry<unknown>(file);
+      const templates = recordAt(recordAt(parsed, "config"), "providerConfigRules")?.templateRules;
+      if (!Array.isArray(templates)) continue;
+      const hit = templates.find(item => recordAt(item, "")?.templateId === templateId);
+      const cfg = recordAt(hit, "config");
+      if (cfg) return cfg;
+    } catch { /* Try next candidate. */ }
+  }
+  return null;
 }
 
 function providerApiKeyAndBase(rawKey: unknown, rawBaseURL: unknown): ConfiguredProviderApiKey | null {
@@ -247,6 +289,10 @@ let desktopCredentialBinary: string | undefined;
 
 export function setDesktopCredentialBinary(binary: string): void {
   desktopCredentialBinary = binary;
+}
+
+export function getDesktopCredentialBinary(): string | undefined {
+  return desktopCredentialBinary;
 }
 
 type KeyringEntryCtor = new (
@@ -483,7 +529,7 @@ export async function desktopLoginCredentialIssue(family: PlanFamily, startPlan:
     if (primary === "ZCODE_CREDENTIAL_FORMAT_UNSUPPORTED" || primary === "ZCODE_CREDENTIAL_KEYCHAIN_UNAVAILABLE") {
       return primary;
     }
-    if (primary === "missing" && family === "bigmodel" && !startPlan) {
+    if (family === "bigmodel" && !startPlan && (primary === "missing" || String(raw["oauth:active_provider"] ?? "").trim().toLowerCase() === "zai_cn")) {
       const linked = inspect("oauth:linked_bigmodel");
       if (linked === "ZCODE_CREDENTIAL_FORMAT_UNSUPPORTED" || linked === "ZCODE_CREDENTIAL_KEYCHAIN_UNAVAILABLE") {
         return linked;
@@ -1458,7 +1504,7 @@ export async function checkStartPlanAccess(family: PlanFamily, appVersion?: stri
 
   if (!Array.isArray(response.data?.plans)) return null;
   const plans = response.data.plans;
-  const now = finiteNonNegative(response.data?.server_time) ?? Date.now() / 1000;
+  const now = finitePositive(response.data?.server_time) ?? Date.now() / 1000;
   const currentPlans = plans.filter((plan) => {
     const status = plan.status?.trim().toLowerCase();
     const start = finitePositive(plan.starts_at);
