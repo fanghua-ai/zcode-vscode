@@ -8,6 +8,16 @@ interface ProjectDb {
   run(sql: string, values?: unknown[]): unknown;
 }
 
+/** A missing or deleted local project for this exact workspace cannot host its tasks. */
+function unusableAssignedProject(db: ProjectDb, projectId: string, workspacePath: string): boolean {
+  const project = db.get("SELECT host_id,deleted FROM projects WHERE project_id=?", [projectId]) as
+    { host_id?: string; deleted?: number } | null;
+  if (!project) return true;
+  if (project.host_id !== "local" || project.deleted !== 1) return false;
+  const roots = db.all("SELECT root_path FROM project_roots WHERE project_id=?", [projectId]) as Array<{ root_path: string }>;
+  return roots.some(root => sameWorkspacePath(root.root_path, workspacePath));
+}
+
 /** Called inside the task write transaction. Older desktops have no project catalog. */
 export function syncDesktopProject(db: ProjectDb, workspacePath: string, sessionId: string, workspaceKeys: string[]): void {
   const tables = db.all("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('hosts','projects','project_roots')");
@@ -18,11 +28,15 @@ export function syncDesktopProject(db: ProjectDb, workspacePath: string, session
   const values = [...workspaceKeys, sessionId];
   const current = db.get(`SELECT host_id FROM tasks WHERE ${scope} ORDER BY updated_at DESC LIMIT 1`, values) as { host_id?: string };
   if (current.host_id && current.host_id !== "local") return;
-  // A desktop user may have moved the task or deleted its project. Preserve that decision.
+  // A desktop user may have moved a task to another project or deleted that project.
+  // Preserve that decision unless the assignment points to a deleted local project
+  // for this workspace itself, which would leave the workspace hidden in the desktop tree.
   const assigned = db.get(`SELECT project_id FROM tasks WHERE ${scope} AND project_id IS NOT NULL
     AND (host_id IS NULL OR host_id='local') ORDER BY updated_at DESC LIMIT 1`, values) as { project_id: string } | null;
+  const reassign = !assigned?.project_id || unusableAssignedProject(db, assigned.project_id, workspacePath);
   let projectId = assigned?.project_id;
-  if (!projectId) {
+  if (reassign) {
+    projectId = undefined;
     // Match roots, not directory prefixes. Preserve desktop spelling and Windows path semantics.
     const roots = db.all(`SELECT p.project_id,r.root_path FROM projects p JOIN project_roots r USING(project_id)
       WHERE p.host_id='local' AND p.deleted=0 ORDER BY r.is_primary DESC,p.position,p.project_id`) as Array<{ project_id: string; root_path: string }>;
@@ -43,7 +57,7 @@ export function syncDesktopProject(db: ProjectDb, workspacePath: string, session
     }
   }
   db.run(`UPDATE tasks SET host_id=coalesce(host_id,'local'),root_path=coalesce(root_path,workspace_path),
-    project_id=coalesce(project_id,?) WHERE ${scope} AND (host_id IS NULL OR host_id='local')`, [projectId, ...values]);
+    project_id=${reassign ? "?" : "coalesce(project_id,?)"} WHERE ${scope} AND (host_id IS NULL OR host_id='local')`, [projectId, ...values]);
   // New desktop trees exclude rows with no CLI facts. Initialize only missing facts;
   // subsequent desktop reconciliation remains authoritative for the saved session.
   if (columns.has("cli_created_at")) db.run(`UPDATE tasks SET

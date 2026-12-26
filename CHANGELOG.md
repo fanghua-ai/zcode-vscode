@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## 未发布 / Unreleased
+
+### 中文
+- 修复已删除桌面项目对应的目录在 VS Code 中重新打开时仍不显示项目的问题：当会话关联的本地项目已被删除且项目根目录就是当前工作区时，扩展不再保留这条失效关联，而是复用同目录的现存项目或重新创建项目；移动到其他项目的会话关联仍保持不变。
+
+### English
+- Fix workspaces staying hidden in the ZCode desktop project tree after their project was deleted: when a task's assigned local project is deleted and its root matches the current workspace, the extension now drops that stale assignment and reuses a live project for the same root or creates one. Tasks moved to another project keep their assignment.
+
 ## 2.4.4 — 2026-12-26
 
 ### 中文
