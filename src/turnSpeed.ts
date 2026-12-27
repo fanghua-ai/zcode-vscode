@@ -41,6 +41,11 @@ interface UserMessageRow {
   origin: string | null;
 }
 
+interface UsageMessageRow {
+  turn_id: string;
+  parent_user_message_id: string;
+}
+
 const CHUNK_SIZE = 400;
 const MAX_CACHE = 2000;
 // Guards against a cyclic anchor chain; real replies nest two or three levels at most.
@@ -109,6 +114,15 @@ const EDGES_SQL = `SELECT DISTINCT u.turn_id AS turn_id, json_extract(m.data, '$
 const USER_MESSAGES_SQL = `SELECT id, json_extract(data, '$.anchor.turnId') AS turn_id, json_extract(data, '$.anchor.origin') AS origin
   FROM message
   WHERE session_id = ? AND json_extract(data, '$.role') = 'user'`;
+
+// Background continuations and live projection turnHeaders can key off the injected
+// parent_user_message_id even when that message is not a realUser prompt.
+const USAGE_MESSAGES_SQL = `SELECT DISTINCT turn_id, parent_user_message_id
+  FROM model_usage
+  WHERE session_id = ?
+    AND query_source = 'main_turn'
+    AND turn_id IS NOT NULL AND turn_id <> ''
+    AND parent_user_message_id IS NOT NULL AND parent_user_message_id <> ''`;
 
 function toStats(row: AggregateRow): TurnSpeedStats | null {
   const genMs = Number(row.gen_ms);
@@ -185,6 +199,14 @@ export function queryTurnSpeedsWithRoots(
           if (row.origin === "realUser" && !questionByTurn.has(turnId)) questionByTurn.set(turnId, String(row.id));
         }
       }
+      const usageParentMessages: Array<[string, string]> = [];
+      for (const row of db.all(USAGE_MESSAGES_SQL, [sessionId]) as UsageMessageRow[]) {
+        if (!row.turn_id || !row.parent_user_message_id) continue;
+        const msgId = String(row.parent_user_message_id);
+        const turnId = String(row.turn_id);
+        usageParentMessages.push([msgId, turnId]);
+        if (!turnByMessage.has(msgId)) turnByMessage.set(msgId, turnId);
+      }
       const rootOf = (turnId: string): string => {
         let current = turnId;
         for (let hop = 0; hop < MAX_HOPS; hop++) {
@@ -230,6 +252,14 @@ export function queryTurnSpeedsWithRoots(
       for (const turnId of edges.keys()) {
         const root = rootOf(turnId);
         if (turnId !== root && root in speeds) rootsMap[turnId] = root;
+      }
+      for (const [msgId, turnId] of turnByMessage) {
+        const root = rootOf(turnId);
+        if (msgId !== root && root in speeds) rootsMap[msgId] = root;
+      }
+      for (const [msgId, turnId] of usageParentMessages) {
+        const root = rootOf(turnId);
+        if (msgId !== root && root in speeds) rootsMap[msgId] = root;
       }
     });
   } catch (error) {

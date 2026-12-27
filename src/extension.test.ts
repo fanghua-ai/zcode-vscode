@@ -1059,6 +1059,77 @@ test("running turns are not cached prematurely and turn_completed retries pick u
   assert.equal(speedPosts().length, 2, "unchanged confirmation check should not repost");
 });
 
+test("incremental transcript-sync delivers updated merged turn speeds and continuation roots after background continuation", t => {
+  const f = fixture();
+  t.after(f.dispose);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-turn-speed-bg-sync-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dbPath = path.join(root, "db.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE model_usage (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT, assistant_message_id TEXT, parent_user_message_id TEXT,
+    query_source TEXT NOT NULL, status TEXT NOT NULL, started_at INTEGER NOT NULL, first_token_at INTEGER, completed_at INTEGER,
+    duration_ms INTEGER, time_to_first_token_ms INTEGER, output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0, tool_call_count INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL);`);
+  db.exec(`INSERT INTO message (id, session_id, data) VALUES
+    ('msg_q', 'A', '${JSON.stringify({ role: "user", anchor: { origin: "realUser", turnId: "turn_root" } })}');
+    INSERT INTO model_usage (id,session_id,turn_id,parent_user_message_id,query_source,status,started_at,first_token_at,completed_at,duration_ms,time_to_first_token_ms,output_tokens) VALUES
+    ('r1','A','turn_root','msg_q','main_turn','completed',0,100,6600,6600,100,853)`);
+  db.close();
+  (f.provider as unknown as { turnSpeeds: TurnSpeedReader }).turnSpeeds = new TurnSpeedReader(dbPath);
+
+  type HistoryPost = { turnSpeeds?: Record<string, { outputTokens: number }>; turnSpeedRoots?: Record<string, string> };
+  const lastHistory = () => f.posted.filter(m => m.type === "history").at(-1) as HistoryPost | undefined;
+
+  // Initial turn completes and caches/sends turn_root & msg_q speeds.
+  f.state.postHistory({
+    items: [
+      { id: "msg_q", role: "user", text: "PARSE", turnId: "msg_q" },
+      { id: "a1", role: "assistant", text: "Parsing...", turnId: "msg_q" },
+    ],
+    truncated: false,
+  }, 1, "transcript-sync");
+  assert.equal(lastHistory()?.turnSpeeds?.turn_root?.outputTokens, 853);
+  assert.equal(lastHistory()?.turnSpeedRoots?.msg_q, "turn_root");
+
+  // Background continuation commits its message + model_usage rows and finishes.
+  const db2 = new DatabaseSync(dbPath);
+  db2.exec(`INSERT INTO message (id, session_id, data) VALUES
+    ('msg_bg', 'A', '${JSON.stringify({ role: "user", anchor: { origin: "backgroundResult", turnId: "turn_root" } })}');
+    INSERT INTO model_usage (id,session_id,turn_id,parent_user_message_id,query_source,status,started_at,first_token_at,completed_at,duration_ms,time_to_first_token_ms,output_tokens) VALUES
+    ('r2','A','turn_cont','msg_bg','main_turn','completed',7000,7100,11230,4230,100,532)`);
+  db2.close();
+
+  f.state.postHistory({
+    items: [
+      { id: "msg_q", role: "user", text: "PARSE", turnId: "msg_q" },
+      { id: "a1", role: "assistant", text: "Parsing...", turnId: "msg_q" },
+      { id: "hdr_bg", role: "assistant", text: "", turnId: "msg_bg", backgroundTurnStart: true },
+      { id: "a2", role: "assistant", text: "Full summary.", turnId: "msg_bg" },
+    ],
+    truncated: false,
+  }, 1, "transcript-sync");
+  const contHistory = lastHistory();
+  assert.equal(contHistory?.turnSpeeds?.turn_root?.outputTokens, 1385, "incremental sync must push updated merged speed");
+  assert.equal(contHistory?.turnSpeedRoots?.msg_bg, "turn_root", "incremental sync must push continuation message root alias");
+  assert.equal(contHistory?.turnSpeedRoots?.turn_cont, "turn_root", "incremental sync must push continuation turn root alias");
+
+  // A subsequent unchanged transcript-sync sends neither speeds nor roots again.
+  f.state.postHistory({
+    items: [
+      { id: "msg_q", role: "user", text: "PARSE", turnId: "msg_q" },
+      { id: "a1", role: "assistant", text: "Parsing...", turnId: "msg_q" },
+      { id: "hdr_bg", role: "assistant", text: "", turnId: "msg_bg", backgroundTurnStart: true },
+      { id: "a2", role: "assistant", text: "Full summary.", turnId: "msg_bg" },
+    ],
+    truncated: false,
+  }, 1, "transcript-sync");
+  const repeat = lastHistory();
+  assert.equal("turnSpeeds" in (repeat ?? {}), false);
+  assert.equal("turnSpeedRoots" in (repeat ?? {}), false);
+});
+
 test("loadOlder includes turnSpeeds and setShowTurnSpeed rolls back on save error", async t => {
   const f = fixture();
   t.after(f.dispose);

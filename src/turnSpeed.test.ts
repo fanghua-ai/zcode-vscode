@@ -278,11 +278,19 @@ test("queryTurnSpeedsWithRoots maps continuations and questions to their root an
   assert.equal(res.speeds.msg_q?.outputTokens, 600);
   assert.equal(res.roots.turn_cont, "turn_root");
   assert.equal(res.roots.msg_q, "turn_root");
+  assert.equal(res.roots.msg_bg, "turn_root");
+
+  // Querying directly by the injected background message id (projection productTurnId) also resolves to root.
+  const byBgMsg = queryTurnSpeedsWithRoots(dbPath, SESSION, ["msg_bg"]);
+  assert.equal(byBgMsg.speeds.turn_root?.outputTokens, 600);
+  assert.equal(byBgMsg.roots.msg_bg, "turn_root");
+  assert.equal(byBgMsg.roots.turn_cont, "turn_root");
 
   const reader = new TurnSpeedReader(dbPath);
-  const first = reader.readWithRoots(SESSION, ["msg_q", "turn_cont"]);
+  const first = reader.readWithRoots(SESSION, ["msg_q", "msg_bg"]);
+  assert.equal(first.roots.msg_bg, "turn_root");
   assert.equal(first.roots.turn_cont, "turn_root");
-  const cached = reader.readWithRoots(SESSION, ["turn_cont"]);
-  assert.equal(cached.roots.turn_cont, "turn_root");
+  const cached = reader.readWithRoots(SESSION, ["msg_bg"]);
+  assert.equal(cached.roots.msg_bg, "turn_root");
   assert.equal(cached.speeds.turn_root?.outputTokens, 600);
 });

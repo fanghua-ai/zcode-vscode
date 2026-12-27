@@ -3536,6 +3536,59 @@ $\htmlStyle{position:fixed}{denied}$`;
   await new Promise(resolve=>setTimeout(resolve,80));const before=messages.querySelector(':scope > .message.assistant').getBoundingClientRect().top;
   emit({type:'status',sessionId:'A',status:'completedInterrupted'});check(messages.querySelector(':scope > .message.assistant').getBoundingClientRect().top<0&&before<0,'interrupted reply was rewound');
  });
+ await test('upward wheel detaches auto-follow even with shallow overflow and downward wheel reattaches at bottom',async()=>{
+  reset('shallow-scroll');
+  emit({type:'status',sessionId:'shallow-scroll',status:'running'});
+  // Non-overflowing short reply: upward wheel should not show a useless jump-to-bottom button.
+  emit({type:'assistant_text_delta',partId:'shallow-a',fullText:'Short start',streaming:true});
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  messages.dispatchEvent(new WheelEvent('wheel',{deltaY:-40,bubbles:true}));
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  check(!document.getElementById('jump-latest').classList.contains('show'),'non-overflowing reply showed jump button on upward wheel');
+
+  // Grow just past viewport height by less than 72px (the old sticky threshold).
+  let lines=1;
+  while(messages.scrollHeight-messages.clientHeight<24&&lines<80){
+   lines++;
+   emit({type:'assistant_text_delta',partId:'shallow-a',fullText:'Shallow line\n'.repeat(lines),streaming:true});
+   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  }
+  const initialOverflow=messages.scrollHeight-messages.clientHeight;
+  check(initialOverflow>=20&&initialOverflow<72,'fixture did not hit shallow overflow (<72px), got '+initialOverflow);
+  messages.dispatchEvent(new WheelEvent('wheel',{deltaY:-40,bubbles:true}));
+  messages.scrollTop=0;
+  messages.dispatchEvent(new Event('scroll'));
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  check(document.getElementById('jump-latest').classList.contains('show'),'upward wheel on shallow overflow snapped back to auto-follow');
+  // Further streaming growth must keep the viewport where the user scrolled.
+  emit({type:'assistant_text_delta',partId:'shallow-a',fullText:'Shallow line\n'.repeat(lines+30),streaming:true});
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  check(messages.scrollTop<=2&&document.getElementById('jump-latest').classList.contains('show'),'streaming pulled viewport back to bottom after upward wheel');
+
+  // Scrolling back down near the bottom re-arms follow.
+  messages.scrollTop=messages.scrollHeight-messages.clientHeight;
+  messages.dispatchEvent(new Event('scroll'));
+  messages.dispatchEvent(new WheelEvent('wheel',{deltaY:40,bubbles:true}));
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  check(!document.getElementById('jump-latest').classList.contains('show'),'scrolling back to bottom did not re-enable auto-follow');
+
+  // Scrolling up inside a running work fold shows jump-latest and clicking it returns the work fold to latest.
+  reset('work-fold-jump');
+  emit({type:'status',sessionId:'work-fold-jump',status:'running'});
+  emit({type:'assistant_reasoning_delta',partId:'wf-thought',authoritative:true,fullText:'Reasoning step line\n'.repeat(120)});
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  const wfBody=messages.querySelector('.work-fold.open[data-state="running"] .work-fold-body');
+  check(wfBody&&wfBody.scrollHeight-wfBody.clientHeight>60,'running work fold did not overflow');
+  wfBody.scrollTop=0;
+  wfBody.dispatchEvent(new WheelEvent('wheel',{deltaY:-60,bubbles:true}));
+  wfBody.dispatchEvent(new Event('scroll'));
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  check(document.getElementById('jump-latest').classList.contains('show'),'detached running work fold did not show jump-latest');
+  document.getElementById('jump-latest').click();
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  check(wfBody.scrollHeight-wfBody.scrollTop-wfBody.clientHeight<=2,'clicking jump-latest did not scroll running work fold to bottom');
+  check(!document.getElementById('jump-latest').classList.contains('show'),'clicking jump-latest left button visible');
+ });
  await test('old history fold hides settled reply controls and expands in place exactly once',()=>{
   reset();const items=[];
   for(let i=0;i<12;i++){
@@ -3654,6 +3707,45 @@ $\htmlStyle{position:fixed}{denied}$`;
   check(!bgFooters[0].querySelector(':scope > .msg-tps'),'original footer duplicated combined speed after continuation');
   check(bgFooters[1].querySelector(':scope > .msg-tps')?.textContent==='50.0 tok/s','interleaved turn lost its own speed');
   check(bgFooters[2].querySelector(':scope > .msg-tps')?.textContent==='150.0 tok/s','background continuation did not show originating turn combined speed');
+
+  // Live streaming background continuation (Issue #14): boundary carries injected message id,
+  // merged turn_speeds can arrive before completion or via root-only update, and final footer
+  // must take over the combined speed immediately without waiting for a reload.
+  reset('tps-bg-live');
+  const qLive={id:'msg_q_live',role:'user',turnId:'msg_q_live',text:'PARSE_SHEET'};
+  const aLive1={id:'a_live_1',role:'assistant',turnId:'msg_q_live',text:'Parsing, please wait.'};
+  const bgBoundary={id:'hdr_bg_live',role:'assistant',turnId:'msg_bg_live',text:'',backgroundTurnStart:true};
+  emit({type:'history',sessionId:'tps-bg-live',viewGen:gen,items:[qLive,aLive1],
+   turnSpeeds:{turn_root_live:{...stats,tps:95.0,outputTokens:853,requests:2,genMs:8979},msg_q_live:{...stats,tps:95.0,outputTokens:853,requests:2,genMs:8979}},
+   turnSpeedRoots:{msg_q_live:'turn_root_live'}});
+  check(messages.querySelector(':scope > .reply-meta > .msg-tps')?.textContent==='95.0 tok/s','initial transitional footer missing turn speed');
+  // Continuation begins streaming while still running.
+  emit({type:'history',sessionId:'tps-bg-live',viewGen:gen,activeSince:Date.now(),items:[qLive,aLive1,{...bgBoundary,running:true}]});
+  emit({type:'assistant_text_delta',partId:'bg-cont-live',authoritative:true,streaming:true,fullText:'Final full answer from background task.'});
+  // Merged speed arrives from turn.completed while continuation is settling.
+  const mergedLive={...stats,tps:130.3,outputTokens:1385,requests:3,genMs:10630};
+  emit({type:'turn_speeds',sessionId:'tps-bg-live',speeds:{turn_root_live:mergedLive,msg_q_live:mergedLive},
+   roots:{msg_q_live:'turn_root_live',turn_cont_live:'turn_root_live',msg_bg_live:'turn_root_live'}});
+  // Completion settles the live streamed continuation without a full session reload.
+  emit({type:'status',sessionId:'tps-bg-live',status:'completedSuccess'});
+  const liveFooters=[...messages.querySelectorAll(':scope > .reply-meta')];
+  check(liveFooters.length===2,'live continuation did not produce 2 footers');
+  check(!liveFooters[0].querySelector(':scope > .msg-tps'),'live transitional footer kept merged speed after continuation finished');
+  check(liveFooters[1].querySelector(':scope > .msg-tps')?.textContent==='130.3 tok/s','live continuation footer missing merged speed');
+
+  // Root-only turn_speeds update also relocates speed from transitional footer to continuation footer.
+  reset('tps-bg-roots-only');
+  emit({type:'history',sessionId:'tps-bg-roots-only',viewGen:gen,items:[
+   {id:'q_ro',role:'user',turnId:'q_ro',text:'Q'},
+   {id:'a_ro1',role:'assistant',turnId:'q_ro',text:'Wait...'},
+   {id:'hdr_ro',role:'assistant',turnId:'msg_bg_ro',text:'',backgroundTurnStart:true},
+   {id:'a_ro2',role:'assistant',turnId:'msg_bg_ro',text:'Done.'},
+  ],turnSpeeds:{root_ro:mergedLive,q_ro:mergedLive},turnSpeedRoots:{q_ro:'root_ro'}});
+  let roFooters=[...messages.querySelectorAll(':scope > .reply-meta')];
+  check(roFooters[0].querySelector(':scope > .msg-tps')?.textContent==='130.3 tok/s'&&!roFooters[1].querySelector(':scope > .msg-tps'),'setup mismatch for root-only update');
+  emit({type:'turn_speeds',sessionId:'tps-bg-roots-only',roots:{msg_bg_ro:'root_ro'}});
+  roFooters=[...messages.querySelectorAll(':scope > .reply-meta')];
+  check(!roFooters[0].querySelector(':scope > .msg-tps')&&roFooters[1].querySelector(':scope > .msg-tps')?.textContent==='130.3 tok/s','root-only turn_speeds did not move speed to continuation footer');
  });
  await test('queue edit rejection after switching retains its source draft without touching the new session',()=>{
   reset();const items=[{queueItemId:'owned-queue',text:'BEFORE_EDIT'}];emit({type:'queue_sync',sessionId:'A',items});

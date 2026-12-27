@@ -383,6 +383,7 @@ let overlayItems: Array<{
 }> = [];
 let stickToBottom = true;
 let ignoreScroll = false;
+let lastMessagesScrollTop = 0;
 /** Set when a prompt appears while output was being followed; cleared if the user scrolls away. */
 let resumeOuterFollow = false;
 let resumeWorkFollow = false;
@@ -777,19 +778,29 @@ function isNearBottom(px = 72): boolean {
   );
 }
 
+function hasDetachedRunningWork(): boolean {
+  for (const fold of messagesEl.querySelectorAll<HTMLElement>('.work-fold.open[data-state="running"]')) {
+    const body = workBody(fold);
+    if (body.scrollHeight - body.scrollTop - body.clientHeight > 24) return true;
+  }
+  return false;
+}
+
 function updateJumpLatest(): void {
   const btn = document.getElementById("jump-latest");
   if (!btn) return;
-  btn.classList.toggle("show", !stickToBottom);
+  btn.classList.toggle("show", !stickToBottom || hasDetachedRunningWork());
 }
 
 function scrollToBottom(force = false): void {
   if (!force && !stickToBottom) return;
   ignoreScroll = true;
   messagesEl.scrollTop = messagesEl.scrollHeight;
+  lastMessagesScrollTop = messagesEl.scrollTop;
   stickToBottom = true;
   updateJumpLatest();
   requestAnimationFrame(() => {
+    lastMessagesScrollTop = messagesEl.scrollTop;
     ignoreScroll = false;
     updateQuestionRailActive();
   });
@@ -1732,6 +1743,7 @@ function clearMessages(): void {
   cancelAssistantRender();
   messageEpoch++;
   ignoreScroll = false;
+  lastMessagesScrollTop = 0;
   clearGreetingTimer();
   activityPhase = "waiting";
   activitySince = Date.now();
@@ -4213,12 +4225,14 @@ function createWorkFold(state: "running" | "completed" | "interrupted", startedA
   body.className = "work-fold-body";
   viewport.appendChild(body);
   bindSoftScrollbar(body, "y");
+  body.addEventListener("scroll", () => updateJumpLatest(), { passive: true });
   fold.append(btn, viewport);
   btn.addEventListener("click", () => {
     const open = fold.classList.toggle("open");
     fold.dataset.userToggle = open ? "open" : "closed";
     if (!open) cancelPromptFollow();
     paintWorkFold(fold);
+    updateJumpLatest();
   });
   paintWorkFold(fold);
   return fold;
@@ -4499,6 +4513,7 @@ function settleWorkFolds(state: "completed" | "interrupted", nextQuestion = fals
     }
     paintWorkFold(fold);
   }
+  updateJumpLatest();
   restorePostFoldAnchor(anchor);
   turnWorkStarted = 0;
 }
@@ -5520,7 +5535,7 @@ function settleReplyFooters(tailRunning = false): void {
       (el.classList.contains("message") && el.classList.contains("assistant") && !!el.dataset.copyText?.trim()) ||
       [...el.querySelectorAll<HTMLElement>(".message.assistant")].some(node => !!node.dataset.copyText?.trim())
     );
-    if (anchor && hasAssistantProse) ensureReplyFooter(anchor);
+    if (anchor && hasAssistantProse) ensureReplyFooter(anchor, undefined, false);
   }
   syncTurnSpeedFooters();
   // Completion may create reply footers after the history's first folding pass.
@@ -5675,7 +5690,7 @@ function syncTurnSpeedFooters(): void {
   }
 }
 
-function ensureReplyFooter(anchor: HTMLElement, at?: number): void {
+function ensureReplyFooter(anchor: HTMLElement, at?: number, syncSpeeds = true): void {
   const stamp = turnStartedAt(anchor) ?? (at && at > 0 ? at : undefined);
   let meta = replyFooterNear(anchor);
   if (!meta) {
@@ -5706,7 +5721,8 @@ function ensureReplyFooter(anchor: HTMLElement, at?: number): void {
   }
   meta.hidden = false;
   paintMessageTime(meta, Number(meta.dataset.sentAt));
-  updateFooterTurnSpeed(meta);
+  if (syncSpeeds) syncTurnSpeedFooters();
+  else updateFooterTurnSpeed(meta);
 }
 
 function isCompactCommand(text: string): boolean {
@@ -6522,9 +6538,11 @@ function renderHistoryItems(items: HistoryViewItem[], activeSince = 0, carriedWo
   // The most recent insert inside this turn: earlier segments end there, and
   // segments after it restart their clock there when row times are missing.
   let restartAt = 0;
+  let activeBoundary: HTMLElement | null = null;
   for (let index = 0; index < items.length; index++) {
     const item = items[index];
     if (item.role === "user") {
+      activeBoundary = null;
       const turnId = group[0]?.turnId;
       const insert = !!turnId && (item.turnId === turnId || (lastAssistant.get(turnId) ?? -1) > index);
       const boundary = insert && item.createdAt && item.createdAt > 0 ? item.createdAt : 0;
@@ -6557,8 +6575,11 @@ function renderHistoryItems(items: HistoryViewItem[], activeSince = 0, carriedWo
         boundary.hidden = true;
         if (item.turnId) boundary.dataset.taskId = item.turnId;
         attachMessage(boundary);
+        activeBoundary = boundary;
         segmentQuestion = undefined;
         restartAt = 0;
+      } else if (activeBoundary && !activeBoundary.dataset.taskId && item.turnId) {
+        activeBoundary.dataset.taskId = item.turnId;
       }
       group.push(item);
     }
@@ -7785,6 +7806,9 @@ document.addEventListener("keydown", (event) => {
   }
 }, { capture: true });
 messagesEl.addEventListener("scroll", () => {
+  const currentTop = messagesEl.scrollTop;
+  const prevTop = lastMessagesScrollTop;
+  lastMessagesScrollTop = currentTop;
   if (completionRevealPending) {
     // Browser anchoring and delayed layout can emit another scroll after the
     // initial reveal. Keep the completed question pinned, and never let that
@@ -7796,7 +7820,17 @@ messagesEl.addEventListener("scroll", () => {
     return;
   }
   if (ignoreScroll) return;
-  stickToBottom = isNearBottom();
+  const maxScroll = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
+  if (maxScroll <= 1) {
+    stickToBottom = true;
+  } else if (currentTop < prevTop - 0.5) {
+    stickToBottom = false;
+    resumeOuterFollow = false;
+  } else if (currentTop > prevTop + 0.5) {
+    if (isNearBottom(24)) stickToBottom = true;
+  } else if (stickToBottom) {
+    stickToBottom = isNearBottom();
+  }
   updateJumpLatest();
   updateQuestionRailActive();
 });
@@ -7806,16 +7840,25 @@ messagesEl.addEventListener(
     // A user's upward gesture takes precedence even if an automatic scroll's
     // frame callback has not run yet (including a completion in the same frame).
     if (event.deltaY !== 0) releaseCompletedReveal();
+    const viewport = event.target instanceof Element ? event.target.closest<HTMLElement>(".work-fold-body") : null;
+    const viewportCanScrollUp = !!viewport && viewport.scrollTop > 0.5;
+    const hasOverflow = messagesEl.scrollHeight > messagesEl.clientHeight + 1;
     if (event.deltaY < 0) {
-      stickToBottom = false;
+      if (hasOverflow && !viewportCanScrollUp) {
+        stickToBottom = false;
+        resumeOuterFollow = false;
+      }
       cancelPromptFollow();
       updateJumpLatest();
     }
-    const viewport = event.target instanceof Element ? event.target.closest<HTMLElement>(".work-fold-body") : null;
     requestAnimationFrame(() => {
       if (viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 24) resumeWorkFollow = false;
       if (ignoreScroll) return;
-      stickToBottom = isNearBottom();
+      if (messagesEl.scrollHeight <= messagesEl.clientHeight + 1) {
+        stickToBottom = true;
+      } else if (event.deltaY > 0 && isNearBottom(24)) {
+        stickToBottom = true;
+      }
       if (!stickToBottom) resumeOuterFollow = false;
       updateJumpLatest();
     });
@@ -7824,6 +7867,10 @@ messagesEl.addEventListener(
 );
 document.getElementById("jump-latest")?.addEventListener("click", () => {
   releaseCompletedReveal();
+  for (const fold of messagesEl.querySelectorAll<HTMLElement>('.work-fold.open[data-state="running"]')) {
+    const body = workBody(fold);
+    body.scrollTop = body.scrollHeight;
+  }
   scrollToBottom(true);
 });
 
@@ -9602,16 +9649,20 @@ window.addEventListener("message", (event) => {
       if (showTurnSpeedInput) showTurnSpeedInput.checked = msg.enabled;
       syncTurnSpeedFooters();
       break;
-    case "turn_speeds":
+    case "turn_speeds": {
       if (msg.sessionId && msg.sessionId !== currentSessionId) break;
+      let changed = false;
       if (msg.roots && typeof msg.roots === "object") {
         turnSpeedRoots = { ...turnSpeedRoots, ...msg.roots };
+        changed = true;
       }
       if (msg.speeds && typeof msg.speeds === "object") {
         turnSpeeds = { ...turnSpeeds, ...msg.speeds };
-        syncTurnSpeedFooters();
+        changed = true;
       }
+      if (changed) syncTurnSpeedFooters();
       break;
+    }
     case "openSettings":
       closeOverlay({ restoreTrigger: false });
       closePicker();

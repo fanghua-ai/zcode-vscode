@@ -1,5 +1,15 @@
 # 更新日志 / Changelog
 
+## 2.4.6 — 2026-12-27
+
+### 中文
+- 修复后台子任务或后台命令自动续写完成后，合并的 token 生成速度（tok/s）在实时渲染时误显示在前一条过渡回复底部、续写段不显示的问题（#14）。
+- 优化流式输出时的滚动体验：向上滚动（滚轮、键盘或滚动条）即使在对话刚超出视口高度时也会立即脱离自动跟随，向下滚回底部附近再恢复；在运行中的思考区向上滚动时同步显示「回到底部」按钮，点击后一并把思考区与外层对话滚回最新输出。
+
+### English
+- Fix live-streamed background continuations showing the combined token generation speed (tok/s) on the earlier transitional reply footer instead of the final continuation footer (#14).
+- Improve scrolling while a reply is streaming: scrolling upward now detaches auto-follow immediately even when the transcript barely overflows the viewport, and re-attaches once scrolled back near the bottom; scrolling up inside an active thinking/work panel also reveals the jump-to-bottom button, which scrolls both that panel and the conversation back to the latest output.
+
 ## 2.4.5 — 2026-12-26
 
 ### 中文
