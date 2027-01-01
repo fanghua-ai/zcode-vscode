@@ -49,6 +49,8 @@ export interface ConvRow {
   state?: string;
   actions?: {
     canEdit?: true;
+    canRetry?: true;
+    canFork?: true;
     canRewindFiles?: true;
     editDisposition?: string;
   };
@@ -97,6 +99,8 @@ export interface ConversationTurn {
   userAttachments?: ImageAttachment[];
   turnId: string;
   userText: string;
+  retryTarget?: RowTarget;
+  forkTarget?: RowTarget;
   fileChanges?: {
     target: RowTarget;
     summary: FileChangeSummary;
@@ -177,6 +181,8 @@ export function slimRow(raw: unknown): ConvRow | null {
     actions: actions
       ? {
           canEdit: actions.canEdit === true ? true : undefined,
+          canRetry: actions.canRetry === true ? true : undefined,
+          canFork: actions.canFork === true ? true : undefined,
           canRewindFiles: actions.canRewindFiles === true ? true : undefined,
           editDisposition:
             typeof actions.editDisposition === "string"
@@ -426,8 +432,16 @@ export function applyConversationFrame(
   return { rows: next, revision };
 }
 
-export function buildConversationView(rows: ConvRow[]): ConversationView {
-  const slots = new Map<string, { order: number; userText: string; attachments?: ImageAttachment[]; target?: RowTarget; header?: ConvRow }>();
+export function buildConversationView(rows: ConvRow[], forkAllowed = true): ConversationView {
+  const slots = new Map<string, {
+    order: number;
+    userText: string;
+    attachments?: ImageAttachment[];
+    target?: RowTarget;
+    header?: ConvRow;
+    retryTarget?: RowTarget;
+    forkTarget?: RowTarget;
+  }>();
   let order = 0;
   let editable: EditableQuery | null = null;
   for (const row of rows) {
@@ -455,6 +469,10 @@ export function buildConversationView(rows: ConvRow[]): ConversationView {
       if (row.entityId) slot.target = {rowId:row.rowId,entityId:row.entityId};
     }
     if (row.kind === "turnHeader") slot.header = row;
+    if (row.kind === "assistantText" && row.entityId) {
+      if (row.actions?.canRetry === true) slot.retryTarget = { rowId: row.rowId, entityId: row.entityId };
+      if (forkAllowed && row.actions?.canFork === true) slot.forkTarget = { rowId: row.rowId, entityId: row.entityId };
+    }
   }
   const turns: ConversationTurn[] = [...slots.entries()]
     .sort((a, b) => a[1].order - b[1].order)
@@ -463,7 +481,14 @@ export function buildConversationView(rows: ConvRow[]): ConversationView {
       const header = slot.header;
       const summary = header?.fileChanges;
       const attachments = slot.attachments?.length ? slot.attachments : header?.attachments;
-      const turn: ConversationTurn = { turnId, userText: slot.userText, ...(slot.target ? {userTarget:slot.target} : {}), ...(attachments?.length ? {userAttachments:attachments} : {}) };
+      const turn: ConversationTurn = {
+        turnId,
+        userText: slot.userText,
+        ...(slot.target ? { userTarget: slot.target } : {}),
+        ...(attachments?.length ? { userAttachments: attachments } : {}),
+        ...(slot.retryTarget ? { retryTarget: slot.retryTarget } : {}),
+        ...(slot.forkTarget ? { forkTarget: slot.forkTarget } : {}),
+      };
       if (header?.entityId && summary && summary.files > 0) {
         turn.fileChanges = {
           target: { rowId: header.rowId, entityId: header.entityId },
@@ -740,19 +765,46 @@ function normalizeGoal(raw: unknown, previous: GoalState | null = null): GoalSta
   };
 }
 
+export interface ApiRetryState {
+  attempt: number;
+  maxAttempts: number;
+  nextRetryAt?: number;
+  reasonCode?: string;
+}
+
+export function normalizeApiRetry(raw: unknown): ApiRetryState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  const attempt = record.attempt;
+  const maxAttempts = record.maxAttempts;
+  if (typeof attempt !== "number" || !Number.isInteger(attempt) || attempt <= 0) return null;
+  if (typeof maxAttempts !== "number" || !Number.isInteger(maxAttempts) || maxAttempts <= 0) return null;
+  const nextRetryAt = typeof record.nextRetryAt === "number" && Number.isFinite(record.nextRetryAt) && record.nextRetryAt > 0
+    ? record.nextRetryAt : undefined;
+  const reasonCode = typeof record.reasonCode === "string" && record.reasonCode.trim()
+    ? record.reasonCode.trim() : undefined;
+  return {
+    attempt,
+    maxAttempts,
+    ...(nextRetryAt !== undefined ? { nextRetryAt } : {}),
+    ...(reasonCode !== undefined ? { reasonCode } : {}),
+  };
+}
+
 export interface ConversationControl {
   phase?: "draft" | "prewarming" | "running" | "completedSuccess" | "completedInterrupted" | "error";
   canStop?: boolean;
   sessionEnded?: boolean;
   activeWorks?: Array<{ kind?: string; foregroundExecutionId?: string }>;
   lastError?: { message?: string; code?: string; source?: string; recoverable?: boolean } | null;
+  apiRetry?: ApiRetryState | null;
 }
 
 /** Apply a logical frame exactly once. Sequence bounds describe an atomic batch,
  * not individual strings; an overlapping batch cannot be safely sliced. */
 export interface ConversationActivity {
   tasks: { content: string; status: "pending" | "inProgress" | "completed" }[];
-  running: { workId: string; title: string; startedAt?: number; cancellable: boolean }[];
+  running: { workId: string; kind?: string; title: string; startedAt?: number; cancellable: boolean }[];
 }
 
 function readActivityPlan(raw: unknown): ConversationActivity["tasks"] {
@@ -770,7 +822,8 @@ function readBackgroundActivity(raw: unknown): ConversationActivity["running"] {
   return raw.flatMap(work => {
     if (work?.status !== "running" || typeof work.workId !== "string" || !work.workId ||
         typeof work.title !== "string") return [];
-    return [{ workId: work.workId, title: work.title || work.workId,
+    const kind = typeof work.kind === "string" && work.kind ? work.kind : undefined;
+    return [{ workId: work.workId, ...(kind ? { kind } : {}), title: work.title || work.workId,
       startedAt: Number.isFinite(work.startedAt) && work.startedAt > 0 ? work.startedAt : undefined,
       cancellable: work.cancellable === true }];
   });
@@ -785,6 +838,7 @@ export class ConversationReplica {
   revision?: number;
   needsSnapshot = false;
   control: ConversationControl | undefined;
+  forkAllowed = true;
   queue: ConversationQueueItem[] | undefined;
   goal: GoalState | null = null;
   activity: ConversationActivity = { tasks: [], running: [] };
@@ -793,7 +847,7 @@ export class ConversationReplica {
 
   receive(raw: unknown): "applied" | "ignored" | "resync" {
     const frame = raw as { topic?: string; subscriptionId?: string; fromSeq?: number; toSeq?: number;
-      payload?: { kind?: string; snapshot?: { logEpoch?: string; seq?: number; control?: ConversationControl; queue?: unknown; goal?: unknown; plan?: unknown; backgroundWorks?: unknown; rows?: { window?: unknown[] } }; deltas?: Array<{ op?: string; rowId?: number; patch?: { control?: ConversationControl; queue?: unknown; goal?: unknown; plan?: unknown; backgroundWorks?: unknown } }> } };
+      payload?: { kind?: string; snapshot?: { logEpoch?: string; seq?: number; control?: ConversationControl; availability?: { fork?: { allowed?: boolean } }; queue?: unknown; goal?: unknown; plan?: unknown; backgroundWorks?: unknown; rows?: { window?: unknown[] } }; deltas?: Array<{ op?: string; rowId?: number; patch?: { control?: ConversationControl; availability?: { fork?: { allowed?: boolean } }; queue?: unknown; goal?: unknown; plan?: unknown; backgroundWorks?: unknown } }> } };
     if (frame?.topic !== this.topic || frame.subscriptionId !== this.subscriptionId) return "ignored";
     const { fromSeq, toSeq, payload } = frame;
     if (!Number.isSafeInteger(fromSeq) || !Number.isSafeInteger(toSeq) || fromSeq! < 0 || toSeq! < fromSeq!) return this.gap();
@@ -808,6 +862,7 @@ export class ConversationReplica {
       this.revision = applied.revision;
       this.needsSnapshot = false;
       this.control = snapshot.control;
+      this.forkAllowed = snapshot.availability?.fork?.allowed !== false;
       this.queue = readQueue(snapshot.queue);
       this.goal = normalizeGoal(snapshot.goal);
       this.activity = { tasks: readActivityPlan(snapshot.plan), running: readBackgroundActivity(snapshot.backgroundWorks) };
@@ -830,6 +885,9 @@ export class ConversationReplica {
     this.revision = applied.revision ?? this.revision;
     for (const op of payload.deltas) {
       if (op.op === "state.updated" && op.patch?.control) this.control = op.patch.control;
+      if (op.op === "state.updated" && op.patch?.availability?.fork !== undefined) {
+        this.forkAllowed = op.patch.availability.fork?.allowed !== false;
+      }
       if (op.op === "state.updated" && op.patch?.queue !== undefined) this.queue = readQueue(op.patch.queue);
       if (op.op === "state.updated" && op.patch) {
         if (op.patch.goal !== undefined) this.goal = normalizeGoal(op.patch.goal, this.goal);

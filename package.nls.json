@@ -5,6 +5,7 @@
   "command.addExplorerFolders.title": "ZCode: Add Folder to Chat",
   "diagnostics.exportHelp": "Copied or exported diagnostics are automatically redacted. Please review them again before sharing.",
   "command.showChromeSettings.title": "ZCode: Open display settings",
+  "command.find.title": "ZCode: Find in Conversation",
   "config.showSuppressedPluginSkills.description": "While those plugins are off, still list the document, PDF, presentation, spreadsheet, and browser skills in /. Choosing one does not send the skill. Enabling is remembered and later startups launch their MCP processes.",
   "command.setQuotaApiKey.title": "ZCode: Set quota API key",
   "config.quotaAdapters.description": "Optional read-only quota adapters for custom providers. Set this in the current VS Code profile's User Settings. Match providerId exactly. Use JSON Pointer paths such as /data/balance; secrets are stored with the Set quota API key command, never in settings. HTTPS is required except unauthenticated localhost HTTP.",
@@ -72,7 +73,8 @@
   "config.formulaFonts.on": "Download and use formula fonts",
   "config.formulaFonts.off": "Use system fonts without asking",
   "config.allowedDesktopPlugins.description": "Plugins allowed in the extension. Desktop enablement still applies. Changes restart the current chat. Browser and computer use share the JavaScript REPL.",
-  "config.modelInitialsOnly.description": "Show only the uppercased first letter of the selected model name in the composer toolbar (for example, `deepseek-v4.1-flash` shows as `D`). The model picker still shows full names.",
+  "config.modelInitialsOnly.description": "Abbreviate the selected model name in the composer toolbar. By default, shows the uppercased first letter (for example, `deepseek-v4.1-flash` shows as `D`); customize per-model labels or a default `*` format in `zcode.modelAbbreviations`. The model picker still shows full names.",
+  "config.modelAbbreviations.description": "Custom model abbreviations used when `zcode.modelInitialsOnly` is enabled. Map a model ID (or `providerId/modelId`) to a custom label, or set `\"*\"` as a default format template supporting `{initial}`, `{abbr}` (wraps custom labels), `{model}`, and `{provider}` (for example, `{\"*\": \"Model: {abbr}\", \"GLM-5.4\": \"G5\"}`).",
   "config.showTurnSpeed.description": "Show the turn's token generation speed (tokens per second) next to the timestamp at the bottom of each completed assistant reply. Computed from local model usage records, excluding tool execution time and time to first token.",
   "command.sendSelection.title": "ZCode: Add Selection to Chat",
   "command.sendCurrentFile.title": "ZCode: Add Current File to Chat"

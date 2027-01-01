@@ -4191,6 +4191,465 @@ await test('reply selections survive VS Code clipboard command focus recovery',(
   emit({type:'file_added',sessionId:'audit-i18n-roundtrip',chip:{path:'/test/same.ts',relPath:'same.ts'}});
   check(document.querySelectorAll('#attachments .ctx-chip').length===2,'file_added dropped whole-file chip when selection chip of same file existed');
  });
+ await test('session rows avoid nested buttons, inline edit can remove session refs, and disconnected status clears busy state',()=>{
+  reset('audit-tail-5');
+  emit({type:'sessions',includeArchived:false,sessions:[
+   {sessionId:'sess_row_1',title:'First chat',updatedAt:2000},
+   {sessionId:'sess_row_2',title:'Second chat',updatedAt:1000},
+  ]});
+  document.getElementById('btn-sessions').click();
+  check(!document.querySelector('#overlay-list button button'),'session list row still nests a button inside a button');
+  const rows=[...document.querySelectorAll('#overlay-list .overlay-item')];
+  check(rows.length===2&&rows[0].tagName==='DIV'&&!!rows[0].querySelector(':scope > button.oi-select'),'session rows should use a div host with sibling oi-select and action buttons');
+  const renameBtn=rows[0].querySelector('button[data-act="rename"]');
+  renameBtn.focus();
+  document.getElementById('overlay').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));
+  check(document.activeElement===rows[1].querySelector('button.oi-select'),'ArrowDown from action button did not move focus to next session row');
+  document.getElementById('overlay-close').click();
+
+  const ref1='sess_11111111-1111-4111-8111-111111111111';
+  const ref2='sess_22222222-2222-4222-8222-222222222222';
+  const promptText=`[#Alpha](#${ref1}) [#Beta](#${ref2})\n\nCheck refs`;
+  emit({type:'history',sessionId:'audit-tail-5',viewGen:gen,items:[
+   {id:'u_ref',role:'user',rowId:1,text:promptText},
+   {id:'a_ref',role:'assistant',rowId:2,text:'Done'},
+  ]});
+  emit({type:'conversation_sync',sessionId:'audit-tail-5',editable:{target:{rowId:1,entityId:'u_ref'},text:promptText},turns:[]});
+  messages.querySelector('.turn-edit-btn').click();
+  const removeBtns=[...messages.querySelectorAll('.user-chips .session-ref-remove')];
+  check(removeBtns.length===2,'inline edit did not add remove buttons for session reference chips');
+  removeBtns[0].click();
+  check(removeBtns[0].closest('.session-ref-chip')?.dataset.removed==='1','clicking remove did not mark session ref chip removed');
+  sent.length=0;
+  messages.querySelector('.user-edit-send').click();
+  const editReq=sent.find(m=>m.type==='editLast');
+  check(editReq&&editReq.sessionRefs.length===1&&editReq.sessionRefs[0].sessionId===ref2,'removed session reference was still sent in editLast');
+  messages.querySelector('[data-uedit="cancel"]').click();
+  check(messages.querySelectorAll('.user-chips .session-ref-chip').length===2&&!messages.querySelector('.session-ref-remove'),'canceling edit did not restore original session ref chips');
+
+  emit({type:'status',sessionId:'audit-tail-5',status:'running'});
+  check(document.getElementById('stop-btn').hidden===false,'running status did not show stop button');
+  emit({type:'status',sessionId:'audit-tail-5',status:'disconnected'});
+  check(document.getElementById('stop-btn').hidden===true&&!messages.querySelector('.message.error'),'disconnected status did not cleanly clear generating state without adding an error card');
+ });
+ await test('api retry status obeys attempt>=3 threshold, replaces spinner, and relocalizes',()=>{
+  reset('feat-api-retry');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  type('Test retry');sendBtn.click();
+  emit({type:'status',sessionId:'feat-api-retry',status:'running',message:'等待模型响应…',apiRetry:{attempt:2,maxAttempts:11,reasonCode:'429'}});
+  let ind=document.getElementById('working-indicator');
+  check(ind&&!ind.querySelector('.api-retry-status')&&ind.dataset.mode==='spinner','attempt<=2 must stay generic spinner');
+  emit({type:'status',sessionId:'feat-api-retry',status:'running',message:'等待模型响应…',apiRetry:{attempt:3,maxAttempts:11,reasonCode:'429'}});
+  ind=document.getElementById('working-indicator');
+  check(ind&&ind.dataset.mode==='retry'&&ind.querySelector('.api-retry-status')?.textContent==='重新连接中... 3/10','attempt 3/10 did not render retry label in working indicator');
+  check(!ind.querySelector('.working-spinner'),'spinner and retry label must never render together');
+  check(document.getElementById('conn-label').textContent==='重新连接中... 3/10','conn-label did not reflect retry status');
+  emit({type:'ui_language',language:'en',setting:'en'});
+  check(document.querySelector('#working-indicator .api-retry-status')?.textContent==='Reconnecting... 3/10','language switch did not relocalize retry status');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  emit({type:'status',sessionId:'feat-api-retry',status:'running',message:'等待模型响应…'});
+  check(document.getElementById('working-indicator')?.dataset.mode==='spinner','clearing apiRetry did not restore spinner');
+  emit({type:'status',sessionId:'feat-api-retry',status:'completedSuccess'});
+  check(!document.getElementById('working-indicator'),'completion did not remove working indicator');
+ });
+ await test('background bash output viewer polls, opens full file, pauses on scroll up, and retains terminal output',()=>{
+  reset('feat-bash-out');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  emit({type:'conversation_activity',sessionId:'feat-bash-out',activity:{
+   tasks:[],
+   running:[
+    {workId:'bash-1',kind:'bash',title:'npm test',startedAt:Date.now()-2000,cancellable:true},
+    {workId:'sub-1',kind:'subagent',title:'helper',startedAt:Date.now()-1000,cancellable:true},
+   ],
+  }});
+  document.getElementById('activity-running').click();
+  const panel=document.getElementById('composer-activity-panel');
+  check(panel.querySelectorAll('button[data-act="output"]').length===1,'only bash works should show output button');
+  sent.length=0;
+  panel.querySelector('button[data-act="output"][data-work-id="bash-1"]').click();
+  const firstReq=sent.find(m=>m.type==='readBackgroundBashOutput'&&m.workId==='bash-1');
+  check(!!firstReq,'clicking output button did not request readBackgroundBashOutput');
+  check(panel.classList.contains('bash-output-mode'),'panel did not switch to bash output mode');
+  const loadingPre=panel.querySelector('.bash-output-pre');
+  check(loadingPre&&!loadingPre.classList.contains('empty')&&loadingPre.getBoundingClientRect().height<120,'loading bash pre collided with global .empty layout');
+  const longOutput=Array.from({length:60},(_,i)=>`line ${i+1}`).join('\n');
+  emit({type:'background_bash_output',sessionId:'feat-bash-out',workId:'bash-1',requestId:firstReq.requestId,result:{
+   kind:'output',workId:'bash-1',status:'running',output:longOutput,truncated:false,outputPath:'/tmp/bash-1.log',
+  }});
+  check(panel.querySelector('.bash-output-pre')?.textContent===longOutput,'bash output text was not rendered');
+  const fileBtn=panel.querySelector('button[data-act="open-file"]');
+  check(!!fileBtn&&!fileBtn.hidden,'full file button missing');
+  emit({type:'background_bash_output',sessionId:'feat-bash-out',workId:'bash-1',result:{
+   kind:'output',workId:'bash-1',status:'running',output:longOutput+'\nline 61',truncated:false,outputPath:'/tmp/bash-1.log',
+  }});
+  check(panel.querySelector('button[data-act="open-file"]')===fileBtn,'1s bash output poll replaced DOM nodes instead of patching in place');
+  sent.length=0;
+  fileBtn.click();
+  check(sent.some(m=>m.type==='openBackgroundBashOutputFile'&&m.workId==='bash-1'),'clicking full file did not send openBackgroundBashOutputFile');
+  const scroller=panel.querySelector('.bash-output-scroll');
+  scroller.scrollTop=0;
+  scroller.dispatchEvent(new Event('scroll'));
+  check(!panel.querySelector('button[data-act="bash-resume"]').hidden,'scrolling up did not pause following and show resume button');
+  emit({type:'background_bash_output',sessionId:'feat-bash-out',workId:'bash-1',result:{
+   kind:'output',workId:'bash-1',status:'completed',output:longOutput+'\nline 61\nDONE',truncated:false,outputPath:'/tmp/bash-1.log',
+  }});
+  check(panel.querySelector('.bash-output-pre')?.textContent===longOutput+'\nline 61','paused output unexpectedly jumped before resume');
+  panel.querySelector('button[data-act="bash-resume"]').click();
+  check(panel.querySelector('.bash-output-pre')?.textContent===longOutput+'\nline 61\nDONE','resuming did not reveal latest terminal output');
+  emit({type:'conversation_activity',sessionId:'feat-bash-out',activity:{tasks:[],running:[]}});
+  check(!panel.hidden&&panel.classList.contains('bash-output-mode'),'finishing background task unexpectedly closed open output viewer');
+  panel.querySelector('button[data-act="bash-close"]').click();
+  check(panel.hidden,'close button did not close bash output viewer');
+ });
+ await test('conversation find keeps input visible on 0 matches, highlights active separately, matches across spans, and auto-expands folded turns',()=>{
+  reset('feat-find');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  const items=[];
+  for(let i=1;i<=12;i++){
+   items.push({id:`fq${i}`,role:'user',turnId:`ft${i}`,text:i===1?'FindNeedle in oldest turn':`Question ${i}`});
+   if(i===12){
+    items.push({id:`fa${i}`,role:'assistant',turnId:`ft${i}`,text:'',tools:[],steps:[
+     {kind:'tool',toolCallId:'t-find',toolName:'bash',status:'completed',inputText:'FindNeedle',outputText:'FindNeedle'},
+     {kind:'text',partId:'fa12-text',text:'Answer with **find**needle twice: `FINDNEEDLE`\n\n```js\nfunction crossSpanHit() { return 1; }\n```'},
+    ]});
+   }else{
+    items.push({id:`fa${i}`,role:'assistant',turnId:`ft${i}`,text:`Reply ${i}`,tools:[]});
+   }
+  }
+  emit({type:'history',sessionId:'feat-find',viewGen:gen,items});
+  const oldestUser=messages.querySelector('.message.user[data-jump="fq1"]');
+  check(oldestUser&&oldestUser.classList.contains('turn-hidden'),'fixture oldest turn was not folded');
+  window.dispatchEvent(new KeyboardEvent('keydown',{key:'f',ctrlKey:true,bubbles:true}));
+  const findBar=document.getElementById('find-bar');
+  const findInput=document.getElementById('find-input');
+  const findCount=document.getElementById('find-count');
+  check(!findBar.hidden&&document.activeElement===findInput,'Ctrl+F did not open and focus find bar');
+  findInput.value='zzzz_no_such_match_zzzz';
+  findInput.dispatchEvent(new Event('input',{bubbles:true}));
+  check(findCount.textContent==='无结果'&&!findCount.classList.contains('empty'),'zero-match count missing or collided with .empty');
+  const barBox=findBar.getBoundingClientRect(),inputBox=findInput.getBoundingClientRect();
+  check(barBox.height<=44,'find bar blew up in height on 0 matches: '+barBox.height);
+  check(inputBox.width>=60&&inputBox.height>=16,'find input collapsed or disappeared on 0 matches: '+inputBox.width+'x'+inputBox.height);
+  findInput.value='findneedle';
+  findInput.dispatchEvent(new Event('input',{bubbles:true}));
+  check(findCount.textContent==='1/3','find count should match 3 hits including inline-formatted **find**needle and ignore tool text (got '+findCount.textContent+')');
+  check(!oldestUser.classList.contains('turn-hidden'),'jumping to match in folded oldest turn did not auto-expand it');
+  if(window.CSS&&CSS.highlights){
+   const baseHl=CSS.highlights.get('zcode-find'),activeHl=CSS.highlights.get('zcode-find-active');
+   check(baseHl&&baseHl.size===2&&activeHl&&activeHl.size===1,'active match and other matches must live in separate CSS highlights');
+   check(activeHl.priority>baseHl.priority,'active highlight priority must exceed base highlight priority');
+  }
+  findInput.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+  check(findCount.textContent==='2/3','Enter did not advance to next match');
+  findInput.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',shiftKey:true,bubbles:true}));
+  check(findCount.textContent==='1/3','Shift+Enter did not move to previous match');
+  findInput.value='function crossSpanHit';
+  findInput.dispatchEvent(new Event('input',{bubbles:true}));
+  check(findCount.textContent==='1/1','find missed match crossing syntax-highlighted code spans (got '+findCount.textContent+')');
+  findInput.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  check(findBar.hidden,'Escape did not close find bar');
+ });
+ await test('usage panel manual refresh button spins and completes cleanly; session pin groups and dispatches actions',()=>{
+  reset('feat-quota-pin');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  emit({type:'context_usage',used:12000,max:128000,quota:[{label:'5 小时',remainingPercent:75},{label:'每周',remainingPercent:50}]});
+  const panel=document.getElementById('usage-panel');
+  if(panel.hidden)document.getElementById('context-meter').click();
+  const refreshBtn=document.getElementById('usage-refresh');
+  check(!!refreshBtn&&!refreshBtn.disabled,'usage refresh button missing or disabled');
+  sent.length=0;
+  refreshBtn.click();
+  const qReq=sent.find(m=>m.type==='refreshQuota');
+  check(!!qReq&&refreshBtn.disabled&&refreshBtn.classList.contains('spinning'),'clicking usage refresh did not post refreshQuota and spin');
+  emit({type:'quota_refresh_complete',requestId:qReq.requestId,ok:true,hasQuota:true});
+  check(!refreshBtn.disabled&&!refreshBtn.classList.contains('spinning'),'quota_refresh_complete did not restore refresh button');
+  check(document.getElementById('toast').textContent==='额度已刷新','successful quota refresh did not show confirmation toast');
+  refreshBtn.click();
+  const qFail=sent.filter(m=>m.type==='refreshQuota').at(-1);
+  emit({type:'quota_refresh_complete',requestId:qFail.requestId,ok:false});
+  check(document.getElementById('toast').textContent==='额度刷新失败','failed quota refresh without message did not show fallback toast');
+
+  emit({type:'sessions',includeArchived:false,sessions:[
+   {sessionId:'s-normal',title:'Normal Chat',updatedAt:3000,pinned:false},
+   {sessionId:'s-pinned',title:'Pinned Chat',updatedAt:1000,pinned:true},
+  ]});
+  document.getElementById('btn-sessions').click();
+  const groups=[...document.querySelectorAll('#overlay-list .overlay-group')].map(el=>el.textContent);
+  check(groups.join('|')==='已置顶|最近会话','pinned session groups missing: '+groups.join('|'));
+  const rows=[...document.querySelectorAll('#overlay-list .overlay-item')];
+  check(rows[0].dataset.itemId==='s-pinned'&&!!rows[0].querySelector('.oi-pin'),'pinned session did not sort first with pin icon');
+  const pinBtn=rows[1].querySelector('button[data-act="pin"]');
+  check(pinBtn&&pinBtn.getBoundingClientRect().width<=28&&pinBtn.getAttribute('aria-label')==='置顶','pin button should be a compact icon button with aria-label');
+  sent.length=0;
+  pinBtn.click();
+  check(sent.some(m=>m.type==='pinSession'&&m.sessionId==='s-normal'),'pin button did not send pinSession');
+  rows[0].querySelector('button[data-act="unpin"]').click();
+  check(sent.some(m=>m.type==='unpinSession'&&m.sessionId==='s-pinned'),'unpin button did not send unpinSession');
+  emit({type:'sessions',includeArchived:true,sessions:[{sessionId:'s-arch',title:'Archived',archivedAt:1000}]});
+  check(!document.querySelector('#overlay-list button[data-act="pin"]'),'archived sessions must not expose pin button');
+  document.getElementById('overlay-close').click();
+ });
+ await test('reply footer renders retry/fork actions, code blocks support insertCode and exclude code-toolbar from find',()=>{
+  reset('feat-turn-actions');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  emit({type:'history',sessionId:'feat-turn-actions',viewGen:gen,items:[
+   {id:'ta-q1',role:'user',turnId:'t1',text:'Write TS helper'},
+   {id:'ta-a1',role:'assistant',turnId:'t1',text:'Here is code:\n\n```typescript\nexport const demo = 42;\n```'},
+  ]});
+  emit({type:'conversation_sync',sessionId:'feat-turn-actions',editable:null,turns:[{
+   turnId:'t1',userText:'Write TS helper',userTarget:{rowId:1,entityId:'ta-q1'},
+   retryTarget:{rowId:2,entityId:'ta-a1'},forkTarget:{rowId:2,entityId:'ta-a1'},
+  }]});
+  const retryBtn=messages.querySelector('.reply-meta .msg-retry');
+  const forkBtn=messages.querySelector('.reply-meta .msg-fork');
+  check(!!retryBtn&&!!forkBtn,'retry and fork action buttons did not mount on reply footer');
+  sent.length=0;
+  retryBtn.click();
+  const retryReq=sent.find(m=>m.type==='retryTurn'&&m.rowId===2&&m.entityId==='ta-a1');
+  check(!!retryReq&&retryBtn.disabled&&forkBtn.disabled,'clicking retry did not dispatch retryTurn and lock buttons');
+  emit({type:'turn_action_complete',action:'retryTurn',requestId:retryReq.requestId});
+  check(!retryBtn.disabled&&!forkBtn.disabled,'turn_action_complete did not re-enable action buttons');
+  sent.length=0;
+  forkBtn.click();
+  const forkReq=sent.find(m=>m.type==='forkAssistant'&&m.rowId===2&&m.entityId==='ta-a1');
+  check(!!forkReq,'clicking fork did not dispatch forkAssistant');
+  emit({type:'turn_action_complete',action:'forkAssistant',requestId:forkReq.requestId});
+
+  const insertBtn=messages.querySelector('.code-toolbar .insert-code-btn');
+  check(!!insertBtn,'code block missing insert-into-editor button');
+  sent.length=0;
+  insertBtn.click();
+  const insReq=sent.find(m=>m.type==='insertCode');
+  check(!!insReq&&insReq.text.includes('export const demo = 42;')&&insReq.codeLanguage==='typescript','insertCode did not send code text and language');
+
+  emit({type:'openFind'});
+  const findBar=document.getElementById('find-bar');
+  const findInput=document.getElementById('find-input');
+  check(!findBar.hidden,'openFind message did not open find bar');
+  findInput.value='typescript';
+  findInput.dispatchEvent(new Event('input',{bubbles:true}));
+  check(document.getElementById('find-count').textContent==='无结果','conversationFind matched code-toolbar language label');
+  findInput.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+ });
+ await test('leading Chinese dunhao converts to slash, prompt history collapses consecutive duplicates, and ask-card supports Ctrl+Enter',()=>{
+  reset('feat-ime-history-ask');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  emit({type:'session_ready',sessionId:'feat-ime-history-ask',viewGen:gen,slashCommands:[{name:'compact',description:'Compact'}]});
+  input.value='';input.setSelectionRange(0,0);
+  const bi=new InputEvent('beforeinput',{data:'、',inputType:'insertText',bubbles:true,cancelable:true});
+  input.dispatchEvent(bi);
+  check(input.value==='/'&&document.getElementById('slash-menu').classList.contains('open'),'leading dunhao did not convert to slash and open slash menu');
+  input.value='你好';input.setSelectionRange(2,2);
+  input.dispatchEvent(new Event('input',{bubbles:true}));
+  const biMid=new InputEvent('beforeinput',{data:'、',inputType:'insertText',bubbles:true,cancelable:true});
+  input.dispatchEvent(biMid);
+  check(!biMid.defaultPrevented,'dunhao in middle of text must not be intercepted');
+
+  emit({type:'history',sessionId:'feat-ime-history-ask',viewGen:gen,items:[
+   {id:'h1',role:'user',text:'first prompt'},{id:'ha1',role:'assistant',text:'ok'},
+   {id:'h2',role:'user',text:'repeat'},{id:'ha2',role:'assistant',text:'ok'},
+   {id:'h3',role:'user',text:'  repeat  '},{id:'ha3',role:'assistant',text:'ok'},
+  ]});
+  input.value='';input.setSelectionRange(0,0);
+  input.dispatchEvent(new Event('input',{bubbles:true}));
+  input.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true}));
+  check(input.value.trim()==='repeat','first ArrowUp did not recall latest prompt');
+  input.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true}));
+  check(input.value==='first prompt','second ArrowUp did not skip consecutive trim-equal duplicate');
+
+  emit({type:'user_input_request',requestId:'ask-kbd',questions:[{question:'Pick',multiSelect:true,options:[{value:'a',label:'A'},{value:'b',label:'B'}]}]});
+  const card=document.getElementById('ask-ask-kbd');
+  const optA=card.querySelector('button[data-val="a"]');
+  optA.focus();
+  optA.click();
+  sent.length=0;
+  card.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
+  check(sent.some(m=>m.type==='userInputAnswer'&&m.requestId==='ask-kbd'&&m.action==='accept'),'Ctrl+Enter did not submit completed ask-card');
+
+  emit({type:'permission_request',requestId:'perm-kbd',toolName:'Bash',options:[{optionId:'allow',kind:'allow_once',name:'Allow'},{optionId:'deny',kind:'deny_once',name:'Deny'}]});
+  const permCard=document.getElementById('perm-perm-kbd');
+  const permAllow=permCard.querySelector('button[data-opt="allow"]');
+  const permDeny=permCard.querySelector('button[data-opt="deny"]');
+  permAllow.focus();
+  permCard.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}));
+  check(document.activeElement===permDeny,'ArrowRight did not move focus across perm-card actions');
+
+  document.getElementById('btn-sessions').click();
+  check(document.getElementById('overlay').classList.contains('open'),'sessions overlay did not open');
+  emit({type:'openFind'});
+  check(!document.getElementById('overlay').classList.contains('open')&&!document.getElementById('find-bar').hidden,'openFind did not close sessions overlay and open find bar');
+  document.getElementById('find-close').click();
+ });
+ await test('custom model abbreviations support recognized-model dropdown, wildcard templates, per-model overrides, live preview, and localization',()=>{
+  reset('feat-model-abbr');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  emit({type:'model_initials_only',enabled:false});
+  emit({type:'model_abbreviations',abbreviations:{'extra-model':'EX'}});
+  emit({type:'models',available:[
+   {providerId:'builtin:bigmodel-coding-plan',providerName:'BigModel',modelId:'GLM-5.4'},
+   {providerId:'deepseek',providerName:'DeepSeek',modelId:'deepseek-v4.1-flash'},
+   {providerId:'custom',providerName:'Custom',modelId:'GLM-5.4'},
+  ],current:{providerId:'builtin:bigmodel-coding-plan',modelId:'GLM-5.4'}});
+
+  const chip=document.getElementById('model-chip');
+  const settingsBtn=document.getElementById('btn-settings');
+  const settings=document.getElementById('settings-menu');
+  const toggle=document.getElementById('model-initials-only');
+  const panel=document.getElementById('model-abbr-panel');
+  const curRow=document.getElementById('model-abbr-current-row');
+  const modelSelect=document.getElementById('model-abbr-model');
+  const previewTag=document.getElementById('model-abbr-preview');
+  const defPreviewTag=document.getElementById('model-abbr-default-preview');
+  const curInput=document.getElementById('model-abbr-current');
+  const defInput=document.getElementById('model-abbr-default');
+
+  check(chip.textContent==='GLM-5.4','full model name missing when abbreviation is off');
+  check(panel.hidden,'abbreviation subpanel visible while switch is off');
+
+  if(settings.hidden)settingsBtn.click();
+  toggle.click();
+  check(!panel.hidden&&!curRow.hidden,'enabling abbreviation switch did not reveal subpanel and model dropdown');
+  check(modelSelect.options.length===4,'dropdown did not list all 3 recognized models plus 1 extra saved key');
+  check(modelSelect.options[0].textContent==='GLM-5.4 (BigModel)（当前）','current colliding model option should stay clean without abbreviation suffix');
+  check(modelSelect.options[3].textContent==='extra-model','extra saved key missing or unexpectedly suffixed');
+  check(chip.textContent==='G'&&chip.dataset.abbrCompact==='single','default initial label or compact flag wrong');
+  check(previewTag.textContent==='显示：G'&&defPreviewTag.textContent==='','initial preview tags wrong');
+  check(curInput.placeholder==='默认：G','current model placeholder did not reflect initial default');
+
+  // Edit wildcard format and verify live preview on composer chip, per-model preview, and default-format preview.
+  sent.length=0;
+  defInput.value='模型: {initial}';
+  defInput.dispatchEvent(new Event('input',{bubbles:true}));
+  check(chip.textContent==='模型: G'&&chip.dataset.abbrCompact==='custom','live preview for wildcard format failed');
+  check(previewTag.textContent==='显示：模型: G'&&defPreviewTag.textContent==='未单设时：模型: G'&&curInput.placeholder==='默认：模型: G','preview/placeholder did not update from wildcard');
+  defInput.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  check(sent.some(m=>m.type==='setModelAbbreviation'&&m.abbreviationKey==='*'&&m.abbreviation==='模型: {initial}'),'Enter did not commit wildcard abbreviation');
+
+  // Select a non-active recognized model (deepseek-v4.1-flash) directly from the dropdown and configure it without switching chat model!
+  const dsOpt=[...modelSelect.options].find(o=>o.textContent==='deepseek-v4.1-flash');
+  check(!!dsOpt,'deepseek-v4.1-flash missing from recognized dropdown');
+  modelSelect.value=dsOpt.value;
+  modelSelect.dispatchEvent(new Event('change',{bubbles:true}));
+  check(previewTag.textContent==='显示：模型: D'&&defPreviewTag.textContent==='未单设时：模型: D'&&curInput.placeholder==='默认：模型: D','selecting deepseek did not update preview/placeholder');
+  sent.length=0;
+  curInput.value='DS';
+  curInput.dispatchEvent(new Event('input',{bubbles:true}));
+  check(previewTag.textContent==='显示：DS'&&defPreviewTag.textContent==='未单设时：模型: D'&&chip.textContent==='模型: G','editing non-active model disturbed active composer chip or missed preview');
+
+  // Switching dropdown to colliding provider/model (custom/GLM-5.4) commits deepseek first and keeps option text clean.
+  const customGlmOpt=[...modelSelect.options].find(o=>o.textContent==='GLM-5.4 (Custom)');
+  check(!!customGlmOpt,'custom GLM-5.4 missing from dropdown');
+  modelSelect.value=customGlmOpt.value;
+  modelSelect.dispatchEvent(new Event('change',{bubbles:true}));
+  check(sent.some(m=>m.type==='setModelAbbreviation'&&m.abbreviationKey==='deepseek-v4.1-flash'&&m.abbreviation==='DS'),'changing dropdown did not commit previous model edit');
+  check([...modelSelect.options].some(o=>o.textContent==='deepseek-v4.1-flash'),'dropdown option unexpectedly changed after saving abbreviation');
+
+  sent.length=0;
+  curInput.value='自建G5';
+  curInput.dispatchEvent(new Event('input',{bubbles:true}));
+  // Closing via outside click flushes pending edit under scoped providerId/modelId.
+  document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+  check(settings.hidden,'outside click did not close settings');
+  check(sent.some(m=>m.type==='setModelAbbreviation'&&m.abbreviationKey==='custom/GLM-5.4'&&m.abbreviation==='自建G5'),'colliding modelId did not save under scoped providerId/modelId');
+
+  // Switch active chat model to deepseek-v4.1-flash: composer immediately shows DS!
+  emit({type:'models',available:[
+   {providerId:'builtin:bigmodel-coding-plan',providerName:'BigModel',modelId:'GLM-5.4'},
+   {providerId:'deepseek',providerName:'DeepSeek',modelId:'deepseek-v4.1-flash'},
+  ],current:{providerId:'deepseek',modelId:'deepseek-v4.1-flash'}});
+  check(chip.textContent==='DS','configured non-active abbreviation did not apply when switching to deepseek');
+
+  // Reopening settings defaults dropdown to current active model (deepseek-v4.1-flash), and {abbr} wraps custom labels!
+  settingsBtn.click();
+  check(modelSelect.selectedOptions[0].textContent==='deepseek-v4.1-flash（当前）','reopening settings did not default to clean active model option');
+  defInput.value='model: {abbr}';
+  defInput.dispatchEvent(new Event('input',{bubbles:true}));
+  check(chip.textContent==='model: DS'&&previewTag.textContent==='显示：model: DS'&&defPreviewTag.textContent==='未单设时：model: D','{abbr} wildcard did not wrap per-model custom abbreviation');
+  defInput.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+
+  // Clearing per-model override reverts to wildcard, clearing wildcard reverts to single initial.
+  sent.length=0;
+  curInput.value='';
+  curInput.dispatchEvent(new Event('input',{bubbles:true}));
+  curInput.dispatchEvent(new Event('blur',{bubbles:true}));
+  check(chip.textContent==='model: D','clearing per-model override did not revert to wildcard');
+  check(sent.some(m=>m.type==='setModelAbbreviation'&&m.abbreviationKey==='deepseek-v4.1-flash'&&m.abbreviation===''),'clearing per-model override did not notify host');
+
+  sent.length=0;
+  defInput.value='';
+  defInput.dispatchEvent(new Event('input',{bubbles:true}));
+  defInput.dispatchEvent(new Event('blur',{bubbles:true}));
+  check(chip.textContent==='D'&&chip.dataset.abbrCompact==='single'&&defPreviewTag.textContent==='','clearing wildcard did not revert to single initial');
+
+  emit({type:'ui_language',language:'en',setting:'en'});
+  check(modelSelect.selectedOptions[0].textContent==='deepseek-v4.1-flash (current)','English current badge did not update');
+  check(previewTag.textContent==='Shows: D','English preview badge did not update');
+  check(curInput.placeholder==='Default: D','English current placeholder did not update');
+  check(defInput.placeholder==='e.g. Model: {initial}','English default placeholder did not update');
+  check(document.getElementById('model-abbr-help').textContent.includes('{abbr}'),'English help text did not mention {abbr}');
+  check(!document.getElementById('open-model-abbr-settings'),'removed edit-in-settings button still rendered');
+  document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
+
+  // Restore clean defaults for subsequent checks.
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  emit({type:'model_initials_only',enabled:false});
+  emit({type:'model_abbreviations',abbreviations:{}});
+ });
+ await test('pre-release regressions: IME compositionend dunhao, find during generation, bash focus/Esc, live apiRetry clear, superseded quota silent',async()=>{
+  reset('feat-prerelease-fixes');
+  emit({type:'ui_language',language:'zh-CN',setting:'zh-CN'});
+  emit({type:'session_ready',sessionId:'feat-prerelease-fixes',viewGen:gen,slashCommands:[{name:'compact',description:'Compact'}]});
+
+  // 1. IME compositionend dunhao normalizes cleanly to slash without double insert.
+  input.value='、';input.setSelectionRange(1,1);
+  input.dispatchEvent(new CompositionEvent('compositionend',{data:'、',bubbles:true}));
+  check(input.value==='/'&&document.getElementById('slash-menu').classList.contains('open'),'compositionend dunhao did not normalize to slash');
+  input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));
+
+  // 2. Switching to a running session while Find is open still refreshes matches instead of false "无结果".
+  emit({type:'openFind'});
+  const findInput=document.getElementById('find-input');
+  findInput.value='needle';
+  findInput.dispatchEvent(new Event('input',{bubbles:true}));
+  emit({type:'history',sessionId:'feat-prerelease-fixes',viewGen:gen,activeSince:Date.now()-1000,items:[
+   {id:'u1',role:'user',text:'find needle here'},
+  ]});
+  check(document.getElementById('find-count').textContent==='1/1','find stayed stuck on no-results when loading a running session');
+  // Live output clears active apiRetry banner immediately.
+  emit({type:'status',sessionId:'feat-prerelease-fixes',status:'running',apiRetry:{attempt:3,maxAttempts:11,reasonCode:'429'}});
+  check(document.getElementById('conn-label').textContent.includes('3/10'),'apiRetry banner did not show');
+  emit({type:'assistant_text_delta',partId:'p1',delta:'hello needle',authoritative:false,streaming:true});
+  await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+  check(!document.getElementById('conn-label').textContent.includes('3/10'),'live output did not clear apiRetry banner');
+  // Stepping Next during generation re-collects newly streamed matches.
+  document.getElementById('find-next').click();
+  check(document.getElementById('find-count').textContent==='2/2','Next during generation did not re-collect newly streamed match');
+  document.getElementById('find-close').click();
+
+  // 3. Opening Bash output moves focus inside panel so Escape returns to task list instead of dismissing panel.
+  emit({type:'conversation_activity',sessionId:'feat-prerelease-fixes',activity:{
+   tasks:[],
+   running:[{workId:'bg-1',kind:'bash',title:'sleep 10',startedAt:Date.now()-2000,cancellable:true}],
+  }});
+  document.getElementById('activity-running').click();
+  document.querySelector('#composer-activity-panel button[data-act="output"]')?.click();
+  check(document.getElementById('composer-activity-panel').classList.contains('bash-output-mode'),'bash output view did not open');
+  check(document.getElementById('composer-activity').contains(document.activeElement),'opening bash output dropped focus outside activity panel');
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+  check(!document.getElementById('composer-activity-panel').hidden&&!document.getElementById('composer-activity-panel').classList.contains('bash-output-mode'),'Escape from bash output did not return to running task list');
+  document.getElementById('activity-running').click();
+
+  // 4. Superseded quota refresh stops spinner silently without misleading toast.
+  document.getElementById('context-meter').click();
+  sent.length=0;
+  document.getElementById('usage-refresh').click();
+  const qReq=sent.find(m=>m.type==='refreshQuota');
+  check(!!qReq,'quota refresh button did not send request');
+  const toastEl=document.getElementById('toast');
+  toastEl.textContent='';
+  emit({type:'quota_refresh_complete',requestId:qReq.requestId,ok:false,hasQuota:false,superseded:true});
+  check(!document.getElementById('usage-refresh').disabled&&toastEl.textContent==='','superseded quota refresh showed a misleading toast or stayed disabled');
+ });
  await new Promise(r=>setTimeout(r,30));
  clearInterval(window.auditFrameKeepAlive);
  const pre=document.createElement('pre');pre.id='audit-results';pre.textContent=JSON.stringify({tests,errors:window.browserErrors || []});document.body.appendChild(pre);if(tests.some(t=>!t.pass)) document.body.setAttribute('data-smoke','failed');

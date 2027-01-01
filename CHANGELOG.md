@@ -1,5 +1,29 @@
 # 更新日志 / Changelog
 
+## 2.5.0 — 2027-01-01
+
+### 中文
+- 模型名称缩写支持自定义（聊天设置「输入区 → 缩写模型名称」及 VS Code 设置 `zcode.modelAbbreviations`）：开启后默认仍显示大写首字母，现支持在设置面板中通过下拉框为任意已识别模型单独设置自定义缩写（附实时预览），或通过默认格式 `*`（支持 `{initial}`、`{abbr}`、`{model}`、`{provider}` 占位符，例如 `模型: {initial}` 或套壳自定义缩写的 `model: {abbr}`）统一配置前缀与格式，并与用户设置双向同步。
+- 助手回复底部新增「重新生成」与「从此处分叉会话」快捷操作（当前会话支持时显示，分叉后自动切换至新会话）；回复中的代码块新增「插入到编辑器」按钮（光标处直接插入，无活动可写编辑器时自动以对应语言打开新标签页）。
+- 新增模型 API 自动重试状态提示：当请求因限流或网络抖动进入第 3 次及以上自动重试时，在当前运行轮末尾和状态栏显示重连进度（如「重新连接中... 3/10」），恢复输出或结束后自动清除。
+- 新增后台 Bash 任务输出查看：可在输入框上方的「后台活动」面板查看运行中后台 Bash 任务的实时尾部输出（支持上滚暂停跟随、回到底部恢复以及一键在 VS Code 编辑器中打开完整输出文件）。
+- 新增对话内纯文本搜索（`Ctrl+F` / `Cmd+F`、顶栏搜索按钮或命令 `ZCode: 在对话中搜索`）：支持大小写不敏感与跨代码语法高亮标签匹配、高亮区分当前选中项、自动展开折叠的历史轮次。
+- 额度与上下文展开面板新增手动刷新按钮（附成功/失败/无套餐提示）；历史会话列表与命令面板「切换会话」新增「置顶 / 取消置顶」和置顶分组排序（与 ZCode 桌面端同步，归档时自动取消置顶）。
+- 改善输入与交互细节：中文输入法在输入框首位输入顿号 `、` 时自动转为 `/` 唤起命令菜单；输入框 `↑/↓` 历史回溯自动跳过连续重复项；询问与权限确认卡片支持方向键切选项（多选询问卡片支持 `Ctrl/Cmd+Enter` 提交）；图片预览支持左键拖拽释放保护与 `+`/`-`/`0` 快捷键缩放。
+- 行内编辑上一条提问时，支持单独移除或恢复已附带的 `#会话引用` 标签。
+- 修复文件芯片悬停提示未随界面语言本地化、会话列表操作按钮嵌套在按钮内影响无障碍导航、Unix 下监听目录删除重建后监听失效，以及后端重启或重连时界面短暂残留旧状态的问题。
+
+### English
+- Support custom model name abbreviations (Chat Settings → Composer → "Abbreviate model name" and `zcode.modelAbbreviations` in VS Code Settings): defaults to the uppercased first letter as before, and now provides a dropdown of all recognized models in Chat Settings to set per-model overrides (with live preview) alongside a `"*"` format template supporting `{initial}`, `{abbr}` (wraps per-model overrides), `{model}`, and `{provider}` (for example, `Model: {initial}` or `model: {abbr}`), synced two-way with User Settings.
+- Add Regenerate and Fork conversation quick actions to assistant reply footers when supported by the current session (forking opens and switches to the new session automatically), plus an "Insert into editor" button beside Copy on code blocks (inserts at cursor or opens a syntax-highlighted untitled tab when no writable editor is active).
+- Show model API auto-retry status: starting from retry attempt 3 during rate limits or stream recovery, display reconnection progress (for example, `Reconnecting... 3/10`) at the tail of the running turn and in the status indicator, clearing automatically once output resumes or the turn ends.
+- Add a background Bash output viewer inside the composer's Background Activity panel: inspect live tail output, pause auto-follow on scroll-up with a scroll-to-bottom button, keep terminal output readable after completion, and open the full output file directly in a VS Code editor tab.
+- Add in-conversation plain-text search (`Ctrl+F` / `Cmd+F`, the top-bar search button, or `ZCode: Find in Conversation`) with case-insensitive matching across inline formatting and highlighted code tokens, distinct active-match highlighting, and automatic unfolding of collapsed history turns.
+- Add a manual refresh button with clear status feedback to the expanded quota panel, and add Pin / Unpin actions with pinned grouping in both the session list and the Switch Session QuickPick (synced with ZCode Desktop; archiving clears the pin).
+- Polish composer and dialog interactions: typing Chinese `、` at position 0 in the composer normalizes to `/` to open slash commands; `Up`/`Down` prompt history skips consecutive duplicates; permission and question cards support arrow-key option navigation (and `Ctrl/Cmd+Enter` submit on multi-choice questions); image preview adds `+`/`-`/`0` keyboard zoom and clean pointer-capture release.
+- Allow removing or restoring attached `#session` reference chips while inline-editing the latest message.
+- Fix non-localized file chip hover tooltips, nested buttons in session list rows, Unix directory watchers stalling after a watched directory is deleted and recreated, and stale generating state lingering briefly when the backend client restarts.
+
 ## 2.4.6 — 2026-12-27
 
 ### 中文

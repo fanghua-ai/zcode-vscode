@@ -37,13 +37,13 @@
 
 这是个人维护的扩展。使用中遇到问题，可以到[插件市场 Q&A](https://marketplace.visualstudio.com/items?itemName=fanghua.zcode-desktop-chat#qna)提问，也可以在 [GitHub Issues](https://github.com/fanghua-ai/zcode-vscode/issues) 反馈。
 
-开发与贡献请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。本项目为独立扩展，与 ZCode、Z.ai 和 Microsoft 无隶属或官方背书关系。
+开发与贡献请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题报告请参阅 [SECURITY.md](SECURITY.md)。本项目为独立扩展，与 ZCode、Z.ai 和 Microsoft 无隶属或官方背书关系。
 
 ### 适配范围
 
-**Linux** 已测试，目前使用基本正常；**Windows** 已由作者实际测试，但仍发现过会话互不可见的适配问题；**macOS ARM64 和 Intel** 已通过 GitHub CI 的类型检查、完整单元测试、构建和打包检查，以及 VS Code 最低支持版 1.106.0 与当前稳定版中的 SQLite 扩展宿主回归。macOS 的真实账号登录、端到端聊天和界面体验仍待验证。[完整验证记录](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917427) · [SQLite 宿主验证记录](https://github.com/fanghua-ai/zcode-vscode/actions/runs/41789711444)
+**Linux** 已测试，目前使用基本正常；**Windows** 已由作者与社区贡献者实测，常规对话与项目同步正常；**macOS ARM64 和 Intel** 已通过 GitHub CI 的类型检查、完整单元测试、构建和打包检查，以及 VS Code 最低支持版 1.106.0 与当前稳定版中的 SQLite 扩展宿主回归。macOS 的真实账号登录、端到端聊天和界面体验仍待验证。[完整验证记录](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917427) · [SQLite 宿主验证记录](https://github.com/fanghua-ai/zcode-vscode/actions/runs/41789711444)
 
-常规兼容范围为 **ZCode 桌面端 3.12.3–4.2.0**。已验证 3.12.3、3.14.4 和 3.16.3；3.14.4 已完成真实会话切换与停止回归，3.16.2 起适配了会话列表协议变化。另已在 Windows 上验证 **3.17.1** 的 BigModel 免费 Start Plan 登录、模型选择和发送消息；3.17.2 的 Coding Plan 登录协议已与官方开源源码对照，尚未用真实账号验证。在 Linux 上，3.18.2、3.19 系列及 **4.2.0** 已用真实 BigModel 团队套餐验证登录、会话恢复与发送，3.19 关联账号及 4.x 个人 Coding Plan 兼容场景已通过自动化验证（真实 4.x 个人套餐仍欢迎反馈）。
+常规兼容范围为 **ZCode 桌面端 3.12.3–4.2.1**。已验证 3.12.3、3.14.4 和 3.16.3；3.14.4 已完成真实会话切换与停止回归，3.16.2 起适配了会话列表协议变化。另已在 Windows 上验证 **3.17.1** 的 BigModel 免费 Start Plan 与 **4.2.1** 的常规使用；3.17.2 的 Coding Plan 登录协议已与官方开源源码对照，尚未用真实账号验证。在 Linux 上，3.18.2、3.19 系列及 **4.2.0–4.2.1** 已用真实 BigModel 团队套餐验证登录、会话恢复与发送，3.19 关联账号及 4.x 个人 Coding Plan 兼容场景已通过自动化验证（真实 4.x 个人套餐仍欢迎反馈）。
 
 2.0.2 进一步适配桌面端 **3.16.2** 的 Coding Plan 鉴权和自定义 API 配置。3.16.2 已通过隔离配置下的真实运行时会话切换、停止和附件回归；Z.AI 个人套餐仍需真实账号验证；macOS 的 CI 验证不包含桌面端真实账号聊天。
 
@@ -58,7 +58,7 @@
 | # | 条件 | 如何确认 |
 |---|------|----------|
 | 1 | VS Code **1.106 或更高**，已安装本扩展并 **Reload Window** | 帮助 → 关于 |
-| 2 | 已安装 **ZCode 桌面端 3.12.3–4.2.0**，且能找到 `zcode.cjs` | 见下方[探测路径](#zcodecjs-探测顺序) |
+| 2 | 已安装 **ZCode 桌面端 3.12.3–4.2.1**，且能找到 `zcode.cjs` | 见下方[探测路径](#zcodecjs-探测顺序) |
 | 3 | 桌面端 **已经登录过** | 存在 `~/.zcode/v2/setting.json` 和 `~/.zcode/v2/credentials.json` |
 | 4 | 当前桌面选择里有 **还能用的模型凭据**（个人或团队项目，且有额度） | 桌面端能正常开一个新对话 |
 
@@ -68,8 +68,8 @@
 
 市场有两条更新通道：
 
-- **稳定版**使用偶数次版本号，当前是 **2.2.9**。直接安装会留在稳定版，不会自动升到预览版。
-- **预览版**使用奇数次版本号。只有在扩展页面选择 **Install Pre-Release Version**，或执行 `code --install-extension fanghua.zcode-desktop-chat --pre-release` 的用户才会安装预览版，并继续接收更高的预览版。之后若发布更高版本号的稳定版，预览版会被该稳定版替换。
+- **稳定版**使用偶数次版本号（最新版本见插件市场或 [CHANGELOG](CHANGELOG.md)）。直接安装会留在稳定版，不会自动升到预览版。
+- **预览版**使用奇数次版本号，仅在重大改动需要提前公测时按需发布。只有在扩展页面选择 **Install Pre-Release Version**，或执行 `code --install-extension fanghua.zcode-desktop-chat --pre-release` 的用户才会安装预览版，并继续接收更高的预览版。之后若发布更高版本号的稳定版，预览版会被该稳定版替换。
 
 也可以手动安装 VSIX。文件名是 `zcode-desktop-chat-<版本>.vsix`，请选择与要安装的稳定版或预览版一致的文件：
 
@@ -148,7 +148,8 @@ code --install-extension zcode-desktop-chat-<版本>.vsix --force
 | `zcode.language` | `auto` | 跟随 VS Code，也可选择简体中文、繁体中文或英文 |
 | `zcode.workspacePath` | 空（当前窗口第一个文件夹） | 发给智能体的工作区根目录。可信工作区可以指定任一已打开文件夹或其子目录。若要使用工作区以外的目录，请打开该目录，或在用户设置中填写对应的绝对路径。 |
 | `zcode.model` | 空（跟桌面默认） | 覆盖项，格式 `providerId/modelId` |
-| `zcode.modelInitialsOnly` | `false` | 选择模型后输入框底部工具栏只显示模型名的大写首字母（如 `deepseek-v4.1-flash` 显示为 `D`）；模型下拉列表仍显示完整名称。也可在聊天右上角设置的「输入区」中切换 |
+| `zcode.modelInitialsOnly` | `false` | 缩写输入框底部工具栏中显示的当前模型名称（默认显示大写首字母，如 `deepseek-v4.1-flash` 显示为 `D`）；模型下拉列表仍显示完整名称。也可在聊天右上角设置的「输入区 → 缩写模型名称」中切换 |
+| `zcode.modelAbbreviations` | `{}` | 开启 `zcode.modelInitialsOnly` 后生效的自定义模型缩写映射：可按模型名（或 `providerId/modelId`）单独配置，或通过 `"*"` 设置默认格式模板（支持 `{initial}`、`{abbr}`、`{model}`、`{provider}`）。也可直接在聊天设置「输入区 → 缩写模型名称」下方的下拉框和输入框中配置 |
 | `zcode.allowedDesktopPlugins` | `[]` | 用户级允许列表，工作区不能覆盖。支持 documents、pdf、presentations、spreadsheets、browser-use、computer-use、zcode-site；允许不强制启用桌面端已关闭的插件。浏览器和电脑控制共用 REPL。修改后重启会话 |
 | `zcode.showSuppressedPluginSkills` | `true` | 上述插件关闭时，仍在 `/` 菜单列出文档、PDF、演示文稿、表格和浏览器技能。选中后不发送该技能，可以允许对应插件；选择会记住并重启当前会话 |
 | `zcode.quotaAdapters` | 空 | 自定义供应商额度接口；用 `providerId` 精确匹配，并映射或组合 JSON 返回字段。配置后运行 `ZCode: Set quota API key` 保存密钥。详见[额度适配器说明](docs/quota-adapters.md) |
@@ -310,13 +311,13 @@ You can keep the desktop window closed while chatting. If you switch projects, s
 
 This extension is maintained as a personal project. If you run into a problem, ask in the [Marketplace Q&A](https://marketplace.visualstudio.com/items?itemName=fanghua.zcode-desktop-chat#qna) or report it in [GitHub Issues](https://github.com/fanghua-ai/zcode-vscode/issues).
 
-For development and contributions, see [CONTRIBUTING.md](CONTRIBUTING.md). This independent extension is not affiliated with or endorsed by ZCode, Z.ai, or Microsoft.
+For development and contributions, see [CONTRIBUTING.md](CONTRIBUTING.md); for security disclosures, see [SECURITY.md](SECURITY.md). This independent extension is not affiliated with or endorsed by ZCode, Z.ai, or Microsoft.
 
 ### Compatibility
 
-**Linux** has been tested and is currently working well. **Windows** has been tested by the author, but session visibility issues have still been found. **macOS ARM64 and Intel** have passed type checks, the full unit suite, builds and package checks in GitHub CI, plus SQLite regression tests inside real VS Code extension hosts on the minimum supported version 1.106.0 and the current stable version. Real-account sign-in, end-to-end chat and the UI experience on macOS still need verification. [Full verification](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917427) · [SQLite host verification](https://github.com/fanghua-ai/zcode-vscode/actions/runs/41789711444)
+**Linux** has been tested and is currently working well. **Windows** has been tested by the author and community contributors for regular chat and project syncing. **macOS ARM64 and Intel** have passed type checks, the full unit suite, builds and package checks in GitHub CI, plus SQLite regression tests inside real VS Code extension hosts on the minimum supported version 1.106.0 and the current stable version. Real-account sign-in, end-to-end chat and the UI experience on macOS still need verification. [Full verification](https://github.com/fanghua-ai/zcode-vscode/actions/runs/40190917427) · [SQLite host verification](https://github.com/fanghua-ai/zcode-vscode/actions/runs/41789711444)
 
-The general compatibility range is **ZCode desktop 3.12.3–4.2.0**. Versions 3.12.3, 3.14.4, and 3.16.3 have been verified. Session switching and stopping were tested on 3.14.4, and the extension handles the session-list protocol change introduced in 3.16.2. Sign-in, model selection, and messaging with a free BigModel Start Plan were also verified on **3.17.1** on Windows. Coding Plan sign-in for 3.17.2 has been checked against the official open-source code but not yet with a real account. On Linux, sign-in, chat restoration, and messaging were verified on 3.18.2, the 3.19 series, and **4.2.0** with a real BigModel Team Plan. Automated scenarios cover 3.19 linked-account flows as well as 4.x Individual Coding Plan compatibility.
+The general compatibility range is **ZCode desktop 3.12.3–4.2.1**. Versions 3.12.3, 3.14.4, and 3.16.3 have been verified. Session switching and stopping were tested on 3.14.4, and the extension handles the session-list protocol change introduced in 3.16.2. Sign-in, model selection, and messaging with a free BigModel Start Plan were verified on **3.17.1** on Windows, and regular usage has also been tested on **4.2.1** on Windows. Coding Plan sign-in for 3.17.2 has been checked against the official open-source code but not yet with a real account. On Linux, sign-in, chat restoration, and messaging were verified on 3.18.2, the 3.19 series, and **4.2.0–4.2.1** with a real BigModel Team Plan. Automated scenarios cover 3.19 linked-account flows as well as 4.x Individual Coding Plan compatibility.
 
 Version 2.0.2 also adapts Coding Plan authentication and custom API configuration for desktop **3.16.2**. Its actual runtime has passed session-switching, stop, and attachment regressions with isolated fixtures. Z.AI personal plans still need real-account validation; macOS CI does not cover real-account desktop chat.
 
@@ -331,7 +332,7 @@ Before starting a chat, check the following:
 | # | Requirement | How to check |
 |---|-------------|--------------|
 | 1 | VS Code **1.106 or newer**, with this extension installed and the window reloaded | Help → About |
-| 2 | **ZCode desktop 3.12.3–4.2.0**, with `zcode.cjs` found | See [discovery order](#zcodecjs-discovery-order) below |
+| 2 | **ZCode desktop 3.12.3–4.2.1**, with `zcode.cjs` found | See [discovery order](#zcodecjs-discovery-order) below |
 | 3 | You have **signed in to the desktop app at least once** | `~/.zcode/v2/setting.json` and `~/.zcode/v2/credentials.json` exist |
 | 4 | The current desktop selection has **usable model credentials** (an individual or team project that still has quota) | The desktop app can start a new chat |
 
@@ -341,8 +342,8 @@ Search for **ZCode Chat** by **fanghua** in the VS Code Extensions Marketplace, 
 
 The Marketplace has two update channels:
 
-- **Stable** releases use an even minor version. The current stable release is **2.2.9**. A normal install stays on stable and is not upgraded to a preview.
-- **Preview** releases use an odd minor version. Only users who choose **Install Pre-Release Version** on the extension page, or run `code --install-extension fanghua.zcode-desktop-chat --pre-release`, receive a preview and later higher previews. A later stable release with a higher version replaces the preview.
+- **Stable** releases use an even minor version (see the Marketplace page or [CHANGELOG](CHANGELOG.md) for the latest version). A normal install stays on stable and is not upgraded to a preview.
+- **Preview** releases use an odd minor version and are published on demand when major changes need public testing. Only users who choose **Install Pre-Release Version** on the extension page, or run `code --install-extension fanghua.zcode-desktop-chat --pre-release`, receive a preview and later higher previews. A later stable release with a higher version replaces the preview.
 
 You can also install a VSIX manually. Its name is `zcode-desktop-chat-<version>.vsix`; choose the file for the stable or preview release you want:
 
@@ -413,7 +414,8 @@ Chat settings provide individual controls for Word, PDF, presentations, spreadsh
 | `zcode.language` | `auto` | Follow VS Code, or choose Simplified Chinese, Traditional Chinese, or English |
 | `zcode.workspacePath` | Empty (first folder in the window) | Workspace root sent to the agent. A trusted workspace can select any open folder or one of its subdirectories. To use a directory outside the workspace, open it in VS Code or enter its absolute path in User Settings. |
 | `zcode.model` | Empty (desktop default) | Override as `providerId/modelId` |
-| `zcode.modelInitialsOnly` | `false` | Show only the uppercased first letter of the selected model in the composer toolbar (for example, `deepseek-v4.1-flash` shows as `D`); the model picker still lists full names. Also toggle it under Input in the chat settings menu |
+| `zcode.modelInitialsOnly` | `false` | Abbreviate the selected model name in the composer toolbar (defaults to the uppercased first letter, for example `deepseek-v4.1-flash` shows as `D`); the model picker still lists full names. Also toggle it under Composer → Abbreviate model name in the chat settings menu |
+| `zcode.modelAbbreviations` | `{}` | Custom model abbreviations applied when `zcode.modelInitialsOnly` is enabled: map a model ID (or `providerId/modelId`) to a custom label, or set `"*"` as a default format template supporting `{initial}`, `{abbr}`, `{model}`, and `{provider}`. Also editable directly in the chat settings menu under Composer → Abbreviate model name |
 | `zcode.allowedDesktopPlugins` | `[]` | User-only allowlist: documents, pdf, presentations, spreadsheets, browser-use, computer-use, zcode-site. Allowing does not force-enable plugins disabled by the desktop. Browser and computer use share the REPL. Changes restart the chat |
 | `zcode.showSuppressedPluginSkills` | `true` | While those plugins are off, still list the document, PDF, presentation, spreadsheet, and browser skills in `/`. Choosing one does not send it. Allowing its plugin is remembered, restarts the chat, and still follows desktop preferences |
 | `zcode.quotaAdapters` | Empty | Custom provider quota endpoints, matched by exact `providerId`, with JSON response fields mapped or combined. Run `ZCode: Set quota API key` to store the secret. See [quota adapter guide](docs/quota-adapters.md). |

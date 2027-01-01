@@ -4,7 +4,7 @@ import * as path from 'path';
 import { spawn, execFileSync } from 'child_process';
 import { performance } from 'perf_hooks';
 import * as vscode from 'vscode';
-import { loadTaskFlags, loadOverriddenTitles, listSessionQuestions, sessionsFinishedSince, setTaskArchived, setTaskDeleted, upsertDesktopTask, setSessionDisplayTitle, disposeSqliteSnapshots } from '../taskIndex';
+import { loadTaskFlags, loadOverriddenTitles, listSessionQuestions, sessionsFinishedSince, setTaskArchived, setTaskDeleted, setTaskPinned, upsertDesktopTask, setSessionDisplayTitle, disposeSqliteSnapshots } from '../taskIndex';
 const loader = require('module');
 const originalLoad = loader._load;
 const originalResolve = loader._resolveFilename;
@@ -229,12 +229,16 @@ function readExpected(wal: boolean, second = false) {
         questions.push({ id: 'wal-second', text: 'wal-second', at: 1700000011000 });
         archived.push('wal-second');
     }
-    return { flags: { archived, deleted: ['deleted'] }, questions, titles: { s1: 'Saved' }, finished: ['s1'] };
+    return { flags: { archived, deleted: ['deleted'], pinned: [] }, questions, titles: { s1: 'Saved' }, finished: ['s1'] };
 }
 function readAll() { return { flags: loadTaskFlags('/fixture'), questions: listSessionQuestions('s1'), titles: loadOverriddenTitles('/fixture'), finished: sessionsFinishedSince([{ sessionId: 's1', since: 1700000004000 }]) }; }
 function writable(files: any) {
     setTaskArchived('/fixture', 's1', true);
     setTaskArchived('/fixture', 's1', false);
+    setTaskPinned('/fixture', 's1', true);
+    if (!loadTaskFlags('/fixture').pinned.includes('s1'))
+        throw new Error('pin persistence mismatch');
+    setTaskPinned('/fixture', 's1', false);
     setSessionDisplayTitle('/fixture', 's1', 'Renamed');
     if (!upsertDesktopTask({ workspacePath: '/fixture', sessionId: 'new-session', title: 'New session' }))
         throw new Error('upsert rejected');
@@ -295,7 +299,7 @@ export async function run() {
                 row.actual = actual;
                 const negative = ['exclusive-lock', 'corrupt', 'native-unavailable'].includes(name);
                 if (negative) {
-                    check(row, equal(actual.flags, { archived: [], deleted: [] }), name + ' returns no accepted data');
+                    check(row, equal(actual.flags, { archived: [], deleted: [], pinned: [] }), name + ' returns no accepted data');
                     check(row, hooks.snapshots.length === 0, name + ' does not bypass via snapshot');
                     check(row, trace.some(item => item[0] === 'warn'), name + ' logs failure');
                 }

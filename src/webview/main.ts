@@ -1,10 +1,20 @@
 import { conversationActivityControls } from "./conversationActivity";
+import { createConversationFind } from "./conversationFind";
 import { formatCacheHitRate } from "../cacheHitRate";
 import { cacheDraftPreview, forgetDraftPreview, cacheImageThumbnail } from "../draftImagePreview";
 import { errorGuidance, type RecoveryStage, type ErrorGuidance } from "../errorGuidance";
 import { lucideIcon } from "../lucideIcons";
 import { fileMentions, type MentionChoice } from "./fileMentions";
-import { modelChipLabel } from "../modelLabel";
+import {
+  getCustomModelAbbreviation,
+  isSingleCharAbbreviation,
+  MODEL_ABBREVIATION_DEFAULT_KEY,
+  modelChipLabel,
+  normalizeModelAbbreviations,
+  resolveDefaultModelAbbreviation,
+  setModelAbbreviationEntry,
+  type ModelAbbreviations,
+} from "../modelLabel";
 import { renderMessageImages, clearMessageThumbnailLoads, renderDraftImages, imageThumbnail, showImagePreview, closeImagePreview, showDraftPreview, refreshImageLabels, CLOSE, type ImageTarget } from "./imageAttachments";
 import { readImageAttachments, IMAGE_MAX_BYTES, IMAGE_MAX_COUNT, IMAGE_MIMES, type DraftImage, type ImageAttachment } from "../attachmentTypes";
 import { greetingKey, nextGreetingDelay } from "../greeting";
@@ -17,7 +27,7 @@ import { parseGoalCommand } from "../goalCommand";
 import { QuestionAnswers } from "../userInput";
 import { MAX_MESSAGE_REFERENCES, parseWebviewMessage } from "../webviewMessages";
 import type { FileChange } from "../toolFiles";
-import type { SubagentActivity, SubagentTimelineEntry, SubagentTool } from "../zcodeClient";
+import type { BackgroundBashOutputResult, SubagentActivity, SubagentTimelineEntry, SubagentTool } from "../zcodeClient";
 import { sameSessionModel, type NewSessionDefaults, type SessionModelChoice } from "../newSessionDefaults";
 import { prettifyToolIo, splitZaiBuiltin, formatImageAnalysisOutput } from "../zaiBuiltin";
 import {
@@ -32,7 +42,7 @@ import {
   stripSessionReferences,
   type SessionReference,
 } from "../promptContext";
-import type { ConversationTurn, ConversationView, GitFileChange, ConversationQueueItem } from "../conversation";
+import { normalizeApiRetry, type ApiRetryState, type ConversationTurn, type ConversationView, type GitFileChange, type ConversationQueueItem } from "../conversation";
 import {
   SESSION_MODES,
   localizeThoughtLevels,
@@ -57,6 +67,7 @@ type Session = {
   status?: string;
   updatedAt?: number;
   archivedAt?: number;
+  pinned?: boolean;
   model?: { providerId: string; modelId: string };
 };
 
@@ -86,13 +97,24 @@ const composerEl = document.getElementById("composer")!;
 const activityBar = document.getElementById("composer-activity")!;
 const queueZoneEl = document.getElementById("queue-zone")!;
 const topbarEl = document.getElementById("topbar")!;
+const findBarEl = document.getElementById("find-bar")!;
+const findInputEl = document.getElementById("find-input") as HTMLInputElement;
+const findCountEl = document.getElementById("find-count")!;
+const findPrevBtn = document.getElementById("find-prev") as HTMLButtonElement;
+const findNextBtn = document.getElementById("find-next") as HTMLButtonElement;
+const findCloseBtn = document.getElementById("find-close") as HTMLButtonElement;
+const findTriggerBtn = document.getElementById("btn-find") as HTMLButtonElement;
 const questionRail = document.getElementById("question-rail")!;
 const questionTrack = document.getElementById("question-rail-track")!;
 const questionPreview = document.getElementById("question-preview")!;
 const railToggle = document.getElementById("rail-toggle") as HTMLButtonElement;
 const collapseAllTurnsButton = document.getElementById("collapse-all-turns") as HTMLButtonElement;
 const usagePanel = document.getElementById("usage-panel")!;
+const usageGrid = document.getElementById("usage-grid")!;
+const usageRefreshBtn = document.getElementById("usage-refresh") as HTMLButtonElement;
 let usagePanelOpen = vscode.getState()?.usagePanelOpen === true;
+let quotaRefreshRequestId = "";
+let quotaRefreshSeq = 0;
 let messagesScrollbarRaf = 0;
 let messagesThumbDrag: { pointerId: number; offsetY: number } | null = null;
 
@@ -110,9 +132,10 @@ function composerChromeTop(): number {
 function syncMessagesChrome(): void {
   const msg = messagesEl.getBoundingClientRect();
   const top = topbarEl.getBoundingClientRect();
+  const topAnchorBottom = !findBarEl.hidden ? findBarEl.getBoundingClientRect().bottom : top.bottom;
   // Leave the entire last reply, including its footer, above the topmost composer chrome.
   const inputTop = composerChromeTop();
-  const scrollTop = Math.max(0, Math.ceil(top.bottom - msg.top));
+  const scrollTop = Math.max(0, Math.ceil(topAnchorBottom - msg.top));
   const scrollBottom = Math.max(0, Math.ceil(msg.bottom - inputTop));
   const padTop = Math.max(48, scrollTop + 10);
   const padBottom = Math.max(96, scrollBottom + 10);
@@ -285,8 +308,243 @@ const connStatus = document.getElementById("conn-status")!;
 const connLabel = document.getElementById("conn-label")!;
 const titleEl = document.getElementById("session-title") as HTMLInputElement;
 const modelChip = document.getElementById("model-chip") as HTMLButtonElement;
+const modelAbbrPanel = document.getElementById("model-abbr-panel") as HTMLElement | null;
+const modelAbbrCurrentRow = document.getElementById("model-abbr-current-row") as HTMLElement | null;
+const modelAbbrSelect = document.getElementById("model-abbr-model") as HTMLSelectElement | null;
+const modelAbbrPreview = document.getElementById("model-abbr-preview") as HTMLElement | null;
+const modelAbbrDefaultPreview = document.getElementById("model-abbr-default-preview") as HTMLElement | null;
+const modelAbbrCurrentInput = document.getElementById("model-abbr-current") as HTMLInputElement | null;
+const modelAbbrDefaultInput = document.getElementById("model-abbr-default") as HTMLInputElement | null;
+const modelAbbrHelpEl = document.getElementById("model-abbr-help") as HTMLElement | null;
+let modelAbbreviations: ModelAbbreviations = {};
+let draftModelAbbrCurrent: string | null = null;
+let draftModelAbbrDefault: string | null = null;
+let editingCurrentAbbrKey = "";
+let selectedAbbrTargetId = "";
+type ModelAbbrTarget = {
+  id: string;
+  saveKey: string;
+  modelId: string;
+  providerId: string;
+  savedValue: string;
+  fallbackLabel: string;
+  previewLabel: string;
+  optionLabel: string;
+  isCurrent: boolean;
+};
 function modelInitialsOnlyEnabled(): boolean {
   return document.documentElement.dataset.modelInitialsOnly === "true";
+}
+function lookupSavedAbbreviationKey(abbreviations: ModelAbbreviations, targetKey: string): { key: string; value: string } | undefined {
+  const lower = targetKey.toLowerCase();
+  for (const [key, value] of Object.entries(abbreviations)) {
+    if (key.toLowerCase() === lower) return { key, value };
+  }
+  return undefined;
+}
+function buildModelAbbreviationTargets(preview: ModelAbbreviations): ModelAbbrTarget[] {
+  const recognized: Array<{ providerId: string; modelId: string; providerName?: string }> = [];
+  const seenPairs = new Set<string>();
+  const source = models.length ? models : defaultModelChoices;
+  const addRecognized = (providerId: string, modelId: string, providerName?: string) => {
+    if (!modelId) return;
+    const pairKey = `${providerId}\0${modelId}`.toLowerCase();
+    if (seenPairs.has(pairKey)) return;
+    seenPairs.add(pairKey);
+    recognized.push({ providerId, modelId, ...(providerName ? { providerName } : {}) });
+  };
+  if (displayedModelId) {
+    const match = source.find(item => item.providerId === displayedProviderId && item.modelId === displayedModelId)
+      ?? source.find(item => item.modelId === displayedModelId);
+    addRecognized(displayedProviderId || match?.providerId || "", displayedModelId, match?.providerName);
+  }
+  for (const item of source) addRecognized(item.providerId, item.modelId, item.providerName);
+
+  const modelIdCounts = new Map<string, number>();
+  for (const item of recognized) {
+    const lower = item.modelId.toLowerCase();
+    modelIdCounts.set(lower, (modelIdCounts.get(lower) ?? 0) + 1);
+  }
+
+  const coveredKeys = new Set<string>();
+  const targets: ModelAbbrTarget[] = [];
+  for (const item of recognized) {
+    const isCurrent = !!displayedModelId && item.modelId === displayedModelId
+      && (!displayedProviderId || !item.providerId || item.providerId === displayedProviderId);
+    const duplicateModelId = (modelIdCounts.get(item.modelId.toLowerCase()) ?? 0) > 1;
+    const scopedKey = item.providerId ? `${item.providerId}/${item.modelId}` : item.modelId;
+    const scopedSaved = lookupSavedAbbreviationKey(modelAbbreviations, scopedKey);
+    let saveKey: string;
+    let savedValue: string;
+    let fallbackLabel: string;
+    if (duplicateModelId) {
+      saveKey = scopedSaved?.key ?? scopedKey;
+      savedValue = scopedSaved?.value ?? "";
+      const withoutScoped = setModelAbbreviationEntry(preview, saveKey, "");
+      fallbackLabel = modelChipLabel(item.modelId, true, withoutScoped, item.providerId);
+      coveredKeys.add(saveKey.toLowerCase());
+    } else {
+      const customSaved = getCustomModelAbbreviation(modelAbbreviations, item.modelId, item.providerId);
+      saveKey = customSaved?.key ?? item.modelId;
+      savedValue = customSaved?.value ?? "";
+      fallbackLabel = resolveDefaultModelAbbreviation(item.modelId, preview, item.providerId);
+      coveredKeys.add(saveKey.toLowerCase());
+      coveredKeys.add(item.modelId.toLowerCase());
+      coveredKeys.add(scopedKey.toLowerCase());
+    }
+    const previewLabel = modelChipLabel(item.modelId, true, preview, item.providerId);
+    const providerTag = item.providerName || item.providerId;
+    const baseName = duplicateModelId && providerTag ? `${item.modelId} (${providerTag})` : item.modelId;
+    const optionLabel = isCurrent ? t("{0}（当前）", { 0: baseName }) : baseName;
+    targets.push({
+      id: `model:${item.providerId}\0${item.modelId}`,
+      saveKey,
+      modelId: item.modelId,
+      providerId: item.providerId,
+      savedValue,
+      fallbackLabel,
+      previewLabel,
+      optionLabel,
+      isCurrent,
+    });
+  }
+
+  for (const [key, value] of Object.entries(modelAbbreviations)) {
+    if (key === MODEL_ABBREVIATION_DEFAULT_KEY || coveredKeys.has(key.toLowerCase())) continue;
+    const slash = key.indexOf("/");
+    const providerId = slash > 0 ? key.slice(0, slash) : "";
+    const modelId = slash > 0 ? key.slice(slash + 1) : key;
+    const previewLabel = modelChipLabel(modelId || key, true, preview, providerId);
+    const fallbackLabel = resolveDefaultModelAbbreviation(modelId || key, preview, providerId);
+    targets.push({
+      id: `custom:${key}`,
+      saveKey: key,
+      modelId: modelId || key,
+      providerId,
+      savedValue: value,
+      fallbackLabel,
+      previewLabel,
+      optionLabel: key,
+      isCurrent: false,
+    });
+  }
+  return targets;
+}
+function activeModelAbbreviationTarget(preview = previewModelAbbreviations()): { targets: ModelAbbrTarget[]; active?: ModelAbbrTarget } {
+  const targets = buildModelAbbreviationTargets(preview);
+  const active = targets.find(item => item.id === selectedAbbrTargetId)
+    ?? targets.find(item => item.isCurrent)
+    ?? targets[0];
+  if (active) selectedAbbrTargetId = active.id;
+  else selectedAbbrTargetId = "";
+  return { targets, active };
+}
+function previewModelAbbreviations(): ModelAbbreviations {
+  let preview = modelAbbreviations;
+  if (draftModelAbbrDefault !== null) {
+    preview = setModelAbbreviationEntry(preview, MODEL_ABBREVIATION_DEFAULT_KEY, draftModelAbbrDefault);
+  }
+  if (draftModelAbbrCurrent !== null && editingCurrentAbbrKey) {
+    preview = setModelAbbreviationEntry(preview, editingCurrentAbbrKey, draftModelAbbrCurrent);
+  }
+  return preview;
+}
+function syncModelAbbreviationControls(preview = previewModelAbbreviations()): void {
+  const enabled = modelInitialsOnlyEnabled();
+  if (modelAbbrPanel) modelAbbrPanel.hidden = !enabled;
+  if (modelAbbrHelpEl) modelAbbrHelpEl.textContent = t("支持 {initial}（首字母）、{abbr}（套在自定义缩写外）");
+  if (modelAbbrDefaultInput) {
+    modelAbbrDefaultInput.placeholder = t("例如：模型: {initial}");
+    if (draftModelAbbrDefault === null) {
+      modelAbbrDefaultInput.value = modelAbbreviations[MODEL_ABBREVIATION_DEFAULT_KEY] ?? "";
+    }
+  }
+  const { targets, active } = activeModelAbbreviationTarget(preview);
+  if (modelAbbrDefaultPreview) {
+    const hasWildcard = !!preview[MODEL_ABBREVIATION_DEFAULT_KEY];
+    if (hasWildcard) {
+      const sampleModel = active?.modelId || displayedModelId || "GLM-5.4";
+      const sampleProvider = active?.providerId ?? displayedProviderId;
+      const sample = resolveDefaultModelAbbreviation(sampleModel, preview, sampleProvider);
+      modelAbbrDefaultPreview.textContent = sample ? t("未单设时：{0}", { 0: sample }) : "";
+      modelAbbrDefaultPreview.title = sample;
+    } else {
+      modelAbbrDefaultPreview.textContent = "";
+      modelAbbrDefaultPreview.title = "";
+    }
+  }
+  if (modelAbbrCurrentRow) modelAbbrCurrentRow.hidden = targets.length === 0;
+  if (modelAbbrSelect) {
+    modelAbbrSelect.setAttribute("aria-label", t("选择要自定义缩写的模型"));
+    const sameOptions = modelAbbrSelect.options.length === targets.length
+      && targets.every((item, idx) => modelAbbrSelect.options[idx].value === item.id && modelAbbrSelect.options[idx].textContent === item.optionLabel);
+    if (!sameOptions) {
+      modelAbbrSelect.replaceChildren(...targets.map(item => new Option(item.optionLabel, item.id)));
+    }
+    if (active && modelAbbrSelect.value !== active.id) modelAbbrSelect.value = active.id;
+  }
+  if (modelAbbrPreview) {
+    const label = active?.previewLabel ?? "";
+    modelAbbrPreview.textContent = label ? t("显示：{0}", { 0: label }) : "";
+    modelAbbrPreview.title = label;
+  }
+  if (modelAbbrCurrentInput) {
+    modelAbbrCurrentInput.setAttribute("aria-label", t("模型自定义缩写"));
+    modelAbbrCurrentInput.placeholder = active?.fallbackLabel ? t("默认：{0}", { 0: active.fallbackLabel }) : "";
+    if (draftModelAbbrCurrent === null) {
+      modelAbbrCurrentInput.value = active?.savedValue ?? "";
+    }
+  }
+}
+function sameModelAbbreviations(a: ModelAbbreviations, b: ModelAbbreviations): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  return aKeys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && a[key] === b[key]);
+}
+function commitModelAbbreviation(kind: "current" | "default"): void {
+  if (kind === "default") {
+    if (draftModelAbbrDefault === null) return;
+    const raw = draftModelAbbrDefault;
+    draftModelAbbrDefault = null;
+    const next = setModelAbbreviationEntry(modelAbbreviations, MODEL_ABBREVIATION_DEFAULT_KEY, raw);
+    const changed = !sameModelAbbreviations(modelAbbreviations, next);
+    modelAbbreviations = next;
+    if (changed) {
+      post({
+        type: "setModelAbbreviation",
+        abbreviationKey: MODEL_ABBREVIATION_DEFAULT_KEY,
+        abbreviation: next[MODEL_ABBREVIATION_DEFAULT_KEY] ?? "",
+      });
+    }
+    refreshModelChipLabel();
+    return;
+  }
+  if (draftModelAbbrCurrent === null) return;
+  const fallbackTarget = activeModelAbbreviationTarget().active;
+  const key = editingCurrentAbbrKey || fallbackTarget?.saveKey || "";
+  const raw = draftModelAbbrCurrent;
+  draftModelAbbrCurrent = null;
+  editingCurrentAbbrKey = "";
+  if (!key) {
+    refreshModelChipLabel();
+    return;
+  }
+  const next = setModelAbbreviationEntry(modelAbbreviations, key, raw);
+  const changed = !sameModelAbbreviations(modelAbbreviations, next);
+  modelAbbreviations = next;
+  if (changed) {
+    post({
+      type: "setModelAbbreviation",
+      abbreviationKey: key,
+      abbreviation: next[key] ?? "",
+    });
+  }
+  refreshModelChipLabel();
+}
+function flushPendingModelAbbreviations(): void {
+  commitModelAbbreviation("current");
+  commitModelAbbreviation("default");
 }
 
 type TurnSpeedInfo = {
@@ -301,12 +559,24 @@ let showTurnSpeed = document.documentElement.dataset.showTurnSpeed !== "false";
 let turnSpeeds: Record<string, TurnSpeedInfo> = {};
 let turnSpeedRoots: Record<string, string> = {};
 const TURN_SPEED_ICON = lucideIcon("zap", { className: "msg-tps-icon", size: 11, strokeWidth: 2 });
+const RETRY_ICON = lucideIcon("rotateCcw", { size: 12, strokeWidth: 1.8 });
+const FORK_ICON = lucideIcon("gitFork", { size: 12, strokeWidth: 1.8 });
+const INSERT_CODE_ICON = lucideIcon("fileInput", { size: 12, strokeWidth: 1.8 });
+let pendingTurnActionRequestId = "";
+let turnActionSeq = 0;
 function refreshModelChipLabel(): void {
+  const preview = previewModelAbbreviations();
   if (!displayedModelId) {
     modelChip.textContent = t("Select model");
-    return;
+    delete modelChip.dataset.abbrCompact;
+  } else {
+    const abbreviated = modelInitialsOnlyEnabled();
+    const label = modelChipLabel(displayedModelId, abbreviated, preview, displayedProviderId);
+    modelChip.textContent = label;
+    if (abbreviated) modelChip.dataset.abbrCompact = isSingleCharAbbreviation(label) ? "single" : "custom";
+    else delete modelChip.dataset.abbrCompact;
   }
-  modelChip.textContent = modelChipLabel(displayedModelId, modelInitialsOnlyEnabled());
+  syncModelAbbreviationControls(preview);
 }
 const modeChip = document.getElementById("mode-chip")!;
 const thoughtChip = document.getElementById("thought-chip")!;
@@ -356,13 +626,15 @@ let sessionListRequestId = "";
 let sessionListNotice: "ready" | "stale" | "initial" = "ready";
 let startupWaitTimer = 0;
 let startupWait: { key: string; startedAt: number } | null = null;
-type SessionAction = "rename" | "archive" | "unarchive" | "delete";
+type SessionAction = "pin" | "unpin" | "rename" | "archive" | "unarchive" | "delete";
 const pendingSessionActions = new Map<string, { action: SessionAction; requestId: string }>();
 let sessionActionRequestSequence = 0;
+let currentApiRetry: ApiRetryState | null = null;
 let currentSessionId = "";
 let models: PickerModel[] = [];
 let currentModelLabel = "";
 let displayedModelId = "";
+let displayedProviderId = "";
 let currentSessionModel: SessionModelChoice | undefined;
 let sessionThoughtOptions: ThoughtOption[] = [];
 let newSessionDefaults: NewSessionDefaults = {};
@@ -379,6 +651,7 @@ let overlayItems: Array<{
   sub?: string;
   disabled?: boolean;
   running?: boolean;
+  pinned?: boolean;
   payload: unknown;
 }> = [];
 let stickToBottom = true;
@@ -908,9 +1181,25 @@ function cancelPromptFollow(): void {
   ignoreScroll = false;
 }
 
+function activeApiRetryLabel(): string {
+  if (!isGenerating || !currentApiRetry || currentApiRetry.attempt < 3 || pendingPrompt()) return "";
+  const maxRetries = Math.max(currentApiRetry.maxAttempts - 1, currentApiRetry.attempt);
+  return t("重新连接中... {0}/{1}", { 0: currentApiRetry.attempt, 1: maxRetries });
+}
+
 function paintActivity(): void {
   if (!isGenerating) return;
   const prompt = pendingPrompt();
+  if (activityPhase !== "stopping" && !prompt) {
+    const retryLabel = activeApiRetryLabel();
+    if (retryLabel) {
+      if (connLabel.textContent !== retryLabel || !statusDot.classList.contains("busy")) {
+        setConnStatus("busy", retryLabel);
+      }
+      delete connLabel.dataset.i18nKey;
+      return;
+    }
+  }
   const key = activityPhase === "stopping" ? activityLabels.stopping
     : prompt ? (prompt.classList.contains("perm-card") ? "等待确认" : "等待你的选择")
     : activityLabels[activityPhase];
@@ -938,6 +1227,7 @@ function refreshPendingAction(): void {
   const key = prompt?.classList.contains("perm-card") ? "需要批准 · 查看" : "需要选择 · 查看";
   button.textContent = t(key);
   button.dataset.i18nKey = key;
+  paintWorkingIndicator();
   paintActivity();
 }
 
@@ -1144,6 +1434,7 @@ function setGenerating(generating: boolean, preserveCompletionReveal = false): v
     paintActivity();
     ensureWorkingIndicator();
   } else {
+    currentApiRetry = null;
     if (!preserveCompletionReveal) revealAfterCompletionArmed = false;
     stopWorkTicker();
     resolveOpenPrompts();
@@ -1152,12 +1443,36 @@ function setGenerating(generating: boolean, preserveCompletionReveal = false): v
     workingIndicator()?.remove();
   }
   updateComposerActions();
+  syncTurnActionButtons();
 }
 
 /** The tail spinner mirrors the desktop: a small loader at the transcript's
- * bottom-left while the turn is working, without any text. */
+ * bottom-left while the turn is working, without any text. When API retries
+ * reach attempt >= 3, this same slot displays the reconnecting status instead. */
 function workingIndicator(): HTMLElement | null {
   return document.getElementById("working-indicator");
+}
+
+function paintWorkingIndicator(target: HTMLElement | null = workingIndicator()): void {
+  const el = target;
+  if (!el) return;
+  const retryLabel = activeApiRetryLabel();
+  if (retryLabel) {
+    el.dataset.mode = "retry";
+    const existing = el.querySelector<HTMLElement>(".api-retry-status");
+    if (existing) {
+      existing.textContent = retryLabel;
+    } else {
+      const span = document.createElement("span");
+      span.className = "api-retry-status";
+      span.setAttribute("role", "status");
+      span.textContent = retryLabel;
+      el.replaceChildren(span);
+    }
+  } else if (el.dataset.mode !== "spinner" || !el.firstElementChild) {
+    el.dataset.mode = "spinner";
+    el.innerHTML = WORKING_SPINNER;
+  }
 }
 
 function ensureWorkingIndicator(): void {
@@ -1165,9 +1480,9 @@ function ensureWorkingIndicator(): void {
   if (!el) {
     el = document.createElement("div");
     el.id = "working-indicator";
-    el.innerHTML = WORKING_SPINNER;
   }
   if (el.parentElement !== messagesEl) attachMessage(el);
+  paintWorkingIndicator(el);
   // Other live transcript rows can be inserted after the spinner. Keep it at
   // the true tail so it remains below the work fold and the latest answer.
   if (el !== messagesEl.lastElementChild) messagesEl.appendChild(el);
@@ -1371,9 +1686,20 @@ function ensureQuotaCell(index: number): HTMLElement {
     fill.className = "usage-fill";
     track.append(fill);
     cell.append(head, track);
-    usagePanel.append(cell);
+    usageGrid.append(cell);
   }
   return cell;
+}
+
+function syncUsageRefreshButton(): void {
+  const busy = !!quotaRefreshRequestId;
+  usageRefreshBtn.disabled = busy;
+  usageRefreshBtn.classList.toggle("spinning", busy);
+  if (busy) usageRefreshBtn.setAttribute("aria-busy", "true");
+  else usageRefreshBtn.removeAttribute("aria-busy");
+  const label = t(busy ? "正在刷新额度" : "刷新额度");
+  usageRefreshBtn.title = label;
+  usageRefreshBtn.setAttribute("aria-label", label);
 }
 
 function paintUsageCell(
@@ -1589,13 +1915,14 @@ function renderUsagePanel(): void {
       cell.hidden = true;
     }
   }
-  for (const cell of usagePanel.querySelectorAll<HTMLElement>(".usage-extra")) {
+  for (const cell of usageGrid.querySelectorAll<HTMLElement>(".usage-extra")) {
     if (Number(cell.id.slice("usage-extra-".length)) >= displayQuota.length - 2) {
       paintUsageCell(cell, "", undefined, "");
       cell.hidden = true;
     }
   }
-  usagePanel.style.gridTemplateColumns = `repeat(${Math.min(3, Math.max(1, 1 + visibleQuota.length))}, minmax(0, 1fr))`;
+  usageGrid.style.gridTemplateColumns = `repeat(${Math.min(3, Math.max(1, 1 + visibleQuota.length))}, minmax(0, 1fr))`;
+  syncUsageRefreshButton();
   setTip(contextRingTip, contextHover);
   setTip(fiveHourRingTip, fiveHourQuotaTip);
   applyUsageVisibility();
@@ -2124,6 +2451,7 @@ function expandTurn(el: HTMLElement): void {
       syncQuestionFoldControl(item, item.dataset.questionExpanded === "1");
     }
   }
+  conversationFind.refresh({ scroll: false, forceDuringGeneration: true });
   requestAnimationFrame(updateQuestionRailActive);
 }
 
@@ -2176,6 +2504,7 @@ function foldOldTurns(): void {
   }
   // Folding changes the vertical position of every later question without
   // necessarily producing a scroll event. Re-evaluate after layout settles.
+  conversationFind.refresh({ scroll: false, forceDuringGeneration: true });
   requestAnimationFrame(updateQuestionRailActive);
   syncMathFontHint();
 }
@@ -2407,12 +2736,12 @@ function addUserMessage(
   const shown = chips.length
     ? chips
         .filter((c) => !c.hidden)
-        .map((c) => ({ label: chipLabel(c), title: chipTitle(c) }))
+        .map((c) => ({ label: chipLabel(c), title: chipTitle(c, t) }))
         .concat(parsedSkills.length ? parsed.chips : [])
     : parsed.chips;
   const body = chips.length && !parsedSkills.length ? text : parsed.body;
   const sessionRefHtml = shownSessionRefs.map(reference =>
-    `<span class="ctx-chip session-ref-chip" title="${escapeText(reference.title)}">${SESSION_REF_ICON}<span>${escapeText(reference.title)}</span></span>`
+    `<span class="ctx-chip session-ref-chip" data-session-ref-id="${escapeText(reference.sessionId)}" title="${escapeText(reference.title)}">${SESSION_REF_ICON}<span>${escapeText(reference.title)}</span></span>`
   ).join("");
   const skillHtml = skillRefsHtml(shown);
   const fileHtml = shown.filter(c => !c.label.startsWith("$")).map(c =>
@@ -2540,9 +2869,114 @@ function applyConversation(view: ConversationView): void {
     if (!keep.has(card.dataset.turnId || "")) card.remove();
   }
   syncEditButton(view.editable, users);
+  syncTurnActionButtons();
   pinGitCards();
   if (!suspendScroll) foldOldTurns();
   followTranscriptGrowth();
+}
+
+function turnReplyFooterForBubble(bubble: HTMLElement): HTMLElement | null {
+  let node = bubble.nextElementSibling;
+  let found: HTMLElement | null = null;
+  while (node instanceof HTMLElement) {
+    if (node.classList.contains("message") && node.classList.contains("user") && !node.classList.contains("queued")) break;
+    if (node.classList.contains("msg-meta") && node.classList.contains("reply-meta") && !node.hidden) {
+      found = node;
+    }
+    node = node.nextElementSibling;
+  }
+  return found;
+}
+
+function syncTurnActionButtons(): void {
+  const desired = new Map<HTMLElement, { retry?: ConversationTurn["retryTarget"]; fork?: ConversationTurn["forkTarget"] }>();
+  if (latestConversation && !holdStreams && sessionConnected) {
+    const users = sentQuestions();
+    const turns = latestConversation.turns.filter(turn => turn.userText || turn.userAttachments?.length);
+    const paired = pairTurns(users, turns);
+    for (const turn of turns) {
+      if (!turn.retryTarget && !turn.forkTarget) continue;
+      const bubble = paired.get(turn.turnId);
+      if (!bubble) continue;
+      const meta = turnReplyFooterForBubble(bubble);
+      if (!meta) continue;
+      desired.set(meta, {
+        ...(turn.retryTarget && !isGenerating ? { retry: turn.retryTarget } : {}),
+        ...(turn.forkTarget ? { fork: turn.forkTarget } : {}),
+      });
+    }
+  }
+  const busy = !!pendingTurnActionRequestId;
+  for (const meta of messagesEl.querySelectorAll<HTMLElement>(":scope > .msg-meta.reply-meta")) {
+    const entry = desired.get(meta);
+    let retryBtn = meta.querySelector<HTMLButtonElement>(":scope > .msg-retry");
+    if (entry?.retry) {
+      const target = entry.retry;
+      if (!retryBtn) {
+        retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "msg-copy msg-retry";
+        retryBtn.innerHTML = RETRY_ICON;
+        retryBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (pendingTurnActionRequestId || isGenerating || holdStreams || !sessionConnected || !currentSessionId) return;
+          const rowId = Number(retryBtn!.dataset.rowId);
+          const entityId = retryBtn!.dataset.entityId || "";
+          if (!Number.isInteger(rowId) || !entityId) return;
+          hideTooltip();
+          pendingTurnActionRequestId = `turn-act-${++turnActionSeq}`;
+          syncTurnActionButtons();
+          post({ type: "retryTurn", sessionId: currentSessionId, viewGen, rowId, entityId, requestId: pendingTurnActionRequestId });
+        });
+        const copyBtn = meta.querySelector(":scope > .msg-copy:not(.msg-retry):not(.msg-fork)");
+        if (copyBtn) copyBtn.after(retryBtn);
+        else meta.prepend(retryBtn);
+      }
+      retryBtn.dataset.rowId = String(target.rowId);
+      retryBtn.dataset.entityId = target.entityId;
+      retryBtn.disabled = busy;
+      const label = t("重新生成");
+      setTitled(retryBtn, label);
+      retryBtn.setAttribute("aria-label", label);
+    } else if (retryBtn) {
+      setTitled(retryBtn, "");
+      retryBtn.remove();
+    }
+
+    let forkBtn = meta.querySelector<HTMLButtonElement>(":scope > .msg-fork");
+    if (entry?.fork) {
+      const target = entry.fork;
+      if (!forkBtn) {
+        forkBtn = document.createElement("button");
+        forkBtn.type = "button";
+        forkBtn.className = "msg-copy msg-fork";
+        forkBtn.innerHTML = FORK_ICON;
+        forkBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (pendingTurnActionRequestId || holdStreams || !sessionConnected || !currentSessionId) return;
+          const rowId = Number(forkBtn!.dataset.rowId);
+          const entityId = forkBtn!.dataset.entityId || "";
+          if (!Number.isInteger(rowId) || !entityId) return;
+          hideTooltip();
+          pendingTurnActionRequestId = `turn-act-${++turnActionSeq}`;
+          syncTurnActionButtons();
+          post({ type: "forkAssistant", sessionId: currentSessionId, viewGen, rowId, entityId, requestId: pendingTurnActionRequestId });
+        });
+        const anchorBtn = meta.querySelector(":scope > .msg-retry") ?? meta.querySelector(":scope > .msg-copy:not(.msg-retry):not(.msg-fork)");
+        if (anchorBtn) anchorBtn.after(forkBtn);
+        else meta.prepend(forkBtn);
+      }
+      forkBtn.dataset.rowId = String(target.rowId);
+      forkBtn.dataset.entityId = target.entityId;
+      forkBtn.disabled = busy;
+      const label = t("从此处分叉会话");
+      setTitled(forkBtn, label);
+      forkBtn.setAttribute("aria-label", label);
+    } else if (forkBtn) {
+      setTitled(forkBtn, "");
+      forkBtn.remove();
+    }
+  }
 }
 
 function pinGitCards(): void {
@@ -2946,6 +3380,50 @@ function editBubbleWidth(el: HTMLElement, originalWidth: number): number {
   return Math.min(available, Math.max(originalWidth, buttonRow, tileRow));
 }
 
+function armEditSessionRefRemoval(el: HTMLElement): void {
+  const group = el.querySelector<HTMLElement>(":scope > .user-chips");
+  if (!group) return;
+  const chips = [...group.querySelectorAll<HTMLElement>(":scope > .session-ref-chip[data-session-ref-id]")];
+  if (!chips.length) return;
+  group.dataset.editing = "1";
+  for (const chip of chips) {
+    if (chip.querySelector(".session-ref-remove")) continue;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "session-ref-remove";
+    remove.innerHTML = CLOSE;
+    remove.title = t("移除会话引用");
+    remove.setAttribute("aria-label", t("移除会话引用"));
+    remove.onclick = event => {
+      event.stopPropagation();
+      const removed = chip.dataset.removed === "1";
+      if (removed) delete chip.dataset.removed;
+      else chip.dataset.removed = "1";
+      const label = removed ? t("移除会话引用") : t("恢复会话引用");
+      remove.title = label;
+      remove.setAttribute("aria-label", label);
+    };
+    chip.append(remove);
+  }
+}
+
+function editRemainingSessionRefs(el: HTMLElement): SessionReference[] {
+  let savedRefs: SessionReference[] = [];
+  try {
+    const raw = JSON.parse(el.dataset.sessionRefs || "[]");
+    if (Array.isArray(raw)) {
+      savedRefs = raw.filter((item): item is SessionReference =>
+        !!item && typeof item.sessionId === "string" && typeof item.title === "string");
+    }
+  } catch { /* Treat malformed DOM state as no references. */ }
+  const removedIds = new Set(
+    [...el.querySelectorAll<HTMLElement>(':scope > .user-chips > .session-ref-chip[data-removed="1"]')]
+      .map(chip => chip.dataset.sessionRefId || "")
+      .filter(Boolean)
+  );
+  return removedIds.size ? savedRefs.filter(ref => !removedIds.has(ref.sessionId)) : savedRefs;
+}
+
 function beginUserEdit(el: HTMLElement): void {
   if (el.querySelector(".user-edit")) return;
   const body = el.querySelector(".user-body");
@@ -2962,6 +3440,7 @@ function beginUserEdit(el: HTMLElement): void {
   ta.value = stripSessionReferences(serializedText);
   body.replaceWith(ta);
   armEditImageRemoval(el);
+  armEditSessionRefRemoval(el);
   const pen = messageAction(el, ".turn-edit-btn");
   if (pen) pen.hidden = true;
   let actions = el.querySelector(".user-actions");
@@ -2991,7 +3470,7 @@ function refreshUserChipsFromText(el: HTMLElement, text: string): void {
     `<span class="ctx-chip" title="${escapeText(c.title)}">${c.label.endsWith("/") ? FOLDER_REF_ICON : ""}<span>${escapeText(c.label)}</span></span>`
   ).join("");
   const sessionRefHtml = parsed.sessionRefs.map(reference =>
-    `<span class="ctx-chip session-ref-chip" title="${escapeText(reference.title)}">${SESSION_REF_ICON}<span>${escapeText(reference.title)}</span></span>`
+    `<span class="ctx-chip session-ref-chip" data-session-ref-id="${escapeText(reference.sessionId)}" title="${escapeText(reference.title)}">${SESSION_REF_ICON}<span>${escapeText(reference.title)}</span></span>`
   ).join("");
   const existing = el.querySelector<HTMLElement>(":scope > .user-chips");
   if (!fileHtml && !sessionRefHtml) {
@@ -3000,6 +3479,7 @@ function refreshUserChipsFromText(el: HTMLElement, text: string): void {
   }
   const container = existing ?? document.createElement("div");
   container.className = "user-chips";
+  delete container.dataset.editing;
   container.innerHTML = `${fileHtml}${sessionRefHtml}`;
   if (!existing) {
     const images = el.querySelector(":scope > .user-images");
@@ -3024,12 +3504,13 @@ function cancelUserEdit(el: HTMLElement): void {
   el.querySelector(".user-actions")?.remove();
   const pen = messageAction(el, ".turn-edit-btn");
   if (pen) pen.hidden = false;
+  conversationFind.refresh({ scroll: false, forceDuringGeneration: true });
 }
 
 function setEditSubmitting(el: HTMLElement, pending: boolean): void {
   const ta = el.querySelector<HTMLTextAreaElement>(".user-edit");
   if (ta) ta.readOnly = pending;
-  for (const button of el.querySelectorAll<HTMLButtonElement>(".user-actions button, .image-remove")) {
+  for (const button of el.querySelectorAll<HTMLButtonElement>(".user-actions button, .image-remove, .session-ref-remove")) {
     if (button.dataset.uedit !== "cancel") button.disabled = pending;
   }
 }
@@ -3052,11 +3533,7 @@ function submitUserEdit(el: HTMLElement, workspaceMode: "preserve" | "rewind"): 
     return;
   }
   if ((!text && !attachments.length) || !entityId || !Number.isFinite(rowId)) return;
-  let sessionRefs: SessionReference[] = [];
-  try {
-    const saved = JSON.parse(el.dataset.sessionRefs || "[]");
-    if (Array.isArray(saved)) sessionRefs = saved.filter((item): item is SessionReference => !!item && typeof item.sessionId === "string" && typeof item.title === "string");
-  } catch { /* Treat malformed DOM state as no references. */ }
+  const sessionRefs = editRemainingSessionRefs(el);
   const commandId = crypto.randomUUID();
   const request = { type: "editLast", sessionId: el.dataset.sessionId, viewGen, editRequestId: el.dataset.editRequestId, commandId,
     text, sessionRefs, rowId, entityId, workspaceMode, attachments };
@@ -4048,6 +4525,18 @@ function addPermissionCard(data: {
       });
     });
   });
+  el.addEventListener("keydown", (event) => {
+    if (el.classList.contains("resolved") || event.isComposing || event.keyCode === 229) return;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown" || event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      const btns = [...el.querySelectorAll<HTMLButtonElement>("button[data-opt]:not(:disabled)")];
+      const idx = btns.indexOf(document.activeElement as HTMLButtonElement);
+      if (btns.length > 1 && idx >= 0) {
+        event.preventDefault();
+        const delta = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+        btns[(idx + delta + btns.length) % btns.length].focus();
+      }
+    }
+  });
   workBody(fold).appendChild(el);
   setStatus("busy", t("等待确认"));
   announcePrompt(el, follow);
@@ -4158,6 +4647,25 @@ function addUserInputCard(data: {
     "click",
     () => finish("decline")
   );
+  el.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229 || el.classList.contains("resolved")) return;
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && answers.complete()) {
+      event.preventDefault();
+      finish("accept", answers.content());
+      return;
+    }
+    if (["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(event.key)) {
+      const active = document.activeElement as HTMLButtonElement | null;
+      const group = active?.closest<HTMLElement>(".ask-actions");
+      if (!active || !group || !el.contains(group)) return;
+      const buttons = [...group.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+      const idx = buttons.indexOf(active);
+      if (idx < 0 || buttons.length < 2) return;
+      event.preventDefault();
+      const delta = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+      buttons[(idx + delta + buttons.length) % buttons.length].focus();
+    }
+  });
   const follow = stickToBottom;
   attachMessage(el);
   setStatus("busy", t("等待你的选择"));
@@ -5538,6 +6046,7 @@ function settleReplyFooters(tailRunning = false): void {
     if (anchor && hasAssistantProse) ensureReplyFooter(anchor, undefined, false);
   }
   syncTurnSpeedFooters();
+  syncTurnActionButtons();
   // Completion may create reply footers after the history's first folding pass.
   // Reapply turn visibility so newly added copy/time controls stay inside the
   // same folded turn instead of appearing as orphan actions below the fold bar.
@@ -5863,10 +6372,38 @@ function wireCopyButtons(root: HTMLElement): void {
     btn.classList.add("msg-copy");
     const setCopyLabel = () => {
       const label = t(btn.dataset.copied === "1" ? "已复制" : "复制");
-      btn.title = label;
+      setTitled(btn, label);
       btn.setAttribute("aria-label", label);
     };
     setCopyLabel();
+    const toolbar = btn.closest<HTMLElement>(".code-toolbar");
+    if (toolbar) {
+      let actions = toolbar.querySelector<HTMLElement>(":scope > .code-toolbar-actions");
+      if (!actions) {
+        actions = document.createElement("span");
+        actions.className = "code-toolbar-actions";
+        btn.replaceWith(actions);
+        actions.append(btn);
+      }
+      let insertBtn = actions.querySelector<HTMLButtonElement>(":scope > .insert-code-btn");
+      if (!insertBtn) {
+        insertBtn = document.createElement("button");
+        insertBtn.type = "button";
+        insertBtn.className = "msg-copy insert-code-btn";
+        insertBtn.innerHTML = INSERT_CODE_ICON;
+        insertBtn.addEventListener("click", () => {
+          const block = insertBtn!.closest(".code-block");
+          const code = block?.querySelector("code")?.textContent ?? "";
+          if (!code) return;
+          const langText = block?.querySelector(".code-lang")?.textContent?.trim();
+          post({ type: "insertCode", text: code, ...(langText && langText !== "code" ? { codeLanguage: langText } : {}) });
+        });
+        actions.prepend(insertBtn);
+      }
+      const insertLabel = t("插入到编辑器");
+      setTitled(insertBtn, insertLabel);
+      insertBtn.setAttribute("aria-label", insertLabel);
+    }
     if (btn.dataset.bound) return;
     btn.dataset.bound = "1";
     btn.innerHTML = COPY_ICON;
@@ -5920,6 +6457,8 @@ function markSessionRunning(sessionId: string, running: boolean): void {
 
 function sessionActionBusyLabel(action: SessionAction): string {
   switch (action) {
+    case "pin": return t("正在置顶");
+    case "unpin": return t("正在取消置顶");
     case "rename": return t("正在重命名");
     case "archive": return t("正在归档");
     case "unarchive": return t("正在恢复");
@@ -5929,6 +6468,8 @@ function sessionActionBusyLabel(action: SessionAction): string {
 
 function sessionActionLabel(action: SessionAction): string {
   switch (action) {
+    case "pin": return "置顶";
+    case "unpin": return "取消置顶";
     case "rename": return "重命名";
     case "archive": return "归档";
     case "unarchive": return "恢复";
@@ -5939,8 +6480,15 @@ function sessionActionLabel(action: SessionAction): string {
 function sessionActionButton(action: SessionAction, label: string, pending?: SessionAction): string {
   const busy = pending === action;
   const disabled = pending !== undefined;
-  const aria = busy ? ` aria-label="${escapeText(sessionActionBusyLabel(action))}" aria-busy="true"` : "";
-  return `<button type="button" data-act="${action}"${disabled ? " disabled" : ""}${busy ? ` data-pending="1"${aria}` : ""}><span class="session-action-label">${t(label)}</span><span class="session-action-dots" aria-hidden="true"${busy ? "" : " hidden"}><i></i><i></i><i></i></span></button>`;
+  const iconOnly = action === "pin" || action === "unpin";
+  const textLabel = t(label);
+  const classes = iconOnly ? ` class="oi-act-icon${action === "unpin" ? " is-pinned" : ""}"` : "";
+  const titleAttr = iconOnly ? ` title="${escapeText(textLabel)}"` : "";
+  const aria = busy
+    ? ` aria-label="${escapeText(sessionActionBusyLabel(action))}" aria-busy="true"`
+    : iconOnly ? ` aria-label="${escapeText(textLabel)}"` : "";
+  const content = iconOnly ? lucideIcon("pin", { size: 12, strokeWidth: 1.6 }) : textLabel;
+  return `<button type="button"${classes} data-act="${action}"${titleAttr}${disabled ? " disabled" : ""}${busy ? ` data-pending="1"${aria}` : aria}><span class="session-action-label">${content}</span><span class="session-action-dots" aria-hidden="true"${busy ? "" : " hidden"}><i></i><i></i><i></i></span></button>`;
 }
 
 function beginSessionAction(sessionId: string, action: SessionAction, requestId = `session-action-${++sessionActionRequestSequence}`): string {
@@ -5971,7 +6519,7 @@ function restoreOverlayTrigger(): void {
 
 function overlayItemButtons(): HTMLButtonElement[] {
   const list = overlay.classList.contains("open") ? overlayList : popoverList;
-  return [...list.querySelectorAll<HTMLButtonElement>(":scope > button.overlay-item:not([disabled])")];
+  return [...list.querySelectorAll<HTMLButtonElement>(":scope > button.overlay-item:not([disabled]), :scope > .overlay-item:not(.disabled) > button.oi-select:not([disabled])")];
 }
 
 function focusOverlayItem(index: number): void {
@@ -5985,7 +6533,10 @@ function focusOverlayItem(index: number): void {
 function moveOverlayItem(delta: number): void {
   const items = overlayItemButtons();
   if (!items.length) return;
-  const activeItem = (document.activeElement as Element | null)?.closest<HTMLButtonElement>("button.overlay-item") ?? null;
+  const activeRow = (document.activeElement as Element | null)?.closest<HTMLElement>(".overlay-item") ?? null;
+  const activeItem = activeRow
+    ? (activeRow instanceof HTMLButtonElement ? activeRow : activeRow.querySelector<HTMLButtonElement>(":scope > button.oi-select"))
+    : null;
   const current = activeItem ? items.indexOf(activeItem) : -1;
   const start = current === -1 ? (delta > 0 ? -1 : items.length) : current;
   focusOverlayItem(start + delta);
@@ -6160,7 +6711,7 @@ function rebuildOverlay(query: string, resetScroll = false): void {
   const firstVisibleId = firstVisibleRow?.dataset.itemId;
   const firstVisibleOffset = firstVisibleRow ? firstVisibleRow.getBoundingClientRect().top - listTop : 0;
   const focused = document.activeElement as HTMLElement | null;
-  const focusedRow = focused?.closest<HTMLButtonElement>(".overlay-item[data-item-id]");
+  const focusedRow = focused?.closest<HTMLElement>(".overlay-item[data-item-id]");
   const focusedId = focusedRow?.parentElement === listEl ? focusedRow.dataset.itemId : undefined;
   const focusedAction = focused?.dataset?.act;
   const restoreFallbackFocus = () => {
@@ -6173,6 +6724,11 @@ function rebuildOverlay(query: string, resetScroll = false): void {
 
   if (overlayMode === "sessions") {
     const ranked = [...sessions].sort((a, b) => {
+      if (!renderedArchived) {
+        const ap = a.pinned ? 1 : 0;
+        const bp = b.pinned ? 1 : 0;
+        if (bp !== ap) return bp - ap;
+      }
       const ar = sessionIsRunning(a) ? 1 : 0;
       const br = sessionIsRunning(b) ? 1 : 0;
       return br - ar;
@@ -6184,6 +6740,7 @@ function rebuildOverlay(query: string, resetScroll = false): void {
         title: s.title || t("Untitled"),
         sub: [s.model?.modelId, relativeTime(s.updatedAt)].filter(Boolean).join(" · "),
         running: sessionIsRunning(s),
+        pinned: !renderedArchived && !!s.pinned,
         payload: s.sessionId,
       }));
   } else if (showingModels) {
@@ -6248,6 +6805,10 @@ function rebuildOverlay(query: string, resetScroll = false): void {
   }
 
   let lastGroup = "";
+  const hasPinnedSessionSplit = overlayMode === "sessions" && !renderedArchived
+    && overlayItems.some(item => item.pinned)
+    && overlayItems.some(item => !item.pinned);
+  let lastSessionSection = "";
   overlayItems.forEach((item, idx) => {
     if (showingModels) {
       const group = item.sub ?? "";
@@ -6258,12 +6819,23 @@ function rebuildOverlay(query: string, resetScroll = false): void {
         listEl.appendChild(header);
         lastGroup = group;
       }
+    } else if (hasPinnedSessionSplit) {
+      const section = item.pinned ? "已置顶" : "最近会话";
+      if (section !== lastSessionSection) {
+        const header = document.createElement("div");
+        header.className = "overlay-group";
+        header.textContent = t(section);
+        listEl.appendChild(header);
+        lastSessionSection = section;
+      }
     }
-    const el = document.createElement("button");
-    el.type = "button";
+    const isSessionRow = overlayMode === "sessions";
+    const el: HTMLElement = isSessionRow ? document.createElement("div") : document.createElement("button");
+    if (el instanceof HTMLButtonElement) el.type = "button";
     el.dataset.itemId = item.id;
     el.className =
       "overlay-item" +
+      (isSessionRow ? " overlay-session-row" : "") +
       (item.disabled ? " disabled" : "") +
       ((overlayMode === "sessions" && item.id === currentSessionId) ||
       (overlayMode === "models" && item.id === currentModelLabel) ||
@@ -6274,15 +6846,19 @@ function rebuildOverlay(query: string, resetScroll = false): void {
     const body =
       showingModels
         ? `<div class="oi-title">${escapeText(item.title)}</div>`
-        : `<div class="oi-title">${escapeText(item.title)}${
+        : `<div class="oi-title">${
+            isSessionRow && item.pinned ? `<span class="oi-pin" aria-hidden="true">${lucideIcon("pin", { size: 11, strokeWidth: 1.6 })}</span>` : ""
+          }<span class="oi-title-text">${escapeText(item.title)}</span>${
             item.running ? `<span class="oi-live">${t("运行中")}</span>` : ""
           }</div><div class="oi-sub">${escapeText(item.sub ?? "")}</div>`;
-    if (overlayMode === "sessions") {
+    if (isSessionRow) {
       const archived = renderedArchived;
       const pendingAction = pendingSessionActions.get(item.id)?.action;
-      el.innerHTML = `<div class="oi-row"><div class="oi-main">${body}</div><div class="oi-actions">
-        ${pendingAction ? sessionActionButton(pendingAction, sessionActionLabel(pendingAction), pendingAction) : `${archived ? "" : sessionActionButton("rename", "重命名")}${sessionActionButton(archived ? "unarchive" : "archive", archived ? "恢复" : "归档")}${archived ? sessionActionButton("delete", "删除") : ""}`}
-      </div></div>`;
+      const pinAct: SessionAction = item.pinned ? "unpin" : "pin";
+      el.innerHTML = `<button type="button" class="oi-select"${item.disabled ? " disabled" : ""}><div class="oi-main">${body}</div></button><div class="oi-actions">
+        ${pendingAction ? sessionActionButton(pendingAction, sessionActionLabel(pendingAction), pendingAction) : `${archived ? "" : sessionActionButton(pinAct, sessionActionLabel(pinAct))}${archived ? "" : sessionActionButton("rename", "重命名")}${sessionActionButton(archived ? "unarchive" : "archive", archived ? "恢复" : "归档")}${archived ? sessionActionButton("delete", "删除") : ""}`}
+      </div>`;
+      if (item.disabled) el.setAttribute("aria-disabled", "true");
       if (pendingAction) {
         el.setAttribute("aria-busy", "true");
         el.dataset.operationPending = "1";
@@ -6297,34 +6873,47 @@ function rebuildOverlay(query: string, resetScroll = false): void {
           const requestId = `session-action-${++sessionActionRequestSequence}`;
           if (act === "rename") {
             post({ type: "renameSession", sessionId: id, title: item.title, actionRequestId: requestId });
-          } else if (act === "archive" || act === "unarchive" || act === "delete") {
+          } else if (act === "pin" || act === "unpin" || act === "archive" || act === "unarchive" || act === "delete") {
             beginSessionAction(id, act, requestId);
             post({
-              type: act === "archive" ? "archiveSession" : act === "unarchive" ? "unarchiveSession" : "deleteSession",
+              type: act === "pin" ? "pinSession"
+                : act === "unpin" ? "unpinSession"
+                : act === "archive" ? "archiveSession"
+                : act === "unarchive" ? "unarchiveSession"
+                : "deleteSession",
               sessionId: id,
               actionRequestId: requestId,
             });
           }
         });
       });
+      el.addEventListener("click", (ev) => {
+        if (item.disabled || (ev.target as Element | null)?.closest(".oi-actions")) return;
+        selectOverlay(idx);
+      });
     } else if (overlayMode === "mode") {
       el.innerHTML = `<div class="oi-mode">${modeIcon(item.id)}<div class="oi-main">${body}</div></div>`;
+      if (el instanceof HTMLButtonElement) el.disabled = !!item.disabled;
+      el.addEventListener("click", () => selectOverlay(idx));
     } else if (overlayMode === "thought") {
       el.innerHTML = `<div class="oi-title"><span class="thought-mark">${escapeText(thoughtMark(item.id))}</span>${escapeText(item.title)}</div><div class="oi-sub">${escapeText(item.sub ?? "")}</div>`;
+      if (el instanceof HTMLButtonElement) el.disabled = !!item.disabled;
+      el.addEventListener("click", () => selectOverlay(idx));
     } else {
       el.innerHTML = body;
+      if (el instanceof HTMLButtonElement) el.disabled = !!item.disabled;
+      el.addEventListener("click", () => selectOverlay(idx));
     }
-    el.disabled = !!item.disabled;
-    el.addEventListener("click", () => selectOverlay(idx));
     listEl.appendChild(el);
   });
   placePicker();
   if (focusedId !== undefined) {
     const buttons = overlayItemButtons();
-    const row = buttons.find(button => button.dataset.itemId === focusedId);
-    const action = focusedAction && [...(row?.querySelectorAll<HTMLButtonElement>("button[data-act]:not([disabled])") ?? [])]
+    const row = buttons.find(button => (button.closest<HTMLElement>(".overlay-item") ?? button).dataset.itemId === focusedId);
+    const rowHost = row?.closest<HTMLElement>(".overlay-item") ?? row;
+    const action = focusedAction && [...(rowHost?.querySelectorAll<HTMLButtonElement>("button[data-act]:not([disabled])") ?? [])]
       .find(button => button.dataset.act === focusedAction);
-    const target = action || row || buttons.find(button => button.classList.contains("active")) || buttons[0];
+    const target = action || row || buttons.find(button => (button.closest<HTMLElement>(".overlay-item") ?? button).classList.contains("active")) || buttons[0];
     if (target) {
       target.focus({ preventScroll: true });
       target.scrollIntoView({ block: "nearest" });
@@ -6373,6 +6962,7 @@ function selectOverlay(idx: number): void {
     if (modelChip.disabled || holdStreams || !sessionConnected || !currentSessionId) return;
     currentModelLabel = `${m.providerId}/${m.modelId}`;
     displayedModelId = m.modelId;
+    displayedProviderId = m.providerId;
     refreshModelChipLabel();
     modelChip.title = `${providerGroup(m)} / ${m.modelId}`;
     post({ type: "selectModel", providerId: m.providerId, modelId: m.modelId, sessionId: currentSessionId, viewGen });
@@ -7079,7 +7669,7 @@ function restoreHistoryEditors(editors: ReturnType<typeof captureHistoryEditors>
       // the source chat's composer rather than attaching it to another question.
       const text = saved.node.querySelector<HTMLTextAreaElement>(".user-edit")?.value ?? "";
       const draft = { sessionId: saved.owner, text, attachments: editRemainingAttachments(saved.node),
-        sessionRefs: parsePromptDisplay(saved.node.dataset.serverText || "").sessionRefs };
+        sessionRefs: editRemainingSessionRefs(saved.node) };
       if (saved.node.dataset.editSubmissionId) detachedEditDrafts.set(saved.node.dataset.editSubmissionId, draft);
       else recoverInput(draft);
       continue;
@@ -7906,6 +8496,13 @@ function toggleUsagePanel(): void {
   applyUsageVisibility();
 }
 contextMeter.addEventListener("click", toggleUsagePanel);
+usageRefreshBtn.addEventListener("click", () => {
+  if (quotaRefreshRequestId) return;
+  hideTooltip();
+  quotaRefreshRequestId = `quota-refresh-${++quotaRefreshSeq}`;
+  syncUsageRefreshButton();
+  post({ type: "refreshQuota", requestId: quotaRefreshRequestId });
+});
 railToggle.addEventListener("click", () => {
   releaseCompletedReveal();
   rememberRailOpen(!questionRailOpen);
@@ -8568,7 +9165,34 @@ function maybeActivateTypedCommand(): void {
   activateCommand(entry.name);
 }
 
-input.addEventListener("compositionend", () => {
+input.addEventListener("beforeinput", (event) => {
+  // Align with desktop slash-command-leading-dunhao-alias: typing Chinese "、"
+  // as the very first character of the composer immediately normalizes to "/".
+  if (
+    !activeCommand &&
+    event.cancelable &&
+    event.inputType === "insertText" &&
+    event.data === "、" &&
+    input.selectionStart === 0
+  ) {
+    event.preventDefault();
+    input.setRangeText("/", 0, input.selectionEnd, "end");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+});
+
+input.addEventListener("compositionend", (event) => {
+  if (
+    !activeCommand &&
+    event.data === "、" &&
+    input.selectionStart === 1 &&
+    input.selectionEnd === 1 &&
+    input.value.startsWith("、")
+  ) {
+    input.setRangeText("/", 0, 1, "end");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    return;
+  }
   maybeActivateTypedCommand();
   renderSlashMenu();
 });
@@ -8605,10 +9229,16 @@ input.addEventListener("keydown", (e) => {
       && (e.key === "ArrowUp" || e.key === "ArrowDown")
       && input.selectionStart === input.selectionEnd) {
     if (!inputHistory && e.key === "ArrowUp" && input.value === "") {
-      const texts = [...messagesEl.querySelectorAll<HTMLElement>(".message.user:not(.queued)")]
+      const rawTexts = [...messagesEl.querySelectorAll<HTMLElement>(".message.user:not(.queued)")]
         .filter(node => node.dataset.sessionId === currentSessionId)
         .map(node => parsePromptDisplay(node.dataset.rawText || "").body)
         .filter(text => text.trim() && !isCompactCommand(text));
+      // Collapse consecutive trim-equal duplicates (A, A -> A) while preserving A, B, A.
+      const texts: string[] = [];
+      for (const text of rawTexts) {
+        if (texts.length && texts[texts.length - 1].trim() === text.trim()) continue;
+        texts.push(text);
+      }
       if (texts.length) inputHistory = { texts, index: texts.length, original: input.value };
     }
     const history = inputHistory;
@@ -8823,6 +9453,7 @@ document.getElementById("pending-action")!.addEventListener("click", () => {
 });
 languageSelect.value = document.documentElement.dataset.languageSetting || "auto";
 function closeSettings(): void {
+  flushPendingModelAbbreviations();
   settingsMenu.hidden = true;
   settingsButton.setAttribute("aria-expanded", "false");
 }
@@ -8833,9 +9464,15 @@ function settingsFocusables(): HTMLElement[] {
   });
 }
 settingsButton.addEventListener("click", () => {
-  settingsMenu.hidden = !settingsMenu.hidden;
-  settingsButton.setAttribute("aria-expanded", String(!settingsMenu.hidden));
-  if (!settingsMenu.hidden) defaultSessionModelSelect.focus();
+  const opening = settingsMenu.hidden;
+  if (!opening) flushPendingModelAbbreviations();
+  settingsMenu.hidden = !opening;
+  settingsButton.setAttribute("aria-expanded", String(opening));
+  if (opening) {
+    selectedAbbrTargetId = "";
+    syncModelAbbreviationControls();
+    defaultSessionModelSelect.focus();
+  }
 });
 languageSelect.addEventListener("change", () => {
   post({ type: "setLanguage", language: languageSelect.value });
@@ -8846,9 +9483,41 @@ for (const checkbox of desktopPluginsInputs) checkbox.addEventListener("change",
 });
 const modelInitialsOnlyInput = document.getElementById("model-initials-only") as HTMLInputElement | null;
 modelInitialsOnlyInput?.addEventListener("change", () => {
+  flushPendingModelAbbreviations();
   document.documentElement.dataset.modelInitialsOnly = String(modelInitialsOnlyInput.checked);
   refreshModelChipLabel();
   post({ type: "setModelInitialsOnly", enabled: modelInitialsOnlyInput.checked });
+});
+modelAbbrSelect?.addEventListener("change", () => {
+  const nextTargetId = modelAbbrSelect.value;
+  commitModelAbbreviation("current");
+  selectedAbbrTargetId = nextTargetId;
+  syncModelAbbreviationControls();
+});
+modelAbbrCurrentInput?.addEventListener("input", () => {
+  const active = activeModelAbbreviationTarget().active;
+  if (!active) return;
+  if (!editingCurrentAbbrKey) editingCurrentAbbrKey = active.saveKey;
+  draftModelAbbrCurrent = modelAbbrCurrentInput.value;
+  refreshModelChipLabel();
+});
+modelAbbrCurrentInput?.addEventListener("change", () => commitModelAbbreviation("current"));
+modelAbbrCurrentInput?.addEventListener("blur", () => commitModelAbbreviation("current"));
+modelAbbrCurrentInput?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  commitModelAbbreviation("current");
+});
+modelAbbrDefaultInput?.addEventListener("input", () => {
+  draftModelAbbrDefault = modelAbbrDefaultInput.value;
+  refreshModelChipLabel();
+});
+modelAbbrDefaultInput?.addEventListener("change", () => commitModelAbbreviation("default"));
+modelAbbrDefaultInput?.addEventListener("blur", () => commitModelAbbreviation("default"));
+modelAbbrDefaultInput?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  commitModelAbbreviation("default");
 });
 const showTurnSpeedInput = document.getElementById("show-turn-speed") as HTMLInputElement | null;
 showTurnSpeedInput?.addEventListener("change", () => {
@@ -8920,6 +9589,7 @@ document.addEventListener("pointerdown", event => {
 }, true);
 settingsMenu.addEventListener("keydown", event => {
   if (event.key === "Escape") {
+    if (event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     event.stopPropagation();
     closeSettings();
@@ -8942,9 +9612,18 @@ settingsMenu.addEventListener("keydown", event => {
 function applyInterfaceLanguage(language: string, setting: LanguageSetting): void {
   setUiLanguage(resolveUiLanguage(language, "en"));
   activityControls.render();
+  conversationFind.relocalize();
+  paintWorkingIndicator();
+  syncUsageRefreshButton();
   document.documentElement.lang = language;
   languageSelect.value = setting;
   renderImageDrafts(); refreshImageLabels(); renderComposerChips(); renderSelectedSkills();
+  for (const removeBtn of messagesEl.querySelectorAll<HTMLButtonElement>(".session-ref-chip .session-ref-remove")) {
+    const chip = removeBtn.closest<HTMLElement>(".session-ref-chip");
+    const label = chip?.dataset.removed === "1" ? t("恢复会话引用") : t("移除会话引用");
+    removeBtn.title = label;
+    removeBtn.setAttribute("aria-label", label);
+  }
   refreshPendingAction();
   // Refresh only extension-owned controls. Chat text, question choices, tool
   // input/output, drafts and session names remain untouched.
@@ -8999,6 +9678,17 @@ function applyInterfaceLanguage(language: string, setting: LanguageSetting): voi
     time.title = new Date(Number(time.dataset.sentAt)).toLocaleString(getUiLanguage(), { hour12: false });
   }
   syncTurnSpeedFooters();
+  syncTurnActionButtons();
+  for (const copyBtn of document.querySelectorAll<HTMLButtonElement>(".copy-btn")) {
+    const label = t(copyBtn.dataset.copied === "1" ? "已复制" : "复制");
+    setTitled(copyBtn, label);
+    copyBtn.setAttribute("aria-label", label);
+  }
+  for (const insertBtn of document.querySelectorAll<HTMLButtonElement>(".insert-code-btn")) {
+    const label = t("插入到编辑器");
+    setTitled(insertBtn, label);
+    insertBtn.setAttribute("aria-label", label);
+  }
   applyControlFold();
   refreshModelChipLabel();
   renderNewSessionSettings();
@@ -9097,6 +9787,36 @@ document.getElementById("setup-close")!.addEventListener("click", hideSetup);
 
 window.addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+    if (document.getElementById("image-preview")) return;
+    if (overlay.classList.contains("open")) {
+      e.preventDefault();
+      overlaySearch.focus();
+      overlaySearch.select();
+      return;
+    }
+    if (setupEl.classList.contains("open")) return;
+    e.preventDefault();
+    const sel = window.getSelection();
+    const selectedText = sel && !sel.isCollapsed && sel.anchorNode && messagesEl.contains(sel.anchorNode)
+      ? sel.toString().trim()
+      : "";
+    const initial = selectedText && !selectedText.includes("\n") && selectedText.length <= 120 ? selectedText : undefined;
+    conversationFind.open(initial);
+    return;
+  }
+  if (e.key === "F3" && conversationFind.isOpen()) {
+    if (
+      document.getElementById("image-preview") ||
+      overlay.classList.contains("open") ||
+      setupEl.classList.contains("open") ||
+      !settingsMenu.hidden
+    ) return;
+    e.preventDefault();
+    if (e.shiftKey) conversationFind.prev();
+    else conversationFind.next();
+    return;
+  }
   if (e.key !== "Escape") return;
   if (!settingsMenu.hidden) {
     if (settingsMenu.contains(document.activeElement)) return;
@@ -9114,7 +9834,35 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     return;
   }
+  if (conversationFind.close(true)) {
+    e.preventDefault();
+    return;
+  }
   hideSetup();
+});
+
+const conversationFind = createConversationFind({
+  messagesEl,
+  findBar: findBarEl,
+  input: findInputEl,
+  countEl: findCountEl,
+  prevBtn: findPrevBtn,
+  nextBtn: findNextBtn,
+  closeBtn: findCloseBtn,
+  triggerBtn: findTriggerBtn,
+  expandElement: (el) => {
+    if (el.classList.contains("turn-hidden")) expandTurn(el);
+    if (el.classList.contains("question-collapsed")) syncQuestionFoldControl(el, true);
+  },
+  onBeforeOpen: () => {
+    if (!settingsMenu.hidden) closeSettings();
+    closePicker();
+    activityControls.close(false);
+  },
+  isGenerating: () => isGenerating,
+  syncChrome: syncMessagesChrome,
+  scrollMarginTop: () => messagesChromeTop(),
+  scrollMarginBottom: () => Math.max(96, Math.ceil(messagesEl.getBoundingClientRect().bottom - composerChromeTop()) + 10),
 });
 
 const activityControls = conversationActivityControls(
@@ -9124,6 +9872,8 @@ const activityControls = conversationActivityControls(
     syncMessagesChrome();
     scrollToBottom();
   },
+  (workId, requestId) => post({ type: "readBackgroundBashOutput", sessionId: currentSessionId, workId, requestId }),
+  workId => post({ type: "openBackgroundBashOutputFile", sessionId: currentSessionId, workId }),
 );
 
 window.addEventListener("message", (event) => {
@@ -9155,6 +9905,8 @@ window.addEventListener("message", (event) => {
       }
       if (msg.sessionId) conversationSessionId = msg.sessionId;
       if (msg.kind === "created" || msg.sessionId !== currentSessionId) {
+        currentApiRetry = null;
+        pendingTurnActionRequestId = "";
         modelMarks = [];
         activityControls.reset();
         applyGoalState(null);
@@ -9180,6 +9932,7 @@ window.addEventListener("message", (event) => {
       if (typeof msg.viewGen === "number") viewGen = msg.viewGen;
       sessionConnected = true;
       updateComposerActions();
+      syncTurnActionButtons();
       setStatus("idle", "");
       renderSlashMenu();
       break;
@@ -9227,6 +9980,27 @@ window.addEventListener("message", (event) => {
       if (msg.message) {
         activityControls.stopSettled(msg.workId);
         showToast(msg.message);
+      }
+      break;
+    case "background_bash_output":
+      if (msg.sessionId !== currentSessionId || typeof msg.workId !== "string" || !msg.result) break;
+      activityControls.receiveBashOutput(
+        msg.workId,
+        msg.result as BackgroundBashOutputResult,
+        typeof msg.requestId === "string" ? msg.requestId : undefined,
+      );
+      break;
+    case "quota_refresh_complete":
+      if (msg.requestId && quotaRefreshRequestId && msg.requestId !== quotaRefreshRequestId) break;
+      quotaRefreshRequestId = "";
+      syncUsageRefreshButton();
+      if (msg.superseded) break;
+      if (msg.ok === false) {
+        showToast(msg.message ? t("额度刷新失败：{0}", { 0: msg.message }) : t("额度刷新失败"));
+      } else if (msg.hasQuota === false) {
+        showToast(t("当前模型暂无可刷新的套餐额度"));
+      } else {
+        showToast(t("额度已刷新"));
       }
       break;
     case "goal_state": {
@@ -9351,6 +10125,7 @@ window.addEventListener("message", (event) => {
           }
           startWorkTicker();
           setConnStatus("busy", t("生成中"));
+          syncTurnActionButtons();
           updateComposerActions();
         } else {
           if (currentSessionId) runningSessions.delete(currentSessionId);
@@ -9363,6 +10138,7 @@ window.addEventListener("message", (event) => {
           showToast(t("会话已恢复"));
         }
         syncTurnSpeedFooters();
+        conversationFind.refresh({ scroll: false, forceDuringGeneration: true });
       }
       break;
     case "history_load_failed":
@@ -9376,6 +10152,7 @@ window.addEventListener("message", (event) => {
       if (msg.turnSpeeds && typeof msg.turnSpeeds === "object") turnSpeeds = { ...turnSpeeds, ...msg.turnSpeeds };
       if (msg.turnSpeedRoots && typeof msg.turnSpeedRoots === "object") turnSpeedRoots = { ...turnSpeedRoots, ...msg.turnSpeedRoots };
       prependHistory(msg.items ?? [], !!msg.more);
+      conversationFind.refresh({ scroll: false, forceDuringGeneration: true });
       if (msg.jumpId) {
         pendingJump = "";
         const target = messagesEl.querySelector(
@@ -9388,6 +10165,8 @@ window.addEventListener("message", (event) => {
       loadedHistory = [];
       turnSpeeds = {};
       turnSpeedRoots = {};
+      currentApiRetry = null;
+      pendingTurnActionRequestId = "";
       currentQueue = undefined;
       queueZoneEl.replaceChildren();
       queueZoneEl.hidden = true;
@@ -9398,8 +10177,12 @@ window.addEventListener("message", (event) => {
       previewRequests.clear();
       previewResults.clear();
       localTurnFiles.clear();
+      activityControls.reset();
       emptyState();
+      conversationFind.close(false);
       currentAssistantEl = null;
+      syncTurnActionButtons();
+      paintWorkingIndicator();
       setSessionTitle(t("新会话"));
       break;
     case "conversation_sync":
@@ -9501,6 +10284,9 @@ window.addEventListener("message", (event) => {
       resumeWorkFollow = false;
       applyGoalState(null);
       activityControls.reset();
+      currentApiRetry = null;
+      pendingTurnActionRequestId = "";
+      conversationFind.reset();
       loadedHistory = [];
       turnSpeeds = {};
       turnSpeedRoots = {};
@@ -9546,24 +10332,34 @@ window.addEventListener("message", (event) => {
       break;
     case "assistant_text":
       if (holdStreams) break;
+      if (currentApiRetry) { currentApiRetry = null; paintWorkingIndicator(); }
       startAssistantMessage();
       appendAssistantDelta(msg.text ?? "");
       noteActivity("answer");
       break;
     case "assistant_text_delta":
       if (holdStreams) break;
+      if (currentApiRetry && msg.streaming !== false && (msg.fullText || msg.delta)) {
+        currentApiRetry = null;
+        paintWorkingIndicator();
+      }
       appendAssistantDelta(msg.fullText ?? msg.delta ?? "", msg.partId, msg.authoritative, msg.streaming ?? true);
       acknowledgeFirstOutput(msg);
       if (msg.streaming !== false) noteActivity("answer");
       break;
     case "assistant_reasoning_delta":
       if (holdStreams) break;
+      if (currentApiRetry && msg.streaming !== false && (msg.fullText || msg.delta)) {
+        currentApiRetry = null;
+        paintWorkingIndicator();
+      }
       appendReasoningDelta(msg.fullText ?? msg.delta ?? "", msg.partId, msg.authoritative, msg.streaming ?? true);
       acknowledgeFirstOutput(msg);
       if (msg.streaming !== false) noteActivity("reasoning");
       break;
     case "tool_call":
       if (holdStreams) break;
+      if (currentApiRetry) { currentApiRetry = null; paintWorkingIndicator(); }
       addToolCall(msg);
       if (isGenerating) noteActivity(messagesEl.querySelector(".work-fold[data-state='running'] .tool-call[data-tool-status='running']") ? "tool" : "waiting");
       break;
@@ -9582,6 +10378,7 @@ window.addEventListener("message", (event) => {
         ? `${msg.current.providerId}/${msg.current.modelId}`
         : "";
       displayedModelId = msg.current?.modelId ?? "";
+      displayedProviderId = msg.current?.providerId ?? "";
       refreshModelChipLabel();
       modelChip.title = msg.current
         ? `${msg.current.providerId} / ${msg.current.modelId}`
@@ -9600,6 +10397,7 @@ window.addEventListener("message", (event) => {
         renderUsagePanel();
       }
       renderNewSessionSettings();
+      syncModelAbbreviationControls();
       break;
     case "setup":
       if (typeof msg.viewGen === "number") viewGen = msg.viewGen;
@@ -9642,6 +10440,10 @@ window.addEventListener("message", (event) => {
       if (modelInitialsOnlyInput) modelInitialsOnlyInput.checked = msg.enabled;
       refreshModelChipLabel();
       break;
+    case "model_abbreviations":
+      modelAbbreviations = normalizeModelAbbreviations(msg.abbreviations);
+      refreshModelChipLabel();
+      break;
     case "show_turn_speed":
       if (typeof msg.enabled !== "boolean") break;
       showTurnSpeed = msg.enabled;
@@ -9663,10 +10465,24 @@ window.addEventListener("message", (event) => {
       if (changed) syncTurnSpeedFooters();
       break;
     }
+    case "openFind":
+      if (document.getElementById("image-preview")) break;
+      closeOverlay({ restoreTrigger: false });
+      closePicker();
+      hideSetup();
+      conversationFind.open();
+      break;
+    case "turn_action_complete":
+      if (msg.requestId && pendingTurnActionRequestId && msg.requestId !== pendingTurnActionRequestId) break;
+      pendingTurnActionRequestId = "";
+      syncTurnActionButtons();
+      break;
     case "openSettings":
       closeOverlay({ restoreTrigger: false });
       closePicker();
       hideSetup();
+      selectedAbbrTargetId = "";
+      syncModelAbbreviationControls();
       settingsMenu.hidden = false;
       settingsButton.setAttribute("aria-expanded", "true");
       if (msg.focus === "enable-desktop-plugins") {
@@ -9680,21 +10496,40 @@ window.addEventListener("message", (event) => {
       if (Array.isArray(msg.allowed)) for (const checkbox of desktopPluginsInputs) checkbox.checked = msg.allowed.includes(checkbox.dataset.desktopPlugin);
       break;
     case "status":
+      if (msg.status === "disconnected") {
+        currentApiRetry = null;
+        if (quotaRefreshRequestId) { quotaRefreshRequestId = ""; syncUsageRefreshButton(); }
+        if (pendingTurnActionRequestId) { pendingTurnActionRequestId = ""; }
+        activityControls.reset();
+        sessionConnected = false;
+        setGenerating(false);
+        removePendingEditPens();
+        settleWorkFolds("interrupted");
+        settleReplyFooters();
+        syncTurnActionButtons();
+        updateComposerActions();
+        break;
+      }
       if (msg.sessionId && msg.sessionId !== currentSessionId) break;
       if (holdStreams) break;
       if (msg.status === "stopping") {
+        currentApiRetry = null;
         setGenerating(true);
+        paintWorkingIndicator();
         noteActivity("stopping");
         updateComposerActions();
       } else if (msg.status === "running") {
+        currentApiRetry = normalizeApiRetry(msg.apiRetry);
         if (activityPhase === "stopping") { activityPhase = "waiting"; activitySince = Date.now(); }
         if (currentSessionId) runningSessions.add(currentSessionId);
         setGenerating(true);
+        paintWorkingIndicator();
         if (msg.message === "等待模型响应…") { ensureWaitingWorkFeedback(); noteActivity("waiting"); }
-        else paintActivity();
+        paintActivity();
         updateComposerActions();
       }
       else if (msg.status === "connecting" || msg.status === "resolving_credentials") {
+        currentApiRetry = null;
         sessionConnected = false;
         setGenerating(false);
         if (msg.phase === "starting" || msg.phase === "restoring") beginStartupWait(msg.phase, Number(msg.waitedSeconds) || 0);
@@ -9704,6 +10539,7 @@ window.addEventListener("message", (event) => {
         }
         updateComposerActions();
       } else if (msg.status === "completedSuccess" || msg.status === "completedInterrupted") {
+        currentApiRetry = null;
         announce(msg.status === "completedInterrupted" ? t("已停止") : t("回复已完成"));
         const revealStart = msg.status === "completedSuccess" && revealAfterCompletionArmed && stickToBottom;
         if (currentSessionId) runningSessions.delete(currentSessionId);
@@ -9714,21 +10550,28 @@ window.addEventListener("message", (event) => {
         settleWorkFolds(msg.status === "completedInterrupted" ? "interrupted" : "completed");
         settleReplyFooters();
         finalizeAssistantMessage();
+        conversationFind.refresh({ scroll: false, forceDuringGeneration: true });
         if (revealStart) {
           completionRevealPending = true;
           reconcileCompletedReveal();
           scheduleCompletedReveal();
         }
       } else if (msg.status === "exited") {
+        currentApiRetry = null;
+        if (quotaRefreshRequestId) { quotaRefreshRequestId = ""; syncUsageRefreshButton(); }
+        if (pendingTurnActionRequestId) { pendingTurnActionRequestId = ""; }
+        activityControls.reset();
         sessionConnected = false;
         clearStartupWait();
         setGenerating(false);
         removePendingEditPens();
         settleWorkFolds("interrupted");
         settleReplyFooters();
+        syncTurnActionButtons();
         setStatus("error", t("ZCode process exited"));
         if (!messagesEl.lastElementChild?.classList.contains("error")) addErrorMessage(msg.message || "ZCode process exited", undefined, false);
       } else if (msg.status === "error") {
+        currentApiRetry = null;
         clearStartupWait();
         setGenerating(false);
         removePendingEditPens();
@@ -9738,6 +10581,7 @@ window.addEventListener("message", (event) => {
         setStatus("error", t(errorGuidance(text).title));
         announce(t(errorGuidance(text).title));
         addErrorMessage(text);
+        conversationFind.refresh({ scroll: false, forceDuringGeneration: true });
       }
       break;
     case "sync_status":

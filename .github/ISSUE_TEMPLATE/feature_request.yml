@@ -1,0 +1,37 @@
+name: Feature Request / 功能建议
+description: 提出新功能或体验改进建议 / Suggest a feature or UX improvement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        本扩展定位为**轻量、稳定地在 VS Code 侧边栏复用 ZCode 桌面端**，原则上不搬运桌面端的重型管理后台或运营活动功能。
+        This extension focuses on lightweight, reliable chat inside the VS Code sidebar reusing ZCode Desktop, rather than duplicating heavy desktop management panels.
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点 / Use Case & Motivation
+      description: 希望解决什么实际问题？ / What workflow problem would this solve?
+    validations:
+      required: true
+  - type: dropdown
+    id: desktop_parity
+    attributes:
+      label: ZCode 桌面端是否已有类似功能？ / Does ZCode Desktop already have this?
+      options:
+        - 是，桌面端已有 / Yes, available in ZCode Desktop
+        - 否，这是 VS Code 专属建议 / No, VS Code-specific idea
+        - 不确定 / Not sure
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望表现 / Proposed Behavior
+      description: 你希望在侧边栏里怎样交互或展示？ / How should it behave in the sidebar?
+    validations:
+      required: true
+  - type: checkboxes
+    id: pr_willingness
+    attributes:
+      label: 贡献意愿（可选）/ Contribution (optional)
+      options:
+        - label: 如果方向确认一致，我愿意提交 PR 实现 / I am willing to submit a PR if the direction is aligned.

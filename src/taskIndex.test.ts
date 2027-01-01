@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { saveSessionRestoreIntent, loadSessionExecutionState, persistEmptySessionMode, disposeSqliteSnapshots, listSessionQuestions, loadTaskFlags, setTaskArchived, setTaskDeleted, SessionSyncError } from "./taskIndex";
+import { saveSessionRestoreIntent, loadSessionExecutionState, persistEmptySessionMode, disposeSqliteSnapshots, listSessionQuestions, loadTaskFlags, setTaskArchived, setTaskDeleted, setTaskPinned, SessionSyncError } from "./taskIndex";
 
 const os = require("os") as typeof import("os");
 const loader = require("module") as { _load(name: string, ...args: unknown[]): unknown };
@@ -104,9 +104,9 @@ test("native SQLite reads and durably updates ordinary task databases without sn
   db.close();
   questions(f.cli).close();
   const opened = observeNative(t);
-  assert.deepEqual(loadTaskFlags("/project"), { archived: [], deleted: [] });
+  assert.deepEqual(loadTaskFlags("/project"), { archived: [], deleted: [], pinned: [] });
   setTaskArchived("/project", "session", true);
-  assert.deepEqual(loadTaskFlags("/project"), { archived: ["session"], deleted: [] });
+  assert.deepEqual(loadTaskFlags("/project"), { archived: ["session"], deleted: [], pinned: [] });
   setTaskDeleted("/project", "session");
   const verify = new DatabaseSync(f.index);
   try {
@@ -193,7 +193,7 @@ test("native SQLite preserves database lock errors instead of bypassing them wit
   writer = tasks(f.index);
   writer.exec("BEGIN EXCLUSIVE; UPDATE tasks SET archived=1");
   const opened = observeNative(t);
-  assert.deepEqual(loadTaskFlags("/project"), { archived: [], deleted: [] });
+  assert.deepEqual(loadTaskFlags("/project"), { archived: [], deleted: [], pinned: [] });
   assert.throws(() => setTaskArchived("/project", "session", false), /locked/i);
   assert.ok(opened.every(open => open.file === f.index));
   assert.deepEqual(fs.readdirSync(f.temp), []);
@@ -217,7 +217,7 @@ test("corrupt databases are rejected without constructing a misleading snapshot"
   // A sidecar alone must not turn every SQLite error into a snapshot fallback.
   fs.writeFileSync(f.index + "-wal", "not a WAL");
   const opened = observeNative(t);
-  assert.deepEqual(loadTaskFlags("/project"), { archived: [], deleted: [] });
+  assert.deepEqual(loadTaskFlags("/project"), { archived: [], deleted: [], pinned: [] });
   assert.throws(() => setTaskArchived("/project", "session", true), /not a database/i);
   assert.ok(opened.every(open => open.file === f.index));
   assert.deepEqual(fs.readdirSync(f.temp), []);
@@ -481,4 +481,44 @@ test("a pending restore retains the full plan target across partial updates and 
     assert.deepEqual(loadSessionExecutionState("session"), { mode: "yolo", planEnabled: true });
     assert.equal(db.prepare("SELECT count(*) AS n FROM session_entry WHERE type='zcode-vscode/permission_restore'").get().n, 0);
   } finally { db.close(); }
+});
+
+test("setTaskPinned toggles pinned without changing updated_at and archiving clears pinned", t => {
+  const f = fixture(t);
+  const indexDb = new DatabaseSync(f.index);
+  const cliDb = questions(f.cli);
+  try {
+    indexDb.exec(`CREATE TABLE tasks(
+      workspace_key TEXT, workspace_path TEXT, workspace_identity TEXT, task_id TEXT,
+      title TEXT, task_status TEXT, provider TEXT, mode TEXT, model TEXT,
+      created_at INTEGER, updated_at INTEGER, last_unread_at INTEGER,
+      pinned INTEGER DEFAULT 0, archived INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0,
+      title_overridden INTEGER DEFAULT 0, meta_json TEXT, searchable_text TEXT,
+      PRIMARY KEY(workspace_key, task_id)
+    );
+    INSERT INTO tasks(workspace_key, workspace_path, task_id, title, updated_at, pinned, archived, deleted)
+    VALUES('/project', '/project', 'session', 'My Task', 123456, 0, 0, 0);`);
+
+    setTaskPinned("/project", "session", true);
+    assert.deepEqual(loadTaskFlags("/project").pinned, ["session"]);
+    const afterPin = indexDb.prepare("SELECT pinned, updated_at FROM tasks WHERE task_id='session'").get();
+    assert.equal(afterPin.pinned, 1);
+    assert.equal(afterPin.updated_at, 123456, "pinning must not mutate updated_at");
+
+    setTaskPinned("/project", "session", false);
+    assert.deepEqual(loadTaskFlags("/project").pinned, []);
+
+    setTaskPinned("/project", "session", true);
+    setTaskArchived("/project", "session", true);
+    assert.deepEqual(loadTaskFlags("/project").pinned, [], "archiving must clear pinned");
+    assert.deepEqual(loadTaskFlags("/project").archived, ["session"]);
+    assert.throws(() => setTaskPinned("/project", "session", true), SessionSyncError, "archived session cannot be pinned");
+
+    setTaskArchived("/project", "session", false);
+    setTaskPinned("/project", "session", true);
+    assert.deepEqual(loadTaskFlags("/project").pinned, ["session"]);
+  } finally {
+    indexDb.close();
+    cliDb.close();
+  }
 });

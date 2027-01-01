@@ -152,7 +152,13 @@ export function getWebviewHtml(
     display: flex; flex-direction: column; gap: 5px;
     margin: 0; padding: 4px 8px 6px;
   }
-  .settings-select-label { font-size: 12px; line-height: 16px; color: var(--vscode-foreground); }
+  .settings-select-group[hidden] { display: none; }
+  .settings-select-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+  .settings-select-label { font-size: 12px; line-height: 16px; color: var(--vscode-foreground); flex: 0 0 auto; }
+  .settings-select-meta {
+    font-size: 11px; line-height: 16px; color: var(--vscode-descriptionForeground);
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .settings-select {
     width: 100%; min-width: 0; padding: 4px 7px;
     color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background);
@@ -160,6 +166,17 @@ export function getWebviewHtml(
     font: inherit; font-size: 12px; outline: none;
   }
   .settings-select:focus-visible { border-color: var(--vscode-focusBorder); }
+  .settings-input {
+    width: 100%; min-width: 0; padding: 4px 7px;
+    color: var(--vscode-input-foreground, var(--vscode-dropdown-foreground));
+    background: var(--vscode-input-background, var(--vscode-dropdown-background));
+    border: 1px solid var(--vscode-input-border, var(--vscode-dropdown-border, var(--vscode-widget-border))); border-radius: 5px;
+    font: inherit; font-size: 12px; line-height: 16px; outline: none;
+  }
+  .settings-input:focus { border-color: var(--vscode-focusBorder); }
+  .settings-input::placeholder { color: var(--vscode-input-placeholderForeground, var(--z-muted)); opacity: 1; }
+  #model-abbr-panel { display: flex; flex-direction: column; gap: 2px; }
+  #model-abbr-panel[hidden] { display: none; }
   #desktop-plugin-settings { display:flex; flex-direction:column; gap:6px; }
   .settings-help { padding: 0 8px 4px; color: var(--vscode-descriptionForeground); font-size: 11px; line-height: 15px; }
   button.settings-item { cursor: pointer; }
@@ -267,6 +284,114 @@ export function getWebviewHtml(
   #topbar .icon-btn + .icon-btn { margin-left: -6px; }
   #topbar .icon-btn svg { width: 18px; height: 18px; }
   #topbar #btn-new svg { width: 16px; height: 16px; }
+  #find-bar {
+    --z-chrome-bg: var(--vscode-sideBar-background, var(--vscode-editor-background));
+    position: absolute;
+    top: 52px;
+    left: 8px;
+    right: 8px;
+    z-index: 9;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 6px 4px 10px;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--z-chrome-bg) 82%, transparent);
+    border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+    box-shadow: 0 8px 24px color-mix(in srgb, var(--vscode-widget-shadow, #000) 28%, transparent);
+    backdrop-filter: var(--z-blur);
+    -webkit-backdrop-filter: var(--z-blur);
+  }
+  html[data-frosted-glass="false"] #find-bar { background: var(--vscode-editorWidget-background, var(--z-chrome-bg)); }
+  #find-bar[hidden] { display: none; }
+  #find-input {
+    flex: 1 1 80px;
+    min-width: 60px;
+    height: 24px;
+    border: 0;
+    background: transparent;
+    color: var(--vscode-input-foreground, var(--vscode-foreground));
+    font: inherit;
+    font-size: 12px;
+    outline: none;
+  }
+  #find-count {
+    flex: 0 1 auto;
+    max-width: 78px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 11px;
+    color: var(--z-muted);
+    font-variant-numeric: tabular-nums;
+    padding: 0 4px;
+    white-space: nowrap;
+  }
+  #find-count.find-count-empty { color: var(--z-danger-text); }
+  #find-bar .find-btn {
+    flex: 0 0 auto;
+    width: 24px;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--z-muted);
+    padding: 0;
+    cursor: pointer;
+  }
+  #find-bar .find-btn:hover:not(:disabled) {
+    background: var(--vscode-toolbar-hoverBackground, rgba(255,255,255,.08));
+    color: var(--vscode-foreground);
+  }
+  #find-bar .find-btn:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
+  #find-bar .find-btn:disabled { opacity: .4; cursor: default; }
+  ::highlight(zcode-find) {
+    background-color: rgba(245, 158, 11, 0.3);
+  }
+  ::highlight(zcode-find-active) {
+    background-color: #f59e0b;
+    color: #111111;
+    text-decoration: underline;
+    text-decoration-color: #92400e;
+    text-decoration-thickness: 1.5px;
+  }
+  .api-retry-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 0;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.5;
+    color: var(--z-muted);
+    background: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--vscode-foreground) 42%, transparent) 0%,
+      color-mix(in srgb, var(--vscode-foreground) 72%, transparent) 50%,
+      color-mix(in srgb, var(--vscode-foreground) 42%, transparent) 100%
+    );
+    background-size: 220% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: zcode-shimmer 2.1s linear infinite;
+  }
+  @keyframes zcode-shimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: -100% 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .api-retry-status {
+      animation: none;
+      background: none;
+      -webkit-background-clip: border-box;
+      background-clip: border-box;
+      -webkit-text-fill-color: currentColor;
+      color: var(--z-muted);
+    }
+  }
   .icon-btn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(255,255,255,.08)); color: var(--vscode-foreground); }
   .copy-btn, #overlay-close, #setup-close, #btn-retry {
     background: var(--vscode-button-secondaryBackground, #3a3a3a);
@@ -420,6 +545,8 @@ export function getWebviewHtml(
     color: var(--vscode-foreground);
     background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
   }
+  .msg-copy:disabled { opacity: .45; cursor: default; }
+  .msg-copy:disabled:hover { color: inherit; background: transparent; }
   .msg-time { font-variant-numeric: tabular-nums; }
   .msg-tps {
     display: inline-flex;
@@ -708,6 +835,7 @@ export function getWebviewHtml(
     border-bottom: 1px solid var(--vscode-panel-border, #333);
     color: var(--z-muted);
   }
+  .code-toolbar-actions { display: inline-flex; align-items: center; gap: 6px; }
   .code-block pre {
     margin: 0;
     padding: 10px 12px;
@@ -1060,11 +1188,11 @@ export function getWebviewHtml(
   }
   #rail-toggle[hidden] { display: none; }
   #usage-panel {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
     margin: 0;
-    padding: 5px 8px;
+    padding: 5px 6px 5px 8px;
     border-top: 0;
     border-radius: 0 0 12px 12px;
     color: var(--z-muted);
@@ -1073,6 +1201,38 @@ export function getWebviewHtml(
     font-variant-numeric: tabular-nums;
   }
   #usage-panel[hidden] { display: none; }
+  #usage-grid {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  #usage-refresh {
+    flex: 0 0 auto;
+    width: 20px;
+    height: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 5px;
+    padding: 0;
+    background: transparent;
+    color: var(--z-muted);
+    cursor: pointer;
+  }
+  #usage-refresh:hover:not(:disabled) {
+    background: var(--vscode-toolbar-hoverBackground, rgba(255,255,255,.08));
+    color: var(--vscode-foreground);
+  }
+  #usage-refresh:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
+  #usage-refresh:disabled { opacity: .65; cursor: default; }
+  #usage-refresh.spinning svg { animation: zcode-spin 0.9s linear infinite; }
+  @keyframes zcode-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) {
+    #usage-refresh.spinning svg { animation: none; }
+  }
   .usage-cell { min-width: 0; }
   .usage-cell-head { display: flex; align-items: center; gap: 3px; white-space: nowrap; }
   .usage-cell-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -1392,7 +1552,7 @@ export function getWebviewHtml(
   #controls-toggle svg { width: 7px; height: 7px; display: block; transition: transform .14s ease; }
   html[data-fold-session-controls="true"] #controls-toggle { display: inline-flex; }
   html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #controls-toggle { margin-left: -5px; }
-  html[data-model-initials-only="true"] #model-chip { justify-content: center; text-align: center; min-width: 22px; padding: 4px 5px; font-weight: 600; }
+  html[data-model-initials-only="true"] #model-chip[data-abbr-compact="single"] { justify-content: center; text-align: center; min-width: 22px; padding: 4px 5px; font-weight: 600; }
   html[data-session-controls-open="true"] #controls-toggle svg { transform: rotate(180deg); }
   html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #mode-chip,
   html[data-fold-session-controls="true"]:not([data-session-controls-open="true"]) #thought-chip { display: none !important; }
@@ -1504,6 +1664,124 @@ export function getWebviewHtml(
   .activity-entry[data-status="completed"] .activity-text { text-decoration: line-through; color: var(--vscode-descriptionForeground); }
   .activity-work { min-width: 0; flex: 1; }
   .activity-meta { font-size: 11px; margin-top: 2px; }
+  .activity-entry-actions { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+  #composer-activity-panel.bash-output-mode {
+    width: min(calc(100% - 20px), 460px);
+    max-height: none;
+    overflow: hidden;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .bash-output-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--composer-border);
+    font-size: 11px;
+  }
+  .bash-output-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  #composer-activity-panel .bash-output-icon-btn {
+    padding: 3px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--z-muted);
+  }
+  #composer-activity-panel .bash-output-icon-btn:hover {
+    background: var(--vscode-toolbar-hoverBackground);
+    color: var(--vscode-foreground);
+  }
+  .bash-output-statusbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 8px;
+    padding: 5px 10px 0;
+    font-size: 11px;
+    color: var(--vscode-descriptionForeground);
+  }
+  .bash-output-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .bash-output-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--z-accent);
+    animation: zcode-pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes zcode-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+  @media (prefers-reduced-motion: reduce) { .bash-output-dot { animation: none; } }
+  #composer-activity-panel .bash-output-file-link {
+    margin-left: auto;
+    padding: 1px 4px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--vscode-descriptionForeground);
+    font-size: 11px;
+    gap: 4px;
+  }
+  #composer-activity-panel .bash-output-file-link:hover {
+    color: var(--vscode-foreground);
+    background: var(--vscode-toolbar-hoverBackground);
+  }
+  .bash-output-error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 10px;
+    font-size: 11px;
+    color: var(--z-danger-text);
+    border-bottom: 1px solid var(--composer-border);
+  }
+  .bash-output-viewport {
+    position: relative;
+    min-height: 0;
+  }
+  .bash-output-scroll {
+    max-height: min(36vh, 240px);
+    min-height: 72px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 8px 10px 10px;
+  }
+  .bash-output-pre {
+    margin: 0;
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 11.5px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--vscode-foreground);
+  }
+  .bash-output-pre.bash-output-empty { color: var(--vscode-descriptionForeground); font-family: inherit; }
+  #composer-activity-panel .bash-output-resume {
+    position: absolute;
+    left: 50%;
+    bottom: 8px;
+    transform: translateX(-50%);
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 999px;
+    background: var(--vscode-editorWidget-background);
+    box-shadow: var(--z-floating-shadow);
+  }
   /* Same join as the question rail, but painted behind the composer so the
      input and the dot-toggle stay clickable where they overlap. */
   #goal-zone {
@@ -1684,6 +1962,14 @@ export function getWebviewHtml(
   .goal-mark.failed { color:var(--z-danger-text, var(--vscode-errorForeground)); }
   .user-images[data-editing="1"] .image-chip[data-removed="1"] { opacity:.4; }
   .user-images[data-editing="1"] .image-chip[data-removed="1"] .image-remove { color:var(--z-accent); }
+  .user-chips[data-editing="1"] .session-ref-chip[data-removed="1"] { opacity:.45; text-decoration:line-through; }
+  .session-ref-remove {
+    display:inline-flex; align-items:center; justify-content:center;
+    width:14px; height:14px; padding:0; border:0; border-radius:3px;
+    background:transparent; color:var(--z-muted); cursor:pointer; flex:none;
+  }
+  .session-ref-remove:hover { color:var(--vscode-foreground); background:var(--vscode-toolbar-hoverBackground); }
+  .user-chips[data-editing="1"] .session-ref-chip[data-removed="1"] .session-ref-remove { color:var(--z-accent); }
   #image-preview { position:fixed; top:0; right:0; bottom:0; left:0; z-index:200; background:var(--vscode-editor-background); display:flex; align-items:center; justify-content:center; padding:32px; }
   #image-preview img { max-width:100%; max-height:100%; object-fit:contain; cursor:zoom-in; user-select:none; transform-origin:center center; }
   #image-preview img.pannable { cursor:grab; }
@@ -2018,9 +2304,12 @@ export function getWebviewHtml(
   }
   .oi-row { display: flex; align-items: flex-start; gap: 6px; }
   .oi-main { flex: 1; min-width: 0; }
-  .oi-actions { display: flex; gap: 4px; flex-shrink: 0; }
+  .oi-actions { display: flex; align-items: stretch; gap: 4px; flex-shrink: 0; }
   .oi-actions button {
     position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     background: transparent;
     color: inherit;
     border: 1px solid var(--vscode-panel-border, #444);
@@ -2028,7 +2317,22 @@ export function getWebviewHtml(
     padding: 2px 6px;
     font: inherit;
     font-size: 10px;
+    line-height: 1.4;
     cursor: pointer;
+  }
+  .oi-actions button .session-action-label {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .oi-actions button.oi-act-icon {
+    min-width: 22px;
+    padding: 0 5px;
+  }
+  .oi-actions button.oi-act-icon svg { display: block; }
+  .oi-actions button.oi-act-icon.is-pinned {
+    color: var(--z-accent);
+    border-color: color-mix(in srgb, var(--z-accent) 45%, var(--vscode-panel-border, #444));
   }
   .oi-actions button:disabled:not([data-pending]) { opacity: .55; cursor: default; }
   .oi-actions button[data-pending="1"] { cursor: progress; }
@@ -2068,7 +2372,19 @@ export function getWebviewHtml(
   .overlay-item:hover { background: var(--vscode-list-hoverBackground); }
   .overlay-item.active { outline: 1px solid var(--z-accent); }
   .overlay-item.disabled { opacity: .45; cursor: not-allowed; }
+  .overlay-item.overlay-session-row {
+    display: flex; align-items: flex-start; gap: 6px; padding: 0;
+  }
+  .oi-select {
+    flex: 1 1 auto; min-width: 0; text-align: left;
+    background: transparent; color: inherit; border: 0;
+    padding: 8px 0 8px 10px; border-radius: 8px; font: inherit; cursor: pointer;
+  }
+  .oi-select:disabled { cursor: not-allowed; }
+  .overlay-item.overlay-session-row .oi-actions { padding: 8px 10px 8px 0; }
   .oi-title { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
+  .oi-title-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .oi-pin { flex: 0 0 auto; display: inline-flex; color: var(--z-accent); opacity: .85; }
   .oi-live {
     flex: 0 0 auto;
     padding: 0 6px;
@@ -2175,6 +2491,9 @@ export function getWebviewHtml(
 <body>
   <div id="topbar">
     <input id="session-title" type="text" value="${t("新会话")}" spellcheck="false" title="${t("点击重命名")}" aria-label="${t("会话名称")}">
+    <button type="button" class="icon-btn" id="btn-find" title="${t("搜索对话")}" aria-label="${t("搜索对话")}" aria-expanded="false" aria-controls="find-bar">
+      ${lucideIcon("search", { size: 18, strokeWidth: 1.6 })}
+    </button>
     <button class="icon-btn" id="btn-sessions" title="${t("历史会话")}" aria-label="${t("历史会话")}">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /><path d="M12 7v5l4 2" /></svg>
     </button>
@@ -2237,10 +2556,35 @@ export function getWebviewHtml(
         <label class="settings-switch"><span>${t("显示当前套餐额度圆圈")}</span><span class="switch"><input type="checkbox" id="show-five-hour-ring" data-chrome="showFiveHourRing"${chrome.showFiveHourRing ? " checked" : ""}><i></i></span></label>
         <div class="settings-section">${t("输入区")}</div>
         <label class="settings-switch"><span>${t("显示连接状态")}</span><span class="switch"><input type="checkbox" id="show-connection-status" data-chrome="showConnectionStatus"${chrome.showConnectionStatus ? " checked" : ""}><i></i></span></label>
-        <label class="settings-switch"><span>${t("模型名称仅显示首字母")}</span><span class="switch"><input type="checkbox" id="model-initials-only"${modelInitialsOnly ? " checked" : ""}><i></i></span></label>
+        <label class="settings-switch"><span>${t("缩写模型名称")}</span><span class="switch"><input type="checkbox" id="model-initials-only"${modelInitialsOnly ? " checked" : ""}><i></i></span></label>
+        <div id="model-abbr-panel"${modelInitialsOnly ? "" : " hidden"}>
+          <div id="model-abbr-current-row" class="settings-select-group" hidden>
+            <div class="settings-select-head">
+              <label class="settings-select-label" for="model-abbr-model">${t("按模型自定义")}</label>
+              <span id="model-abbr-preview" class="settings-select-meta"></span>
+            </div>
+            <select id="model-abbr-model" class="settings-select" aria-label="${t("选择要自定义缩写的模型")}"></select>
+            <input type="text" id="model-abbr-current" class="settings-input" maxlength="32" spellcheck="false" autocomplete="off" aria-label="${t("模型自定义缩写")}">
+          </div>
+          <div class="settings-select-group">
+            <div class="settings-select-head">
+              <label class="settings-select-label" for="model-abbr-default">${t("默认格式 (*)")}</label>
+              <span id="model-abbr-default-preview" class="settings-select-meta"></span>
+            </div>
+            <input type="text" id="model-abbr-default" class="settings-input" maxlength="32" spellcheck="false" autocomplete="off" placeholder="${t("例如：模型: {initial}")}">
+          </div>
+          <div id="model-abbr-help" class="settings-help">${t("支持 {initial}（首字母）、{abbr}（套在自定义缩写外）")}</div>
+        </div>
         <label class="settings-switch"><span>${t("权限和推理显示为图标")}</span><span class="switch"><input type="checkbox" id="session-controls-icons" data-chrome="sessionControlsIcons"${chrome.sessionControlsIcons ? " checked" : ""}><i></i></span></label>
         <label class="settings-switch"><span>${t("折叠权限和推理")}</span><span class="switch"><input type="checkbox" id="fold-session-controls" data-chrome="foldSessionControls"${chrome.foldSessionControls ? " checked" : ""}><i></i></span></label>
     </div>
+  </div>
+  <div id="find-bar" role="search" aria-label="${t("搜索对话")}" hidden>
+    <input id="find-input" type="text" spellcheck="false" autocomplete="off" placeholder="${t("搜索对话…")}" aria-label="${t("搜索对话")}">
+    <span id="find-count" aria-live="polite"></span>
+    <button type="button" class="find-btn" id="find-prev" title="${t("上一个匹配")}" aria-label="${t("上一个匹配")}" disabled>${lucideIcon("chevronUp", { size: 14, strokeWidth: 1.8 })}</button>
+    <button type="button" class="find-btn" id="find-next" title="${t("下一个匹配")}" aria-label="${t("下一个匹配")}" disabled>${lucideIcon("chevronDown", { size: 14, strokeWidth: 1.8 })}</button>
+    <button type="button" class="find-btn" id="find-close" title="${t("关闭搜索")}" aria-label="${t("关闭搜索")}">${lucideIcon("x", { size: 14, strokeWidth: 1.8 })}</button>
   </div>
   <!-- Keep transcript selection focused when VS Code forwards clipboard commands. -->
   <div id="messages" tabindex="-1" role="log" aria-relevant="additions"></div>
@@ -2320,18 +2664,21 @@ export function getWebviewHtml(
       </div>
     </div>
     <section id="usage-panel" hidden aria-label="${t("额度与上下文")}">
-      <div id="usage-context" class="usage-cell" tabindex="0" role="progressbar" aria-label="${t("上下文窗口")}" aria-valuemin="0" aria-valuemax="100">
-        <div class="usage-cell-head"><span id="usage-context-label" class="usage-cell-label">${t("上下文")}</span><span id="usage-context-percent" class="usage-cell-value">—</span><span class="usage-cell-detail"></span></div>
-        <div class="usage-track"><div class="usage-fill"></div></div>
+      <div id="usage-grid">
+        <div id="usage-context" class="usage-cell" tabindex="0" role="progressbar" aria-label="${t("上下文窗口")}" aria-valuemin="0" aria-valuemax="100">
+          <div class="usage-cell-head"><span id="usage-context-label" class="usage-cell-label">${t("上下文")}</span><span id="usage-context-percent" class="usage-cell-value">—</span><span class="usage-cell-detail"></span></div>
+          <div class="usage-track"><div class="usage-fill"></div></div>
+        </div>
+        <div id="usage-five-hour" class="usage-cell" tabindex="0" role="progressbar" aria-label="${t("5 小时")}" aria-valuemin="0" aria-valuemax="100">
+          <div class="usage-cell-head"><span class="usage-cell-label">${t("5时")}</span><span class="usage-cell-value">—</span><span class="usage-cell-detail"></span></div>
+          <div class="usage-track"><div class="usage-fill"></div></div>
+        </div>
+        <div id="usage-weekly" class="usage-cell" tabindex="0" role="progressbar" aria-label="${t("每周")}" aria-valuemin="0" aria-valuemax="100">
+          <div class="usage-cell-head"><span class="usage-cell-label">${t("一周")}</span><span class="usage-cell-value">—</span><span class="usage-cell-detail"></span></div>
+          <div class="usage-track"><div class="usage-fill"></div></div>
+        </div>
       </div>
-      <div id="usage-five-hour" class="usage-cell" tabindex="0" role="progressbar" aria-label="${t("5 小时")}" aria-valuemin="0" aria-valuemax="100">
-        <div class="usage-cell-head"><span class="usage-cell-label">${t("5时")}</span><span class="usage-cell-value">—</span><span class="usage-cell-detail"></span></div>
-        <div class="usage-track"><div class="usage-fill"></div></div>
-      </div>
-      <div id="usage-weekly" class="usage-cell" tabindex="0" role="progressbar" aria-label="${t("每周")}" aria-valuemin="0" aria-valuemax="100">
-        <div class="usage-cell-head"><span class="usage-cell-label">${t("一周")}</span><span class="usage-cell-value">—</span><span class="usage-cell-detail"></span></div>
-        <div class="usage-track"><div class="usage-fill"></div></div>
-      </div>
+      <button type="button" id="usage-refresh" title="${t("刷新额度")}" aria-label="${t("刷新额度")}">${lucideIcon("refreshCw", { size: 12, strokeWidth: 1.8 })}</button>
     </section>
   </div>
 

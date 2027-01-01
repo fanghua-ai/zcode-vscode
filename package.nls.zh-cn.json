@@ -5,6 +5,7 @@
   "command.addExplorerFolders.title": "ZCode: 把文件夹加入对话",
   "diagnostics.exportHelp": "复制或导出诊断信息时会自动脱敏；完成后请自行再检查一遍。",
   "command.showChromeSettings.title": "ZCode: 打开显示设置",
+  "command.find.title": "ZCode: 在对话中搜索",
   "config.showSuppressedPluginSkills.description": "这些插件关闭时，仍在 / 菜单列出文档、PDF、演示文稿、表格和浏览器技能。选中后不发送该技能。启用会记住，之后启动会拉起这些 MCP。",
   "command.setQuotaApiKey.title": "ZCode: 设置额度 API Key",
   "config.quotaAdapters.description": "可为自定义供应商配置只读额度接口。请在当前 VS Code 配置文件的用户设置中填写。providerId 必须与当前模型完全一致。字段使用 JSON Pointer，例如 /data/balance；密钥通过“设置额度 API Key”命令保存，不写入 settings。除无认证的本机 HTTP 外必须使用 HTTPS。",
@@ -72,7 +73,8 @@
   "config.formulaFonts.on": "下载并使用公式字体",
   "config.formulaFonts.off": "使用系统字体，不再询问",
   "config.allowedDesktopPlugins.description": "允许在扩展中启用的插件，仍遵循桌面端原有开关。修改会重启当前会话。浏览器和电脑控制共用 JavaScript REPL。",
-  "config.modelInitialsOnly.description": "选择模型后，输入框底部工具栏只显示模型名的大写首字母（例如 `deepseek-v4.1-flash` 显示为 `D`）。模型下拉列表仍显示完整名称。",
+  "config.modelInitialsOnly.description": "缩写输入框底部工具栏中显示的当前模型名称。默认显示大写首字母（例如 `deepseek-v4.1-flash` 显示为 `D`），可在 `zcode.modelAbbreviations` 中为指定模型或全局默认格式 `*` 自定义显示内容。模型下拉列表仍显示完整名称。",
+  "config.modelAbbreviations.description": "开启 `zcode.modelInitialsOnly` 后生效的自定义模型缩写。可按模型名（或 `providerId/modelId`）单独配置，或用 `\"*\"` 设置默认格式模板，支持 `{initial}`（首字母）、`{abbr}`（套在自定义缩写外）、`{model}`、`{provider}` 占位符（例如 `{\"*\": \"模型: {abbr}\", \"GLM-5.4\": \"G5\"}`）。",
   "config.showTurnSpeed.description": "在每条已完成助手回复底部的时间戳旁显示本回合的 token 生成速度（token/s）。数据来自本地模型使用记录，不含工具执行时间与首 token 等待时间。",
   "command.sendSelection.title": "ZCode: 把选区加入对话",
   "command.sendCurrentFile.title": "ZCode: 把当前文件加入对话"

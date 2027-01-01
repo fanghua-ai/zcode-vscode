@@ -169,20 +169,20 @@ export function showImagePreview(dataUrl: string): void {
   const controls = document.createElement("div");
   controls.className = "image-zoom";
   const zoomOut = document.createElement("button");
-  zoomOut.type = "button"; zoomOut.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
-  zoomOut.setAttribute("aria-label", t("缩小"));
+  zoomOut.type = "button"; zoomOut.className = "image-zoom-out"; zoomOut.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+  zoomOut.title = t("缩小"); zoomOut.setAttribute("aria-label", t("缩小"));
   const zoomLabel = document.createElement("span");
   zoomLabel.className = "image-zoom-label"; zoomLabel.textContent = "100%";
   const zoomIn = document.createElement("button");
-  zoomIn.type = "button"; zoomIn.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
-  zoomIn.setAttribute("aria-label", t("放大"));
+  zoomIn.type = "button"; zoomIn.className = "image-zoom-in"; zoomIn.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+  zoomIn.title = t("放大"); zoomIn.setAttribute("aria-label", t("放大"));
   const zoomFit = document.createElement("button");
   zoomFit.type = "button"; zoomFit.className = "image-zoom-fit"; zoomFit.textContent = t("适应窗口");
-  zoomFit.setAttribute("aria-label", t("适应窗口"));
+  zoomFit.title = t("适应窗口"); zoomFit.setAttribute("aria-label", t("适应窗口"));
   const copyBtn = document.createElement("button");
-  copyBtn.type = "button";
+  copyBtn.type = "button"; copyBtn.className = "image-copy-btn";
   copyBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1" stroke="currentColor" stroke-width="1.4"/></svg>';
-  copyBtn.setAttribute("aria-label", t("复制图片"));
+  copyBtn.title = t("复制图片"); copyBtn.setAttribute("aria-label", t("复制图片"));
   zoomOut.style.cssText = "position:static;display:grid;place-items:center;width:26px;height:26px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--vscode-foreground);cursor:pointer;";
   zoomIn.style.cssText = zoomOut.style.cssText;
   zoomFit.style.cssText = "position:static;width:auto;min-width:0;flex:0 0 auto;display:inline-flex;align-items:center;padding:0 10px;height:26px;border:0;border-radius:999px;background:transparent;color:var(--vscode-foreground);cursor:pointer;font-size:11px;white-space:nowrap;";
@@ -277,20 +277,31 @@ export function showImagePreview(dataUrl: string): void {
     zoomAt(event.deltaY < 0 ? 1.15 : 1 / 1.15, event.clientX, event.clientY);
   }, { passive: false });
   image.addEventListener("dblclick", () => { if (fit) naturalSize(); else reset(); });
-  let drag: { x: number; y: number } | null = null;
+  let drag: { x: number; y: number; pointerId: number } | null = null;
+  const releaseDrag = (event?: PointerEvent) => {
+    if (!drag) return;
+    if (event && event.pointerId !== drag.pointerId) return;
+    const pointerId = drag.pointerId;
+    drag = null;
+    try {
+      if (image.hasPointerCapture?.(pointerId)) image.releasePointerCapture(pointerId);
+    } catch { /* ignore */ }
+  };
   image.addEventListener("pointerdown", event => {
-    drag = { x: event.clientX - tx, y: event.clientY - ty };
-    image.setPointerCapture(event.pointerId);
+    if (event.button !== 0) return;
+    drag = { x: event.clientX - tx, y: event.clientY - ty, pointerId: event.pointerId };
+    try { image.setPointerCapture(event.pointerId); } catch { /* ignore */ }
   });
   image.addEventListener("pointermove", event => {
-    if (!drag) return;
+    if (!drag || event.pointerId !== drag.pointerId) return;
     tx = event.clientX - drag.x;
     ty = event.clientY - drag.y;
     fit = false;
     paint();
   });
-  image.addEventListener("pointerup", () => { drag = null; });
-  image.addEventListener("pointercancel", () => { drag = null; });
+  image.addEventListener("pointerup", releaseDrag);
+  image.addEventListener("pointercancel", releaseDrag);
+  image.addEventListener("lostpointercapture", () => { drag = null; });
 
   const close = document.createElement("button");
   close.type = "button";
@@ -299,14 +310,26 @@ export function showImagePreview(dataUrl: string): void {
   close.setAttribute("aria-label", t("关闭图片预览"));
   const onResize = () => { if (overlay.isConnected && fit) paint(); };
   const onWindowKeydown = (event: KeyboardEvent) => {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    event.stopPropagation();
-    dismiss();
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss();
+    } else if (!event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "+" || event.key === "=")) {
+      event.preventDefault();
+      zoomFromCenter(1.25);
+    } else if (!event.altKey && !event.ctrlKey && !event.metaKey && (event.key === "-" || event.key === "_")) {
+      event.preventDefault();
+      zoomFromCenter(1 / 1.25);
+    } else if (!event.altKey && !event.ctrlKey && !event.metaKey && event.key === "0") {
+      event.preventDefault();
+      reset();
+    }
   };
   window.addEventListener("resize", onResize);
   window.addEventListener("keydown", onWindowKeydown, true);
   const dismiss = () => {
+    releaseDrag();
     dismissImagePreview = undefined;
     window.removeEventListener("resize", onResize);
     window.removeEventListener("keydown", onWindowKeydown, true);
@@ -354,6 +377,13 @@ export function refreshImageLabels(): void {
   const fitBtn = preview?.querySelector<HTMLButtonElement>(".image-zoom-fit");
   if (fitBtn) {
     fitBtn.textContent = t("适应窗口");
+    fitBtn.title = t("适应窗口");
     fitBtn.setAttribute("aria-label", t("适应窗口"));
   }
+  const outBtn = preview?.querySelector<HTMLButtonElement>(".image-zoom-out");
+  if (outBtn) { outBtn.title = t("缩小"); outBtn.setAttribute("aria-label", t("缩小")); }
+  const inBtn = preview?.querySelector<HTMLButtonElement>(".image-zoom-in");
+  if (inBtn) { inBtn.title = t("放大"); inBtn.setAttribute("aria-label", t("放大")); }
+  const copyImgBtn = preview?.querySelector<HTMLButtonElement>(".image-copy-btn");
+  if (copyImgBtn) { copyImgBtn.title = t("复制图片"); copyImgBtn.setAttribute("aria-label", t("复制图片")); }
 }

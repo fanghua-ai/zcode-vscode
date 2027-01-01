@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildPrompt, parsePromptDisplay, fileMarkdownRef, stripSessionReferences, extractLeadingSkills, extractLeadingAgents, markdownLinkRef } from "./promptContext";
+import { buildPrompt, chipTitle, parsePromptDisplay, fileMarkdownRef, stripSessionReferences, extractLeadingSkills, extractLeadingAgents, markdownLinkRef } from "./promptContext";
+import { translate } from "./i18n";
 
 test("serialized subagent mentions restore qualified names and the prompt", () => {
   assert.deepEqual(extractLeadingAgents("@Explore @demo:reviewer Please review"), {
@@ -74,4 +75,15 @@ test("conversation titles are kept on one safe Markdown line", () => {
     sessionId: "sess_11111111-1111-4111-8111-111111111111",
     title: "First line [second]",
   }]);
+});
+
+test("chipTitle localizes hidden and implicit tooltips while keeping default Chinese fallback", () => {
+  const hiddenChip = { path: "/w/src/a.ts", relPath: "src/a.ts", hidden: true };
+  const implicitChip = { path: "/w/src/a.ts", relPath: "src/a.ts", implicit: true };
+  assert.equal(chipTitle(hiddenChip), "已对模型隐藏 · 点击重新附带：src/a.ts");
+  assert.equal(chipTitle(implicitChip), "当前打开的文件（点击可对模型隐藏）：src/a.ts");
+  assert.equal(chipTitle(hiddenChip, (k, v) => translate(k, "en", v)), "Hidden from model · Click to attach again: src/a.ts");
+  assert.equal(chipTitle(implicitChip, (k, v) => translate(k, "en", v)), "Currently open file (click to hide from model): src/a.ts");
+  assert.equal(chipTitle(hiddenChip, (k, v) => translate(k, "zh-TW", v)), "已對模型隱藏 · 點擊重新附帶：src/a.ts");
+  assert.equal(chipTitle(implicitChip, (k, v) => translate(k, "zh-TW", v)), "目前開啟的檔案（點擊可對模型隱藏）：src/a.ts");
 });

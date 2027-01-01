@@ -93,3 +93,30 @@ test("reply speed tooltip lines translate with matching placeholders", () => {
   assert.equal(translate("{0} 次模型请求 · 平均首 token {1} 秒", "zh-TW", { 0: 5, 1: "3.5" }), "5 次模型請求 · 平均首 token 3.5 秒");
   assert.equal(translate("不含工具执行与首 token 等待", "zh-TW"), "不含工具執行與首 token 等待");
 });
+
+test("new retry, bash output, find, quota refresh, and pin strings localize in en and zh-TW", () => {
+  assert.equal(translate("重新连接中... {0}/{1}", "en", { 0: 3, 1: 10 }), "Reconnecting... 3/10");
+  assert.equal(translate("重新连接中... {0}/{1}", "zh-TW", { 0: 3, 1: 10 }), "重新連線中... 3/10");
+  assert.equal(translate("查看输出", "en"), "Output");
+  assert.equal(translate("完整文件", "en"), "Full file");
+  assert.equal(translate("搜索对话", "en"), "Find in conversation");
+  assert.equal(translate("搜索对话", "zh-TW"), "搜尋對話");
+  assert.equal(translate("刷新额度", "en"), "Refresh quota");
+  assert.equal(translate("刷新额度", "zh-TW"), "重新整理額度");
+  assert.equal(translate("置顶", "en"), "Pin");
+  assert.equal(translate("取消置顶", "en"), "Unpin");
+  assert.equal(translate("已置顶", "zh-TW"), "已釘選");
+  assert.equal(translate("缩写模型名称", "en"), "Abbreviate model name");
+  assert.equal(translate("缩写模型名称", "zh-TW"), "縮寫模型名稱");
+  assert.equal(translate("按模型自定义", "en"), "Per-model abbreviation");
+  assert.equal(translate("按模型自定义", "zh-TW"), "依模型自訂");
+  assert.equal(translate("显示：{0}", "en", { 0: "G5" }), "Shows: G5");
+  assert.equal(translate("未单设时：{0}", "en", { 0: "model: G" }), "Fallback: model: G");
+  assert.equal(translate("未单设时：{0}", "zh-TW", { 0: "model: G" }), "未單設時：model: G");
+  assert.equal(translate("{0}（当前）", "en", { 0: "GLM-5.4" }), "GLM-5.4 (current)");
+  assert.equal(translate("{0}（当前）", "zh-TW", { 0: "GLM-5.4" }), "GLM-5.4（目前）");
+  assert.equal(translate("默认：{0}", "en", { 0: "G" }), "Default: G");
+  assert.equal(translate("默认：{0}", "zh-TW", { 0: "G" }), "預設：G");
+  assert.equal(translate("例如：模型: {initial}", "en"), "e.g. Model: {initial}");
+  assert.equal(translate("支持 {initial}（首字母）、{abbr}（套在自定义缩写外）", "en"), "Supports {initial} (first letter) and {abbr} (wraps custom labels)");
+});

@@ -722,12 +722,12 @@ export function loadSessionArchiveTimes(sessionIds: string[]): Map<string, numbe
   }
 }
 
-function readSavedSession(sessionId: string): { time_created?: number; time_archived?: number } | undefined {
+function readSavedSession(sessionId: string): { time_created?: number; time_archived?: number; title?: string; directory?: string } | undefined {
   const file = sessionDbPath();
   if (!fs.existsSync(file)) return undefined;
   try {
     return withDb(file, db => db.get("SELECT * FROM session WHERE id=?", [sessionId]) ?? undefined) as
-      { time_created?: number; time_archived?: number } | undefined;
+      { time_created?: number; time_archived?: number; title?: string; directory?: string } | undefined;
   } catch (e) {
     logWarn("Could not read saved session facts for indexing", e);
     return undefined;
@@ -903,6 +903,11 @@ function insertCliSession(db: SqliteApi, task: DesktopTask, now: number, archive
   return true;
 }
 
+function hasTaskColumn(db: SqliteReadApi, column: string): boolean {
+  const rows = db.all("PRAGMA table_info(tasks)") as Array<{ name?: string }>;
+  return rows.some(row => row.name === column);
+}
+
 export function setTaskArchived(
   workspacePath: string,
   sessionId: string,
@@ -953,8 +958,15 @@ export function setTaskArchived(
   try {
     withWritableDb(indexPath, db => writeTaskTransaction(db, () => {
       const scope = workspacePredicate(db, workspacePath);
-      const result = db.run(`UPDATE tasks SET archived=?, updated_at=? WHERE ${scope.sql} AND task_id=?`,
-        [archived ? 1 : 0, now, ...scope.values, sessionId]) as { changes: number | bigint };
+      const hasPinned = hasTaskColumn(db, "pinned");
+      const result = db.run(
+        archived && hasPinned
+          ? `UPDATE tasks SET archived=1, pinned=0, updated_at=? WHERE ${scope.sql} AND task_id=?`
+          : `UPDATE tasks SET archived=?, updated_at=? WHERE ${scope.sql} AND task_id=?`,
+        archived && hasPinned
+          ? [now, ...scope.values, sessionId]
+          : [archived ? 1 : 0, now, ...scope.values, sessionId]
+      ) as { changes: number | bigint };
       const indexed = Number(result.changes) > 0;
       const task = saveSession(indexed);
       if (!indexed && task) writeTask(db, task);
@@ -1028,16 +1040,88 @@ export function setTaskDeleted(workspacePath: string, sessionId: string): void {
     if (!flags.archived && !loadSessionArchiveTimes([sessionId]).get(sessionId)) {
       throw new SessionSyncError("请先归档再删除");
     }
-    db.run(`UPDATE tasks SET deleted=1, archived=0, updated_at=? WHERE ${where}`, [now, ...keys]);
+    const hasPinned = hasTaskColumn(db, "pinned");
+    db.run(
+      hasPinned
+        ? `UPDATE tasks SET deleted=1, archived=0, pinned=0, updated_at=? WHERE ${where}`
+        : `UPDATE tasks SET deleted=1, archived=0, updated_at=? WHERE ${where}`,
+      [now, ...keys]
+    );
+  }));
+}
+
+export function setTaskPinned(
+  workspacePath: string,
+  sessionId: string,
+  pinned: boolean,
+  newSession?: { title: string; model?: string; mode: string; baseMode: string; planEnabled: boolean }
+): void {
+  const indexPath = tasksIndexPath();
+  if (!fs.existsSync(indexPath)) throw new LocalizedError("桌面会话索引不存在，无法置顶会话。");
+  withWritableDb(indexPath, db => writeTaskTransaction(db, () => {
+    if (!hasTaskColumn(db, "pinned")) {
+      throw new SessionSyncError("当前桌面会话索引版本不支持会话置顶。");
+    }
+    const scope = workspacePredicate(db, workspacePath);
+    const where = `${scope.sql} AND task_id=?`;
+    const keys = [...scope.values, sessionId];
+    const row = db.get(`SELECT MAX(archived) AS archived, MAX(deleted) AS deleted FROM tasks WHERE ${where}`, keys) as
+      { archived: number | null; deleted: number | null };
+    if (row.deleted === 1) throw new SessionSyncError("会话已删除");
+    if (row.archived === 1 || (row.archived === null && loadSessionArchiveTimes([sessionId]).get(sessionId))) {
+      if (!pinned) {
+        if (row.deleted !== null) {
+          db.run(`UPDATE tasks SET pinned=0 WHERE ${where} AND deleted=0`, keys);
+        }
+        return;
+      }
+      throw new SessionSyncError("归档会话无法置顶，请先恢复。");
+    }
+    if (row.deleted !== null) {
+      db.run(`UPDATE tasks SET pinned=? WHERE ${where} AND deleted=0 AND archived=0`, [pinned ? 1 : 0, ...keys]);
+      return;
+    }
+    if (!pinned) return;
+    const saved = readSavedSession(sessionId);
+    const savedInWorkspace = saved && (!saved.directory || sameWorkspacePath(saved.directory, workspacePath)) ? saved : undefined;
+    if (!savedInWorkspace) {
+      if (!newSession) {
+        throw new SessionSyncError("未找到可置顶的会话记录。如果是新会话，请先发送一条消息再重试。");
+      }
+      // Never index an unpersisted empty chat without its CLI session row.
+      const persisted = persistCliSession({
+        workspacePath,
+        sessionId,
+        title: newSession.title,
+        model: newSession.model,
+        mode: newSession.baseMode,
+      });
+      if (!persisted) {
+        throw new SessionSyncError("未找到可置顶的会话记录。如果是新会话，请先发送一条消息再重试。");
+      }
+      persistEmptySessionMode(sessionId, newSession.baseMode, newSession.planEnabled);
+    }
+    const effective = savedInWorkspace ?? readSavedSession(sessionId);
+    writeTask(db, {
+      workspacePath,
+      sessionId,
+      title: newSession?.title ?? effective?.title ?? "新会话",
+      model: newSession?.model,
+      mode: newSession?.mode ?? "build",
+      createdAt: effective?.time_created,
+      archived: false,
+    }, effective);
+    db.run(`UPDATE tasks SET pinned=? WHERE ${where} AND deleted=0 AND archived=0`, [1, ...keys]);
   }));
 }
 
 export function loadTaskFlags(workspacePath: string): {
   archived: string[];
   deleted: string[];
+  pinned: string[];
 } {
   const indexPath = tasksIndexPath();
-  if (!fs.existsSync(indexPath)) return { archived: [], deleted: [] };
+  if (!fs.existsSync(indexPath)) return { archived: [], deleted: [], pinned: [] };
   try {
     return withDb(indexPath, (db) => {
       const scope = workspacePredicate(db, workspacePath);
@@ -1053,10 +1137,18 @@ export function loadTaskFlags(workspacePath: string): {
           scope.values
         ) as Array<{ task_id: string }>
       ).map((r) => r.task_id);
-      return { archived, deleted };
+      const pinned = hasTaskColumn(db, "pinned")
+        ? (
+          db.all(
+            `SELECT DISTINCT task_id FROM tasks WHERE ${scope.sql} AND pinned=1 AND archived=0 AND deleted=0`,
+            scope.values
+          ) as Array<{ task_id: string }>
+        ).map((r) => r.task_id)
+        : [];
+      return { archived, deleted, pinned };
     });
   } catch (e) {
     logWarn("Failed to read archive flags", e);
-    return { archived: [], deleted: [] };
+    return { archived: [], deleted: [], pinned: [] };
   }
 }

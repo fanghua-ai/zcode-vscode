@@ -1,7 +1,7 @@
 import { allowedDesktopPlugins, DESKTOP_PLUGIN_CHOICES } from "./desktopPluginChoices";
 import { rankWorkspaceFiles, workspaceDirectories, workspaceSearchPatterns } from "./fileSearch";
 import { existingWorkspaceFile, existingWorkspaceTarget, previewFileKind, previewFilesForReply } from "./filePreview";
-import { isPlainFilePath, resolveFileTarget } from "./workspaceFiles";
+import { isPlainFilePath, linksAvoidForeignShares, resolveFileTarget } from "./workspaceFiles";
 import { prepareFileContext } from "./fileContext";
 import { decodeImage, imageMime } from "./imageAttachments";
 import { readImageAttachments, IMAGE_MAX_BYTES, type ImageAttachment } from "./attachmentTypes";
@@ -56,6 +56,12 @@ import { inferCreatedFileRewind, planFileRewind } from "./fileRewind";
 import { DiffDocuments } from "./diffDocuments";
 import { sameWorkspacePath, preferredWorkspacePath } from "./workspacePath";
 import { normalizeNewSessionDefaults, type NewSessionDefaults, type SessionModelChoice } from "./newSessionDefaults";
+import {
+  normalizeModelAbbreviations,
+  sanitizeModelAbbreviationKey,
+  setModelAbbreviationEntry,
+  type ModelAbbreviations,
+} from "./modelLabel";
 import { bootstrapV2Dir, desktopLoginCredentialIssue, readConfiguredProviderApiKey, readStartPlanAuth, readV2Config, readV2Settings, setDesktopCredentialBinary, v2Dir } from "./credentials";
 import { BUILTIN_QUOTA_ADAPTERS, buildQuotaAdapterRegistry, fetchQuotaAdapter, quotaSecretStorageKey, type QuotaAdapterConfig } from "./quotaAdapters";
 import {
@@ -67,6 +73,7 @@ import {
   SessionSyncError,
   setTaskArchived,
   setTaskDeleted,
+  setTaskPinned,
   upsertDesktopTask,
   indexListedDesktopTasks,
   type DesktopTask,
@@ -257,6 +264,7 @@ export function activate(context: vscode.ExtensionContext) {
   register("zcode.switchSession", () => void provider.quickSwitchSession().catch(e => logWarn("zcode.switchSession failed", e)));
   register("zcode.selectModel", () => provider.quickSelectModel());
   register("zcode.showLog", () => getLog().show(true));
+  register("zcode.find", () => provider.openFind());
   const registerContextCommand = <Args extends unknown[]>(id: string, run: (...args: Args) => unknown) => {
     // VS Code reads menu titles from the manifest. Each language entry invokes the same handler.
     for (const command of [id, `${id}.zh-CN`, `${id}.zh-TW`, `${id}.en`]) {
@@ -279,6 +287,7 @@ export function activate(context: vscode.ExtensionContext) {
       if (e.affectsConfiguration("zcode.language")) provider.pushLanguage();
       if (e.affectsConfiguration("zcode.formulaFonts")) provider.syncMathFonts();
       if (e.affectsConfiguration("zcode.modelInitialsOnly")) provider.handleBooleanSettingConfigChange("modelInitialsOnly");
+      if (e.affectsConfiguration("zcode.modelAbbreviations")) provider.handleModelAbbreviationsConfigChange();
       if (e.affectsConfiguration("zcode.showTurnSpeed")) provider.handleBooleanSettingConfigChange("showTurnSpeed");
       if (e.affectsConfiguration("zcode.quotaAdapters")) provider.refreshQuota();
       if (["binaryPath", "nodePath", "model", "allowedDesktopPlugins"].some(key => e.affectsConfiguration(`zcode.${key}`))) {
@@ -313,39 +322,84 @@ export function deactivate() {
 }
 
 const DIRECTORY_WATCH_RETRY_MS = 2000;
+const DIRECTORY_WATCH_CHECK_MS = 5000;
 
-/** Retry directory watches that are missing or have failed, and dispose both the timer and the watcher. */
+/** Retry directory watches that are missing, replaced (inode changed), or have failed, and dispose both timers and watcher. */
 export function createRetryingDirectoryWatch(deps: {
   exists: () => boolean;
-  watch: (onError: (error: unknown) => void) => { close(): void };
+  watch: (onError: (error: unknown) => void, checkNow: () => void) => { close(): void };
   schedule: (run: () => void, delayMs: number) => { cancel(): void };
   log: (error: unknown) => void;
   retryMs?: number;
+  identity?: () => string | undefined;
+  scheduleInterval?: (run: () => void, intervalMs: number) => { cancel(): void };
+  checkIntervalMs?: number;
+  onRebind?: () => void;
 }): { dispose(): void } {
   let current: { close(): void } | undefined;
   let pending: { cancel(): void } | undefined;
+  let interval: { cancel(): void } | undefined;
+  let watchedIdentity: string | undefined;
+  let hadWatcher = false;
   let disposed = false;
   const retryMs = deps.retryMs ?? DIRECTORY_WATCH_RETRY_MS;
+  const checkIntervalMs = deps.checkIntervalMs ?? DIRECTORY_WATCH_CHECK_MS;
+  const closeCurrent = () => {
+    interval?.cancel();
+    interval = undefined;
+    watchedIdentity = undefined;
+    const open = current;
+    current = undefined;
+    if (!open) return;
+    try { open.close(); } catch { /* already closed */ }
+  };
+  const checkNow = () => {
+    if (disposed || !current || !deps.identity) return;
+    const next = deps.identity();
+    if (next === watchedIdentity) return;
+    // The directory was deleted or replaced with a new inode; rebind so Unix watchers do not stall on an unlinked directory.
+    closeCurrent();
+    if (next !== undefined) {
+      arm();
+    } else if (!disposed) {
+      pending = deps.schedule(arm, retryMs);
+    }
+  };
+  const scheduleRetry = () => {
+    if (disposed) return;
+    pending?.cancel();
+    pending = deps.schedule(arm, retryMs);
+  };
   const arm = () => {
     if (disposed) return;
     pending = undefined;
     if (current) return;
     if (!deps.exists()) {
-      pending = deps.schedule(arm, retryMs);
+      scheduleRetry();
       return;
     }
+    let shouldNotifyRebind = false;
     try {
+      const rebinding = hadWatcher;
+      watchedIdentity = deps.identity?.();
       current = deps.watch((error) => {
         deps.log(error);
-        const failed = current;
-        current = undefined;
-        try { failed?.close(); } catch { /* already closed */ }
-        if (!disposed) pending = deps.schedule(arm, retryMs);
-      });
+        closeCurrent();
+        scheduleRetry();
+      }, checkNow);
+      hadWatcher = true;
+      if (deps.identity && deps.scheduleInterval) {
+        interval = deps.scheduleInterval(checkNow, checkIntervalMs);
+      }
+      shouldNotifyRebind = rebinding;
     } catch (error) {
+      closeCurrent();
+      watchedIdentity = undefined;
       deps.log(error);
-      pending = deps.schedule(arm, retryMs);
+      scheduleRetry();
+      return;
     }
+    if (shouldNotifyRebind && !disposed) deps.onRebind?.();
   };
   arm();
   return {
@@ -354,26 +408,43 @@ export function createRetryingDirectoryWatch(deps: {
       disposed = true;
       pending?.cancel();
       pending = undefined;
-      const open = current;
-      current = undefined;
-      if (!open) return;
-      try { open.close(); } catch { /* already closed */ }
+      closeCurrent();
     },
   };
+}
+
+function directoryIdentity(dir: string): string | undefined {
+  try {
+    const stat = fs.statSync(dir, { bigint: true });
+    return `${stat.dev}:${stat.ino}`;
+  } catch {
+    return undefined;
+  }
 }
 
 function watchDirectory(dir: string, onName: (name: string) => void, logLabel: string): vscode.Disposable {
   return createRetryingDirectoryWatch({
     exists: () => fs.existsSync(dir),
-    watch: (onError) => {
-      const watcher = fs.watch(dir, (_event, filename) => onName(filename?.toString() ?? ""));
+    identity: () => directoryIdentity(dir),
+    watch: (onError, checkNow) => {
+      const watcher = fs.watch(dir, (event, filename) => {
+        onName(filename?.toString() ?? "");
+        if (event === "rename") checkNow();
+      });
       watcher.on("error", onError);
       return watcher;
     },
     schedule: (run, delayMs) => {
       const timer = setTimeout(run, delayMs);
+      timer.unref?.();
       return { cancel: () => clearTimeout(timer) };
     },
+    scheduleInterval: (run, intervalMs) => {
+      const timer = setInterval(run, intervalMs);
+      timer.unref?.();
+      return { cancel: () => clearInterval(timer) };
+    },
+    onRebind: () => onName(""),
     log: (error) => logWarn(logLabel, error),
   });
 }
@@ -554,6 +625,16 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   /** Model switch separators wait for each session's next question; rapid re-picks collapse within that session. */
   private readonly pendingSwitchBanners = new Map<string, { from?: { providerId: string; modelId: string }; to: { providerId: string; modelId: string } }>();
   private readonly sessionsWithUserMessages = new Set<string>();
+  private readonly backgroundBashOutputPaths = new Map<string, string>();
+  private modelAbbreviationChanges: Promise<void> = Promise.resolve();
+
+  private rememberBackgroundBashOutputPath(cacheKey: string, outputPath: string): void {
+    if (!this.backgroundBashOutputPaths.has(cacheKey) && this.backgroundBashOutputPaths.size >= 64) {
+      const oldest = this.backgroundBashOutputPaths.keys().next().value;
+      if (oldest !== undefined) this.backgroundBashOutputPaths.delete(oldest);
+    }
+    this.backgroundBashOutputPaths.set(cacheKey, outputPath);
+  }
   private workspacePath = "";
   private fileSearchCache?: { root: string; query: string; at: number; files: string[] };
   private fileSearchCancellation?: vscode.CancellationTokenSource;
@@ -725,9 +806,32 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           logWarn(`pending ${key} setting migration failed`, error);
         }
       }
+      const pendingAbbrKey = "pendingSetting:modelAbbreviations";
+      await this.serializeModelAbbreviationChange(async () => {
+        const pendingAbbr = this.context.globalState?.get<unknown>(pendingAbbrKey);
+        if (!pendingAbbr || typeof pendingAbbr !== "object" || Array.isArray(pendingAbbr)) return;
+        const freshConfig = vscode.workspace.getConfiguration("zcode");
+        const inspected = freshConfig.inspect<unknown>("modelAbbreviations");
+        if (inspected?.defaultValue === undefined) return;
+        const explicit = inspected.globalValue;
+        try {
+          if (!explicit || typeof explicit !== "object" || Array.isArray(explicit)) {
+            await freshConfig.update("modelAbbreviations", normalizeModelAbbreviations(pendingAbbr), vscode.ConfigurationTarget.Global);
+          }
+          await this.context.globalState.update(pendingAbbrKey, undefined);
+        } catch (error) {
+          logWarn("pending modelAbbreviations setting migration failed", error);
+        }
+      });
     } finally {
       this.flushingPendingBooleanSettings = false;
     }
+  }
+
+  private serializeModelAbbreviationChange(task: () => Promise<void>): Promise<void> {
+    const operation = this.modelAbbreviationChanges.catch(() => {}).then(task);
+    this.modelAbbreviationChanges = operation;
+    return operation;
   }
 
   handleBooleanSettingConfigChange(key: "showTurnSpeed" | "modelInitialsOnly"): void {
@@ -740,6 +844,54 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     }
     if (key === "modelInitialsOnly") this.pushModelInitialsOnly();
     else this.pushShowTurnSpeed();
+  }
+
+  private modelAbbreviations(): ModelAbbreviations {
+    const config = vscode.workspace.getConfiguration("zcode");
+    const inspected = config.inspect<unknown>("modelAbbreviations");
+    const explicit = inspected?.globalValue;
+    if (explicit && typeof explicit === "object" && !Array.isArray(explicit)) {
+      return normalizeModelAbbreviations(explicit);
+    }
+    const pending = this.context.globalState?.get<unknown>("pendingSetting:modelAbbreviations");
+    if (pending && typeof pending === "object" && !Array.isArray(pending)) {
+      return normalizeModelAbbreviations(pending);
+    }
+    return normalizeModelAbbreviations(config.get<unknown>("modelAbbreviations", {}));
+  }
+
+  private async updateModelAbbreviations(abbreviations: ModelAbbreviations): Promise<void> {
+    const normalized = normalizeModelAbbreviations(abbreviations);
+    const fallbackKey = "pendingSetting:modelAbbreviations";
+    try {
+      await vscode.workspace.getConfiguration("zcode").update("modelAbbreviations", normalized, vscode.ConfigurationTarget.Global);
+      if (this.context.globalState?.get(fallbackKey) !== undefined) {
+        await this.context.globalState.update(fallbackKey, undefined);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/not a registered configuration/i.test(message) && this.context.globalState) {
+        await this.context.globalState.update(fallbackKey, normalized);
+        logDebug("stored modelAbbreviations in globalState until window reload registers configuration", { count: Object.keys(normalized).length });
+        return;
+      }
+      throw error;
+    }
+  }
+
+  handleModelAbbreviationsConfigChange(): void {
+    const fallbackKey = "pendingSetting:modelAbbreviations";
+    if (!this.flushingPendingBooleanSettings && this.context.globalState?.get(fallbackKey) !== undefined) {
+      const inspected = vscode.workspace.getConfiguration("zcode").inspect<unknown>("modelAbbreviations");
+      if (inspected?.defaultValue !== undefined) {
+        void this.context.globalState.update(fallbackKey, undefined);
+      }
+    }
+    this.pushModelAbbreviations();
+  }
+
+  pushModelAbbreviations(): void {
+    this.post({ type: "model_abbreviations", abbreviations: this.modelAbbreviations() });
   }
 
   private modelInitialsOnly(): boolean {
@@ -1412,6 +1564,102 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         }
         break;
       }
+      case "readBackgroundBashOutput": {
+        const { sessionId, workId } = msg;
+        const client = this.client;
+        if (!sessionId || sessionId !== client?.currentSessionId || !workId) {
+          if (msg.requestId) {
+            this.post({
+              type: "background_bash_output",
+              sessionId: sessionId || "",
+              workId: workId || "",
+              requestId: msg.requestId,
+              result: { kind: "unavailable", workId: workId || "" },
+            });
+          }
+          break;
+        }
+        const ticket = this.switchTicket;
+        const result = await client.readBackgroundBashOutput(workId);
+        if (client === this.client && sessionId === client.currentSessionId && ticket === this.switchTicket) {
+          if (result.kind === "output" && result.outputPath) {
+            this.rememberBackgroundBashOutputPath(`${sessionId}\0${workId}`, result.outputPath);
+          }
+          this.post({
+            type: "background_bash_output",
+            sessionId,
+            workId,
+            ...(msg.requestId ? { requestId: msg.requestId } : {}),
+            result,
+          });
+        }
+        break;
+      }
+      case "openBackgroundBashOutputFile": {
+        const { sessionId, workId } = msg;
+        const client = this.client;
+        if (!sessionId || sessionId !== client?.currentSessionId || !workId) break;
+        const ticket = this.switchTicket;
+        const cacheKey = `${sessionId}\0${workId}`;
+        let outputPath = this.backgroundBashOutputPaths.get(cacheKey);
+        if (!outputPath) {
+          const fetched = await client.readBackgroundBashOutput(workId);
+          if (client !== this.client || sessionId !== client.currentSessionId || ticket !== this.switchTicket) break;
+          if (fetched.kind === "output" && fetched.outputPath) {
+            outputPath = fetched.outputPath;
+            this.rememberBackgroundBashOutputPath(cacheKey, outputPath);
+          }
+        }
+        const safePath = !!outputPath
+          && path.isAbsolute(outputPath)
+          && isPlainFilePath(outputPath)
+          && !/^[\\/]{2}/.test(outputPath)
+          && (process.platform !== "win32" || linksAvoidForeignShares([], outputPath));
+        if (!safePath) {
+          this.post({ type: "toast", text: t("无法获取后台输出文件路径。") });
+          break;
+        }
+        try {
+          const stat = await fs.promises.stat(outputPath!);
+          if (!stat.isFile()) {
+            this.post({ type: "toast", text: t("无法获取后台输出文件路径。") });
+            break;
+          }
+          if (client !== this.client || sessionId !== client.currentSessionId || ticket !== this.switchTicket) break;
+          await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(outputPath!), { preview: true });
+        } catch (error) {
+          logWarn("openBackgroundBashOutputFile failed", error);
+          this.post({ type: "toast", text: t("无法打开后台输出文件：{0}", { 0: userFacingError(error) }) });
+        }
+        break;
+      }
+      case "refreshQuota": {
+        const client = this.client;
+        if (!client) {
+          this.post({
+            type: "quota_refresh_complete",
+            ...(msg.requestId ? { requestId: msg.requestId } : {}),
+            ok: false,
+            hasQuota: false,
+            message: t("尚未连接到 ZCode。"),
+          });
+          break;
+        }
+        let outcome: { ok: boolean; hasQuota: boolean; message?: string; superseded?: boolean };
+        try {
+          outcome = await client.refreshQuotaNow({ manual: true });
+        } catch (error) {
+          logWarn("refreshQuota failed", error);
+          outcome = { ok: false, hasQuota: false, message: userFacingError(error) };
+        }
+        if (this.disposed || client !== this.client) break;
+        this.post({
+          type: "quota_refresh_complete",
+          ...(msg.requestId ? { requestId: msg.requestId } : {}),
+          ...outcome,
+        });
+        break;
+      }
       case "historyRenderTiming": {
         const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.round(value)) : undefined;
         const source = msg.historyRenderSource === "transcript-sync" || msg.historyRenderSource === "older" ? msg.historyRenderSource : "snapshot";
@@ -1469,6 +1717,24 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         } finally {
           this.pushModelInitialsOnly();
         }
+        break;
+      }
+      case "setModelAbbreviation": {
+        const key = sanitizeModelAbbreviationKey(msg.abbreviationKey);
+        if (!key) {
+          this.pushModelAbbreviations();
+          break;
+        }
+        await this.serializeModelAbbreviationChange(async () => {
+          try {
+            const next = setModelAbbreviationEntry(this.modelAbbreviations(), key, msg.abbreviation ?? "");
+            await this.updateModelAbbreviations(next);
+          } catch (error) {
+            logWarn("model abbreviation setting save failed", error);
+          } finally {
+            this.pushModelAbbreviations();
+          }
+        });
         break;
       }
       case "setShowTurnSpeed": {
@@ -1540,6 +1806,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         this.pushLanguage();
         this.pushChrome();
         this.pushModelInitialsOnly();
+        this.pushModelAbbreviations();
         this.pushShowTurnSpeed(false);
         this.pushDesktopPlugins();
         this.pushNewSessionDefaults();
@@ -1556,6 +1823,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           this.contextViewReady = true;
           this.flushContextChips();
           this.flushOpenSettings();
+          this.flushOpenFind();
           await (pendingStartup ?? this.startZCode({ resetClient: !!this.client }));
         }
         if (epoch !== this.webviewEpoch) break;
@@ -1583,6 +1851,7 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         this.contextViewReady = true;
         this.flushContextChips();
         this.flushOpenSettings();
+        this.flushOpenFind();
         break;
       }
       case "fileReferenceDetails": {
@@ -1765,6 +2034,12 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       case "unarchiveSession":
         if (msg.sessionId) await this.runWebviewSessionAction(msg.sessionId, msg.actionRequestId, () => this.archiveSession(msg.sessionId!, false));
         break;
+      case "pinSession":
+        if (msg.sessionId) await this.runWebviewSessionAction(msg.sessionId, msg.actionRequestId, () => this.pinSession(msg.sessionId!, true));
+        break;
+      case "unpinSession":
+        if (msg.sessionId) await this.runWebviewSessionAction(msg.sessionId, msg.actionRequestId, () => this.pinSession(msg.sessionId!, false));
+        break;
       case "deleteSession":
         if (msg.sessionId) await this.runWebviewSessionAction(msg.sessionId, msg.actionRequestId, () => this.deleteSession(msg.sessionId!));
         break;
@@ -1789,6 +2064,77 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       case "retry":
         await this.startZCode({ force: true });
         break;
+      case "retryTurn": {
+        const client = this.client;
+        const sessionId = msg.sessionId;
+        const rowId = msg.rowId;
+        const entityId = msg.entityId;
+        const ticket = this.switchTicket;
+        try {
+          if (
+            !client || !sessionId || sessionId !== client.currentSessionId ||
+            (msg.viewGen !== undefined && msg.viewGen !== ticket) ||
+            typeof rowId !== "number" || !Number.isInteger(rowId) || !entityId
+          ) {
+            throw new Error(t("会话已切换，请在当前会话重新发送。"));
+          }
+          await this.withSendModel(client, async () => {
+            if (client !== this.client || client.currentSessionId !== sessionId || ticket !== this.switchTicket) {
+              throw new Error(t("会话已切换，请在当前会话重新发送。"));
+            }
+            await client.retryTurn({ rowId, entityId });
+          });
+        } catch (error) {
+          logWarn("retryTurn failed", error);
+          this.post({ type: "toast", text: t("重新生成失败：{0}", { 0: userFacingError(error) }) });
+        } finally {
+          if (msg.requestId) this.post({ type: "turn_action_complete", action: "retryTurn", requestId: msg.requestId });
+        }
+        break;
+      }
+      case "forkAssistant": {
+        const client = this.client;
+        const sessionId = msg.sessionId;
+        const rowId = msg.rowId;
+        const entityId = msg.entityId;
+        const ticket = this.switchTicket;
+        try {
+          if (
+            !client || !sessionId || sessionId !== client.currentSessionId ||
+            (msg.viewGen !== undefined && msg.viewGen !== ticket) ||
+            typeof rowId !== "number" || !Number.isInteger(rowId) || !entityId
+          ) {
+            throw new Error(t("会话已切换，请在当前会话重新发送。"));
+          }
+          const childSessionId = await client.forkAssistant({ rowId, entityId });
+          if (client === this.client && ticket === this.switchTicket) {
+            try {
+              await this.switchSession(childSessionId);
+              if (client === this.client && client.currentSessionId === childSessionId) {
+                this.post({ type: "toast", text: t("已从此处分叉出新会话") });
+              }
+            } catch (switchError) {
+              logWarn("forkAssistant switchSession failed", switchError);
+              void this.refreshSessions(false);
+              this.post({ type: "toast", text: t("分叉会话失败：{0}", { 0: userFacingError(switchError) }) });
+            }
+          } else if (client === this.client) {
+            void this.refreshSessions(false);
+          }
+        } catch (error) {
+          logWarn("forkAssistant failed", error);
+          this.post({ type: "toast", text: t("分叉会话失败：{0}", { 0: userFacingError(error) }) });
+        } finally {
+          if (msg.requestId) this.post({ type: "turn_action_complete", action: "forkAssistant", requestId: msg.requestId });
+        }
+        break;
+      }
+      case "insertCode": {
+        const code = msg.text ?? "";
+        if (!code) break;
+        await this.insertCodeIntoEditor(code, msg.codeLanguage);
+        break;
+      }
       case "retryLast": {
         const ticket = this.switchTicket;
         const attachments = readImageAttachments(msg.attachments);
@@ -2804,10 +3150,25 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
         vscode.window.showInformationMessage(t("此工作区还没有会话。"));
         return;
       }
-      const items: Array<vscode.QuickPickItem & { sessionId?: string; loadMore?: boolean }> = active.sessions.map(s => ({
-        label: s.title || t("未命名"), description: s.model?.modelId,
-        detail: s.sessionId, sessionId: s.sessionId,
-      }));
+      const hasPinnedSplit = active.sessions.some(s => s.pinned) && active.sessions.some(s => !s.pinned);
+      const items: Array<vscode.QuickPickItem & { sessionId?: string; loadMore?: boolean }> = [];
+      let lastSection = "";
+      for (const s of active.sessions) {
+        if (hasPinnedSplit) {
+          const section = s.pinned ? "pinned" : "recent";
+          if (section !== lastSection) {
+            items.push({ label: s.pinned ? t("已置顶") : t("最近会话"), kind: vscode.QuickPickItemKind.Separator });
+            lastSection = section;
+          }
+        }
+        const title = s.title || t("未命名");
+        items.push({
+          label: s.pinned ? `$(pin) ${title}` : title,
+          description: s.model?.modelId,
+          detail: s.sessionId,
+          sessionId: s.sessionId,
+        });
+      }
       if (this.sessionListHasMore) items.push({ label: t("加载更多会话"), loadMore: true });
       const picked = await vscode.window.showQuickPick(items, { placeHolder: t("切换 ZCode 会话") });
       if (!picked) return;
@@ -3668,8 +4029,8 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       planChecks?: () => ReturnType<typeof createStartupPlanChecks> | undefined;
     }
   ): Promise<void> {
-    this.beginStartupPhase(launch.remembered ? "restoring" : "starting");
     this.disposeClient();
+    this.beginStartupPhase(launch.remembered ? "restoring" : "starting");
     const client = new ZCodeClient({
       binaryPath: launch.binaryPath,
       desktopAppVersion: this.desktopAppVersion,
@@ -3854,9 +4215,10 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       // Persistent flags are authoritative and must be read after the list returns.
       const flags = this.workspacePath
         ? loadTaskFlags(this.workspacePath)
-        : { archived: [], deleted: [] };
+        : { archived: [], deleted: [], pinned: [] };
       const archived = new Set(flags.archived);
       const deleted = new Set(flags.deleted);
+      const pinned = new Set(flags.pinned);
       const overridden = loadOverriddenTitles(this.workspacePath);
       const available = listed
         .map((s) => {
@@ -3865,13 +4227,20 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
           return { ...s, title, model };
         })
         .filter((s) => !deleted.has(s.sessionId))
-        .map((s) => ({
-          ...s,
-          archivedAt: s.archivedAt || (archived.has(s.sessionId) ? 1 : undefined),
-        }));
+        .map((s) => {
+          const archivedAt = s.archivedAt || (archived.has(s.sessionId) ? 1 : undefined);
+          return {
+            ...s,
+            archivedAt,
+            pinned: !archivedAt && pinned.has(s.sessionId),
+          };
+        });
       // Both tabs come from the same all-session response. Keep references
       // independent of the tab currently displayed, including restores/deletes.
-      this.sessionListViews.active = { sessions: available.filter(s => !s.archivedAt), state: "ready", loaded: true };
+      const activeSessions = available
+        .filter(s => !s.archivedAt)
+        .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+      this.sessionListViews.active = { sessions: activeSessions, state: "ready", loaded: true };
       this.sessionListViews.archived = { sessions: available.filter(s => !!s.archivedAt), state: "ready", loaded: true };
       const displayed = this.sessionListViews[view].sessions;
       this.sessions = displayed;
@@ -4056,6 +4425,29 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
       this.post({
         type: "toast",
         text: t(archived ? "会话已归档" : "会话已恢复"),
+      });
+    });
+  }
+
+  private async pinSession(sessionId: string, pinned: boolean): Promise<void> {
+    await this.runSessionOperation(() => t(pinned ? "置顶会话" : "取消置顶会话"), async saved => {
+      if (!this.workspacePath) return;
+      const current = this.client;
+      const live = pinned && current?.attachedNewSessionId === sessionId && !this.sessionsWithUserMessages.has(sessionId);
+      const controls = live ? current.confirmedControls() : undefined;
+      const model = live ? current.confirmedModel() : undefined;
+      setTaskPinned(this.workspacePath, sessionId, pinned, controls && {
+        title: current?.currentTitle || t("新会话"),
+        model: model && `${model.providerId}/${model.modelId}`,
+        mode: controls.mode,
+        baseMode: controls.baseMode || "build",
+        planEnabled: !!controls.planEnabled,
+      });
+      saved();
+      await this.refreshSessions(false);
+      this.post({
+        type: "toast",
+        text: t(pinned ? "会话已置顶" : "已取消置顶"),
       });
     });
   }
@@ -4367,13 +4759,66 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     return client && client.sessionAttached !== false ? client : null;
   }
 
+  private async insertCodeIntoEditor(code: string, codeLanguage?: string): Promise<void> {
+    try {
+      const editor = vscode.window.activeTextEditor;
+      const scheme = editor?.document?.uri?.scheme;
+      const isWritableFs = typeof vscode.workspace.fs?.isWritableFileSystem === "function"
+        ? (scheme ? vscode.workspace.fs.isWritableFileSystem(scheme) === true : false)
+        : scheme === "file";
+      const canEdit = !!editor
+        && !!editor.document
+        && !editor.document.isClosed
+        && Array.isArray(editor.selections)
+        && editor.selections.length > 0
+        && !!scheme
+        && (scheme === "untitled" || scheme === "vscode-notebook-cell" || isWritableFs);
+      if (canEdit) {
+        let ok = false;
+        try {
+          ok = await editor.edit(editBuilder => {
+            for (const selection of editor.selections) {
+              editBuilder.replace(selection, code);
+            }
+          });
+        } catch (editError) {
+          logWarn("insertCodeIntoEditor active editor edit failed; falling back to untitled tab", editError);
+          ok = false;
+        }
+        if (ok) {
+          editor.revealRange?.(editor.selection);
+          this.post({ type: "toast", text: t("已插入到编辑器") });
+          return;
+        }
+      }
+      const normalizedLang = normalizeCodeLanguageId(codeLanguage);
+      const doc = await vscode.workspace.openTextDocument({
+        content: code,
+        ...(normalizedLang ? { language: normalizedLang } : {}),
+      });
+      await vscode.window.showTextDocument(doc, { preview: false });
+      this.post({ type: "toast", text: t("已在新标签页打开代码") });
+    } catch (error) {
+      logWarn("insertCodeIntoEditor failed", error);
+      this.post({ type: "toast", text: t("无法插入代码：{0}", { 0: userFacingError(error) }) });
+    }
+  }
+
   private pendingOpenSettings: string | null = null;
+  private pendingOpenFind = false;
 
   showChromeSettings(focus?: string): void {
     this.pendingOpenSettings = focus ?? "";
     void vscode.commands.executeCommand("workbench.view.extension.zcode-sidebar").then(() => {
       this.flushOpenSettings();
-    });
+    }, () => undefined);
+  }
+
+  openFind(): void {
+    this.pendingOpenFind = true;
+    void vscode.commands.executeCommand("workbench.view.extension.zcode-sidebar").then(() => {
+      this.flushOpenFind();
+    }, () => undefined);
   }
 
   refreshQuota(): void {
@@ -4425,6 +4870,12 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     this.post({ type: "openSettings", ...(focus ? { focus } : {}) });
   }
 
+  private flushOpenFind(): void {
+    if (!this.pendingOpenFind || !this.view || !this.contextViewReady) return;
+    this.pendingOpenFind = false;
+    this.post({ type: "openFind" });
+  }
+
   private post(msg: Record<string, unknown>): void {
     if (msg.type === "view_reset") this.sendTiming.clear();
     if (["assistant_text_delta", "assistant_reasoning_delta"].includes(String(msg.type)) && msg.streaming !== false &&
@@ -4463,10 +4914,13 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   private disposeClient(): void {
+    const previous = this.client;
+    const previousSessionId = previous?.currentSessionId ?? undefined;
     this.currentViewReset = undefined;
     this.failedViewChange = undefined;
     this.currentModel = undefined;
     this.pendingModel = null;
+    this.backgroundBashOutputPaths.clear();
     this.sendTiming.clear();
     if (this.runningPoll) {
       clearInterval(this.runningPoll);
@@ -4475,6 +4929,13 @@ export class ZCodeViewProvider implements vscode.WebviewViewProvider {
     this.indexCurrentSession();
     this.client?.dispose();
     this.client = null;
+    if (previous && !this.disposed) {
+      this.post({
+        type: "status",
+        status: "disconnected",
+        ...(previousSessionId ? { sessionId: previousSessionId } : {}),
+      });
+    }
   }
 
   dispose(): void {
@@ -4512,11 +4973,14 @@ export type WebviewIn = {
   uris?: string[];
   fileName?: string;
   language?: LanguageSetting;
+  codeLanguage?: string;
   chrome?: ComposerChrome;
   defaults?: NewSessionDefaults;
   chromeKey?: string;
   enabled?: boolean;
   text?: string;
+  abbreviationKey?: string;
+  abbreviation?: string;
   sessionId?: string;
   parentToolCallId?: string;
   childSessionId?: string;
@@ -4566,3 +5030,39 @@ export type WebviewIn = {
   reverted?: boolean;
   skipPaths?: string[];
 };
+
+const CODE_LANGUAGE_ALIASES: Readonly<Record<string, string>> = {
+  ts: "typescript",
+  tsx: "typescriptreact",
+  js: "javascript",
+  jsx: "javascriptreact",
+  mjs: "javascript",
+  cjs: "javascript",
+  py: "python",
+  rb: "ruby",
+  rs: "rust",
+  sh: "shellscript",
+  bash: "shellscript",
+  zsh: "shellscript",
+  shell: "shellscript",
+  yml: "yaml",
+  md: "markdown",
+  "c++": "cpp",
+  cc: "cpp",
+  cxx: "cpp",
+  cs: "csharp",
+  "c#": "csharp",
+  ps1: "powershell",
+  pwsh: "powershell",
+  dockerfile: "dockerfile",
+  kt: "kotlin",
+  objc: "objective-c",
+  text: "plaintext",
+  txt: "plaintext",
+};
+
+function normalizeCodeLanguageId(raw?: string): string | undefined {
+  const cleaned = (raw ?? "").trim().toLowerCase();
+  if (!cleaned || cleaned === "code") return undefined;
+  return CODE_LANGUAGE_ALIASES[cleaned] ?? (/^[a-z0-9_+#.-]{1,32}$/.test(cleaned) ? cleaned : undefined);
+}

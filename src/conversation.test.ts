@@ -5,10 +5,12 @@ import {
   buildConversationView,
   createWireDecoder,
   materializeGitDiff,
+  normalizeApiRetry,
   readFileRewindPreview,
   readGitFiles,
   slimRow,
 } from "./conversation";
+import { findTextMatches } from "./webview/conversationFind";
 
 test("snapshot keeps the editable user row and the turn file summary", () => {
   const applied = applyConversationFrame([], {
@@ -479,4 +481,94 @@ test("createWireDecoder evicts the oldest incomplete fragment once 32 slots fill
   assert.equal(decoded?.payload?.snapshot?.seq, 1);
   // dropped-0 was evicted, so its second chunk cannot complete a frame.
   assert.equal(decoder.push(makeChunk("dropped-0", 1, 2, '1}')), null);
+});
+
+test("normalizeApiRetry validates retry state and ConversationReplica preserves apiRetry and background work kind", () => {
+  assert.equal(normalizeApiRetry(null), null);
+  assert.equal(normalizeApiRetry({ attempt: 0, maxAttempts: 11 }), null);
+  assert.equal(normalizeApiRetry({ attempt: 3, maxAttempts: -1 }), null);
+  assert.deepEqual(
+    normalizeApiRetry({ attempt: 3, maxAttempts: 11, nextRetryAt: 1700000000, reasonCode: "rate_limit" }),
+    { attempt: 3, maxAttempts: 11, nextRetryAt: 1700000000, reasonCode: "rate_limit" },
+  );
+
+  const replica = new ConversationReplica(topic, "new");
+  const snap = snapshot(1, "retry");
+  assert.equal(replica.receive({
+    ...snap,
+    payload: {
+      ...snap.payload,
+      snapshot: {
+        ...snap.payload.snapshot,
+        control: { phase: "running", apiRetry: { attempt: 3, maxAttempts: 11, nextRetryAt: 1000, reasonCode: "429" } },
+        backgroundWorks: [{ workId: "bash-1", kind: "bash", title: "npm test", status: "running", startedAt: 500, cancellable: true }],
+      },
+    },
+  }), "applied");
+  assert.deepEqual(replica.control?.apiRetry, { attempt: 3, maxAttempts: 11, nextRetryAt: 1000, reasonCode: "429" });
+  assert.deepEqual(replica.activity.running, [{ workId: "bash-1", kind: "bash", title: "npm test", startedAt: 500, cancellable: true }]);
+
+  assert.equal(replica.receive({
+    topic,
+    subscriptionId: "new",
+    fromSeq: 1,
+    toSeq: 2,
+    payload: { kind: "deltas", deltas: [{ op: "state.updated", patch: { control: { phase: "running", apiRetry: null } } }] },
+  }), "applied");
+  assert.equal(replica.control?.apiRetry, null);
+});
+
+test("findTextMatches finds case-insensitive non-overlapping plain-text ranges", () => {
+  assert.deepEqual(findTextMatches("", "abc"), []);
+  assert.deepEqual(findTextMatches("hello", ""), []);
+  assert.deepEqual(findTextMatches("ababa", "aba"), [{ start: 0, end: 3 }]);
+  assert.deepEqual(findTextMatches("Error: foo and FOO in 报错 Foo", "foo"), [
+    { start: 7, end: 10 },
+    { start: 15, end: 18 },
+    { start: 25, end: 28 },
+  ]);
+  assert.deepEqual(findTextMatches("检查 Regex [a-z]+ 字符", "[a-z]+"), [{ start: 9, end: 15 }]);
+});
+
+test("buildConversationView surfaces retryTarget and forkTarget and respects replica forkAllowed", () => {
+  const replica = new ConversationReplica(topic, "new");
+  const snap = snapshot(1, "fork-retry");
+  const rows = [
+    { rowId: 1, kind: "turnHeader", turnId: "t1", entityId: "h1", state: "completedSuccess" },
+    { rowId: 2, kind: "userInput", turnId: "t1", entityId: "u1", origin: "realUser", text: "Hello" },
+    {
+      rowId: 3, kind: "assistantText", turnId: "t1", entityId: "a1", text: "World", state: "complete",
+      actions: { canRetry: true, canFork: true },
+    },
+  ];
+  assert.equal(replica.receive({
+    ...snap,
+    payload: {
+      ...snap.payload,
+      snapshot: {
+        ...snap.payload.snapshot,
+        availability: { fork: { allowed: true } },
+        rows: { window: rows },
+      },
+    },
+  }), "applied");
+  assert.equal(replica.forkAllowed, true);
+  const viewAllowed = buildConversationView(replica.rows, replica.forkAllowed);
+  assert.deepEqual(viewAllowed.turns[0]?.retryTarget, { rowId: 3, entityId: "a1" });
+  assert.deepEqual(viewAllowed.turns[0]?.forkTarget, { rowId: 3, entityId: "a1" });
+
+  assert.equal(replica.receive({
+    topic,
+    subscriptionId: "new",
+    fromSeq: 1,
+    toSeq: 2,
+    payload: {
+      kind: "deltas",
+      deltas: [{ op: "state.updated", patch: { availability: { fork: { allowed: false } } } }],
+    },
+  }), "applied");
+  assert.equal(replica.forkAllowed, false);
+  const viewDisallowed = buildConversationView(replica.rows, replica.forkAllowed);
+  assert.deepEqual(viewDisallowed.turns[0]?.retryTarget, { rowId: 3, entityId: "a1" });
+  assert.equal(viewDisallowed.turns[0]?.forkTarget, undefined);
 });

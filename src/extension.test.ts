@@ -2798,6 +2798,63 @@ test("directory watch retries and dispose does not close an already closed watch
   assert.equal(failed, true);
 });
 
+test("directory watch rebinds when the directory inode is replaced or deleted and recreated", () => {
+  const events: string[] = [];
+  let identity: string | undefined = "1:100";
+  let retryRun: (() => void) | undefined;
+  let intervalRun: (() => void) | undefined;
+  const handle = createRetryingDirectoryWatch({
+    exists: () => identity !== undefined,
+    identity: () => identity,
+    watch: () => {
+      events.push(`watch:${identity}`);
+      return { close() { events.push("close"); } };
+    },
+    schedule: (run) => {
+      retryRun = run;
+      events.push("retry");
+      return { cancel() { events.push("cancel-retry"); } };
+    },
+    scheduleInterval: (run) => {
+      intervalRun = run;
+      return { cancel() { events.push("cancel-interval"); } };
+    },
+    onRebind: () => events.push("rebind"),
+    log: () => events.push("log"),
+  });
+  assert.deepEqual(events, ["watch:1:100"]);
+  // Directory replaced in place with a new inode: immediately rebinds and notifies.
+  identity = "1:200";
+  intervalRun?.();
+  assert.deepEqual(events, ["watch:1:100", "cancel-interval", "close", "watch:1:200", "rebind"]);
+  // Directory removed, then recreated later: retries until back, then rebinds and notifies.
+  identity = undefined;
+  intervalRun?.();
+  assert.equal(events.at(-1), "retry");
+  identity = "1:300";
+  retryRun?.();
+  assert.deepEqual(events.slice(-2), ["watch:1:300", "rebind"]);
+  handle.dispose();
+});
+
+test("disposeClient broadcasts disconnected status during restarts but not on provider dispose", () => {
+  const f = fixture();
+  const state = f.provider as unknown as { disposeClient: () => void };
+  f.posted.length = 0;
+  state.disposeClient();
+  assert.deepEqual(
+    f.posted.filter(m => m.type === "status"),
+    [{ type: "status", status: "disconnected", sessionId: "A" }],
+    "active client teardown should notify webview to clear stale state",
+  );
+
+  // Provider teardown sets disposed=true first and must not post to a tearing-down view.
+  const f2 = fixture();
+  f2.posted.length = 0;
+  f2.provider.dispose();
+  assert.equal(f2.posted.some(m => m.type === "status" && m.status === "disconnected"), false);
+});
+
 test("showChromeSettings waits until the webview signals ready before posting", async () => {
   const f = fixture();
   const state = f.state as typeof f.state & {
@@ -3244,4 +3301,286 @@ test("mixed explorer multi-selection adds both files and folders; editLast rejec
   f.posted.length = 0;
   await f.state.onWebviewMessage({ type: "openMarkdownFile", path: dirB, sessionId: "A" });
   assert.equal(recoveryCalls.at(-1)?.command, "revealInExplorer");
+});
+
+test("background bash output caches server path for opening, refreshQuota posts completion, and pinSession pins/sorts sessions", async t => {
+  const f = fixture();
+  t.after(f.dispose);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-bash-out-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const outputPath = path.join(tmpDir, "zcode-bash-out-test.log");
+  fs.writeFileSync(outputPath, "line 1\n");
+  Object.assign(f.state.client, {
+    readBackgroundBashOutput: async (workId: string) => ({
+      kind: "output",
+      workId,
+      status: "running",
+      output: "line 1\n",
+      truncated: false,
+      outputPath,
+    }),
+    refreshQuotaNow: async (opts?: { manual?: boolean }) => ({
+      ok: true,
+      hasQuota: opts?.manual === true,
+    }),
+  });
+
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({ type: "readBackgroundBashOutput", sessionId: "A", workId: "bash-1", requestId: "req-1" });
+  const bashReply = f.posted.find(msg => msg.type === "background_bash_output");
+  assert.ok(bashReply);
+  assert.equal(bashReply.workId, "bash-1");
+  assert.equal(bashReply.requestId, "req-1");
+  assert.equal((bashReply.result as { output?: string }).output, "line 1\n");
+
+  recoveryCalls.length = 0;
+  await f.state.onWebviewMessage({ type: "openBackgroundBashOutputFile", sessionId: "A", workId: "bash-1" });
+  assert.equal(recoveryCalls.at(-1)?.command, "vscode.open");
+  assert.equal((recoveryCalls.at(-1)?.args?.[0] as { fsPath?: string })?.fsPath, outputPath);
+
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({ type: "refreshQuota", requestId: "q-1" });
+  assert.deepEqual(
+    f.posted.find(msg => msg.type === "quota_refresh_complete"),
+    { type: "quota_refresh_complete", requestId: "q-1", ok: true, hasQuota: true },
+  );
+});
+
+test("retryTurn, forkAssistant, openFind, and insertCode dispatch expected host actions", async t => {
+  const f = fixture();
+  t.after(f.dispose);
+  let retried: unknown;
+  let forked: unknown;
+  let switchedTo = "";
+  Object.assign(f.state.client, {
+    retryTurn: async (target: unknown) => { retried = target; },
+    forkAssistant: async (target: unknown) => { forked = target; return "CHILD_FORK_1"; },
+  });
+  Object.assign(f.provider as unknown as Record<string, unknown>, {
+    switchSession: async (id: string) => { switchedTo = id; },
+    refreshSessions: async () => {},
+  });
+
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({
+    type: "retryTurn", sessionId: "A", viewGen: f.state.switchTicket, rowId: 12, entityId: "a12", requestId: "rt-1",
+  });
+  assert.deepEqual(retried, { rowId: 12, entityId: "a12" });
+  assert.deepEqual(
+    f.posted.find(msg => msg.type === "turn_action_complete"),
+    { type: "turn_action_complete", action: "retryTurn", requestId: "rt-1" },
+  );
+
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({
+    type: "forkAssistant", sessionId: "A", viewGen: f.state.switchTicket, rowId: 12, entityId: "a12", requestId: "fk-1",
+  });
+  assert.deepEqual(forked, { rowId: 12, entityId: "a12" });
+  assert.equal(switchedTo, "CHILD_FORK_1");
+  assert.deepEqual(
+    f.posted.find(msg => msg.type === "turn_action_complete"),
+    { type: "turn_action_complete", action: "forkAssistant", requestId: "fk-1" },
+  );
+
+  f.posted.length = 0;
+  (f.provider as unknown as { contextViewReady: boolean }).contextViewReady = true;
+  f.provider.openFind();
+  await Promise.resolve();
+  assert.equal(f.posted.some(msg => msg.type === "openFind"), true);
+
+  const win = testWindow as unknown as Record<string, unknown>;
+  const ws = workspace as unknown as Record<string, unknown>;
+  const prevEditor = win.activeTextEditor;
+  const prevShow = win.showTextDocument;
+  const prevOpen = ws.openTextDocument;
+  t.after(() => {
+    win.activeTextEditor = prevEditor;
+    win.showTextDocument = prevShow;
+    ws.openTextDocument = prevOpen;
+  });
+
+  const edits: string[] = [];
+  let revealed = false;
+  win.activeTextEditor = {
+    document: { isClosed: false, uri: { scheme: "file" } },
+    selection: { start: 0, end: 0 },
+    selections: [{ start: 0, end: 0 }],
+    async edit(cb: (b: { replace: (_sel: unknown, val: string) => void }) => void) {
+      cb({ replace: (_sel, val) => edits.push(val) });
+      return true;
+    },
+    revealRange() { revealed = true; },
+  };
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({ type: "insertCode", text: "const x = 1;", codeLanguage: "ts" });
+  assert.deepEqual(edits, ["const x = 1;"]);
+  assert.equal(revealed, true);
+  assert.equal(f.posted.some(msg => msg.type === "toast" && msg.text === "已插入到编辑器"), true);
+
+  let openedOptions: Record<string, unknown> | undefined;
+  let shownDoc: unknown;
+  win.activeTextEditor = {
+    document: { isClosed: false, uri: { scheme: "vscode-scm" } },
+    selection: { start: 0, end: 0 },
+    selections: [{ start: 0, end: 0 }],
+    async edit() { throw new Error("should not edit scm input"); },
+  };
+  ws.openTextDocument = async (opts: Record<string, unknown>) => { openedOptions = opts; return { uri: "untitled:1" }; };
+  win.showTextDocument = async (doc: unknown) => { shownDoc = doc; };
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({ type: "insertCode", text: "print(1)", codeLanguage: "py" });
+  assert.deepEqual(openedOptions, { content: "print(1)", language: "python" });
+  assert.deepEqual(shownDoc, { uri: "untitled:1" });
+  assert.equal(f.posted.some(msg => msg.type === "toast" && msg.text === "已在新标签页打开代码"), true);
+});
+
+test("model abbreviations save per-model and wildcard entries and support unregistered fallback migration", async (t) => {
+  const store = new Map<string, unknown>();
+  const globalState = {
+    get: <T>(key: string) => store.get(key) as T | undefined,
+    update: async (key: string, value: unknown) => {
+      if (value === undefined) store.delete(key);
+      else store.set(key, value);
+    },
+  };
+  const provider = new ZCodeViewProvider({
+    extensionUri: "file:///unused",
+    extensionPath: "/unused",
+    subscriptions: [],
+    globalState,
+    workspaceState: { get: () => undefined, update: async () => {} },
+  } as unknown as vscode.ExtensionContext);
+  t.after(() => provider.dispose());
+  const posted: Array<{ type: string; [key: string]: unknown }> = [];
+  const state = provider as unknown as {
+    post: (msg: { type: string }) => void;
+    onWebviewMessage: (msg: unknown) => Promise<void>;
+  };
+  state.post = msg => posted.push(msg);
+
+  // Unregistered configuration fallback before Window Reload.
+  const origGetConfig = workspace.getConfiguration;
+  (workspace as unknown as { getConfiguration: () => unknown }).getConfiguration = () => {
+    const cfg = origGetConfig();
+    return {
+      ...cfg,
+      update: async () => {
+        throw new Error("Unable to write to User Settings because zcode.modelAbbreviations is not a registered configuration.");
+      },
+    };
+  };
+  t.after(() => { (workspace as unknown as { getConfiguration: typeof origGetConfig }).getConfiguration = origGetConfig; });
+
+  await state.onWebviewMessage({ type: "setModelAbbreviation", abbreviationKey: "*", abbreviation: "模型: {initial}" });
+  await state.onWebviewMessage({ type: "setModelAbbreviation", abbreviationKey: "GLM-5.4", abbreviation: "G5.4" });
+  assert.deepEqual(store.get("pendingSetting:modelAbbreviations"), { "*": "模型: {initial}", "GLM-5.4": "G5.4" });
+  assert.deepEqual(
+    posted.filter(m => m.type === "model_abbreviations").at(-1)?.abbreviations,
+    { "*": "模型: {initial}", "GLM-5.4": "G5.4" },
+  );
+
+  // Once VS Code reloads and registers zcode.modelAbbreviations, migrate into User Settings.
+  (workspace as unknown as { getConfiguration: typeof origGetConfig }).getConfiguration = origGetConfig;
+  setConfigInspection("modelAbbreviations", { defaultValue: {} });
+  await provider.flushPendingBooleanSettings();
+  assert.equal(store.has("pendingSetting:modelAbbreviations"), false, "pending modelAbbreviations fallback was not cleared");
+  assert.deepEqual(
+    workspace.getConfiguration().get("modelAbbreviations", {}),
+    { "*": "模型: {initial}", "GLM-5.4": "G5.4" },
+  );
+
+  // Clearing a single entry removes only that entry while keeping the wildcard template.
+  posted.length = 0;
+  await state.onWebviewMessage({ type: "setModelAbbreviation", abbreviationKey: "glm-5.4", abbreviation: "   " });
+  assert.deepEqual(workspace.getConfiguration().get("modelAbbreviations", {}), { "*": "模型: {initial}" });
+  assert.deepEqual(posted.at(-1), { type: "model_abbreviations", abbreviations: { "*": "模型: {initial}" } });
+
+  // External config change notifies the webview.
+  posted.length = 0;
+  await workspace.getConfiguration().update("modelAbbreviations", { "deepseek-v4.1-flash": "DS" }, 1);
+  provider.handleModelAbbreviationsConfigChange();
+  assert.deepEqual(posted.at(-1), { type: "model_abbreviations", abbreviations: { "deepseek-v4.1-flash": "DS" } });
+
+  // Concurrent setModelAbbreviation calls are serialized so neither update overwrites the other.
+  const baseGetConfig = workspace.getConfiguration;
+  (workspace as unknown as { getConfiguration: () => unknown }).getConfiguration = () => {
+    const cfg = baseGetConfig();
+    return {
+      ...cfg,
+      update: async (key: string, value: unknown, target: number) => {
+        await new Promise(resolve => setTimeout(resolve, 15));
+        await cfg.update(key, value, target);
+      },
+    };
+  };
+  await Promise.all([
+    state.onWebviewMessage({ type: "setModelAbbreviation", abbreviationKey: "GLM-5.4", abbreviation: "G5" }),
+    state.onWebviewMessage({ type: "setModelAbbreviation", abbreviationKey: "*", abbreviation: "model: {abbr}" }),
+  ]);
+  (workspace as unknown as { getConfiguration: typeof baseGetConfig }).getConfiguration = baseGetConfig;
+  assert.deepEqual(
+    workspace.getConfiguration().get("modelAbbreviations", {}),
+    { "deepseek-v4.1-flash": "DS", "GLM-5.4": "G5", "*": "model: {abbr}" },
+  );
+});
+
+test("insertCode falls back to untitled tab for zcode-diff and throwing editors, and bash output guards session/UNC paths", async (t) => {
+  const f = fixture();
+  const win = testWindow as unknown as Record<string, unknown>;
+  const ws = workspace as unknown as Record<string, unknown>;
+  const prevEditor = win.activeTextEditor;
+  const prevShow = win.showTextDocument;
+  const prevOpen = ws.openTextDocument;
+  t.after(() => {
+    win.activeTextEditor = prevEditor;
+    win.showTextDocument = prevShow;
+    ws.openTextDocument = prevOpen;
+  });
+
+  const opened: Array<Record<string, unknown>> = [];
+  ws.openTextDocument = async (opts: Record<string, unknown>) => { opened.push(opts); return { uri: `untitled:${opened.length}` }; };
+  win.showTextDocument = async () => {};
+
+  // zcode-diff virtual scheme must not be mutated; opens untitled tab instead.
+  win.activeTextEditor = {
+    document: { isClosed: false, uri: { scheme: "zcode-diff" } },
+    selection: { start: 0, end: 0 },
+    selections: [{ start: 0, end: 0 }],
+    async edit() { throw new Error("must not edit zcode-diff"); },
+  };
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({ type: "insertCode", text: "const a = 1;", codeLanguage: "ts" });
+  assert.equal(opened.length, 1);
+  assert.equal(f.posted.some(m => m.type === "toast" && m.text === "已在新标签页打开代码"), true);
+
+  // A throwing active editor falls back cleanly to untitled tab instead of failing.
+  win.activeTextEditor = {
+    document: { isClosed: false, uri: { scheme: "file" } },
+    selection: { start: 0, end: 0 },
+    selections: [{ start: 0, end: 0 }],
+    async edit() { throw new Error("editor disposed"); },
+  };
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({ type: "insertCode", text: "const b = 2;", codeLanguage: "js" });
+  assert.equal(opened.length, 2);
+  assert.equal(f.posted.some(m => m.type === "toast" && m.text === "已在新标签页打开代码"), true);
+
+  // Mismatched session on readBackgroundBashOutput still settles requestId with unavailable.
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({ type: "readBackgroundBashOutput", sessionId: "OTHER", workId: "w1", requestId: "req-1" });
+  assert.deepEqual(f.posted.at(-1), {
+    type: "background_bash_output",
+    sessionId: "OTHER",
+    workId: "w1",
+    requestId: "req-1",
+    result: { kind: "unavailable", workId: "w1" },
+  });
+
+  // UNC path from server is refused in openBackgroundBashOutputFile.
+  (f.state.client as unknown as { readBackgroundBashOutput: () => Promise<unknown> }).readBackgroundBashOutput = async () => ({
+    kind: "output", workId: "w2", status: "running", output: "hi", truncated: false, outputPath: "//evil-host/share/out.log",
+  });
+  f.posted.length = 0;
+  await f.state.onWebviewMessage({ type: "openBackgroundBashOutputFile", sessionId: "A", workId: "w2" });
+  assert.equal(f.posted.some(m => m.type === "toast" && m.text === "无法获取后台输出文件路径。"), true);
 });

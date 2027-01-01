@@ -43,6 +43,8 @@ import {
   createWireDecoder,
   readGitFiles,
   readFileRewindPreview,
+  normalizeApiRetry,
+  type ApiRetryState,
   type FileRewindPreview,
   type GitFileChange,
   type ConversationQueueItem,
@@ -91,6 +93,36 @@ export interface ZCodeRow {
   [key: string]: unknown;
 }
 
+export type BackgroundBashOutputStatus =
+  | "running"
+  | "completed"
+  | "failed"
+  | "timed_out"
+  | "cancelled"
+  | "spawn_error";
+
+export type BackgroundBashOutputResult =
+  | {
+      kind: "output";
+      workId: string;
+      status: BackgroundBashOutputStatus;
+      output: string;
+      truncated: boolean;
+      outputPath: string;
+    }
+  | {
+      kind: "unavailable" | "unsupported" | "read_failed";
+      workId: string;
+      code?: string;
+    };
+
+export type QuotaRefreshOutcome = {
+  ok: boolean;
+  hasQuota: boolean;
+  message?: string;
+  superseded?: boolean;
+};
+
 export interface SessionSummary {
   sessionId: string;
   title: string;
@@ -100,6 +132,7 @@ export interface SessionSummary {
   createdAt?: number;
   updatedAt?: number;
   archivedAt?: number;
+  pinned?: boolean;
   workspacePath?: string;
 }
 
@@ -2515,7 +2548,10 @@ export class ZCodeClient {
     const hasOutput = this.conversationRows.some(row => (!header || row.turnId === header.turnId) &&
       ((["assistantText", "reasoning"].includes(row.kind) && !!row.text) || row.kind === "toolCall"));
     const message = status === "running" && !hasOutput ? "等待模型响应…" : this.replica?.control?.lastError?.message;
-    const data = { sessionId: this.sessionId, status, message };
+    const apiRetry: ApiRetryState | null = status === "running"
+      ? normalizeApiRetry(this.replica?.control?.apiRetry)
+      : null;
+    const data = { sessionId: this.sessionId, status, message, ...(apiRetry ? { apiRetry } : {}) };
     const key = JSON.stringify(data);
     if (!force && key === this.projectionStatusKey) return;
     if (status === "error" && key !== this.projectionStatusKey) {
@@ -2778,6 +2814,26 @@ export class ZCodeClient {
     }
   }
 
+  async readBackgroundBashOutput(workId: string): Promise<BackgroundBashOutputResult> {
+    const sessionId = this.sessionId;
+    if (!sessionId || !workId) return { kind: "unavailable", workId };
+    try {
+      const raw = await this.sendRequest(
+        "v4/conversation/backgroundBashOutput",
+        { sessionId, workId },
+        10_000,
+      );
+      return normalizeBackgroundBashOutput(raw, workId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/ZCode error -32601:|method not found|unsupported/i.test(message)) {
+        return { kind: "unsupported", workId };
+      }
+      logWarn("v4/conversation/backgroundBashOutput failed", error);
+      return { kind: "read_failed", workId };
+    }
+  }
+
   private resetResyncRetry(): void {
     if (this.resyncRetryTimer) clearTimeout(this.resyncRetryTimer);
     this.resyncRetryTimer = null;
@@ -2833,7 +2889,7 @@ export class ZCodeClient {
   }
 
   private publishConversation(): void {
-    const view = buildConversationView(this.conversationRows);
+    const view = buildConversationView(this.conversationRows, this.replica?.forkAllowed ?? true);
     const key = JSON.stringify(view);
     if (key === this.conversationViewKey) return;
     this.conversationViewKey = key;
@@ -3001,70 +3057,101 @@ export class ZCodeClient {
     }
   }
 
-  refreshQuotaNow(): void {
-    if (this.quotaStarted && this.viewVisible) void this.refreshPlanQuota();
+  private manualQuotaInFlight = 0;
+
+  refreshQuotaNow(opts?: { manual?: boolean }): Promise<QuotaRefreshOutcome> {
+    if (this.disposed) return Promise.resolve({ ok: false, hasQuota: this.lastQuota.length > 0, superseded: true });
+    if (!opts?.manual && (!this.quotaStarted || !this.viewVisible || this.manualQuotaInFlight > 0)) {
+      return Promise.resolve({ ok: true, hasQuota: this.lastQuota.length > 0, superseded: true });
+    }
+    return this.refreshPlanQuota(opts?.manual === true);
   }
 
-  private async refreshPlanQuota(): Promise<void> {
-    if (this.disposed || !this.viewVisible) return;
+  private async refreshPlanQuota(manual = false): Promise<QuotaRefreshOutcome> {
+    if (this.disposed || (!manual && !this.viewVisible)) {
+      return { ok: false, hasQuota: this.lastQuota.length > 0, superseded: true };
+    }
+    if (manual) this.manualQuotaInFlight++;
     const startPlanAccess = this.opts.startPlanAccess?.();
     const request = ++this.quotaRequest;
     const isCurrent = this.sessionScope();
     const model = this.sessionModel;
     const isModelCurrent = () => this.sessionModel?.providerId === model?.providerId
       && this.sessionModel?.modelId === model?.modelId;
-    if (model?.providerId && this.opts.fetchProviderQuota) {
-      try {
-        const quota = await this.opts.fetchProviderQuota(model.providerId);
-        if (!this.viewVisible || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) return;
-        if (quota?.length) {
-          this.lastQuota = quota;
-          this.lastQuotaProviderId = model.providerId;
-          this.publishUsage();
-          return;
+    const staleOutcome = (): QuotaRefreshOutcome => ({
+      ok: false,
+      hasQuota: this.lastQuota.length > 0,
+      superseded: true,
+    });
+    try {
+      let providerError: unknown;
+      if (model?.providerId && this.opts.fetchProviderQuota) {
+        try {
+          const quota = await this.opts.fetchProviderQuota(model.providerId);
+          if ((!manual && !this.viewVisible) || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) {
+            return staleOutcome();
+          }
+          if (quota?.length) {
+            this.lastQuota = quota;
+            this.lastQuotaProviderId = model.providerId;
+            this.publishUsage();
+            return { ok: true, hasQuota: true };
+          }
+        } catch (e) {
+          providerError = e;
+          logWarn("Provider quota adapter unavailable; falling back to ZCode quota", e);
         }
-      } catch (e) {
-        logWarn("Provider quota adapter unavailable; falling back to ZCode quota", e);
+        if ((!manual && !this.viewVisible) || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) {
+          return staleOutcome();
+        }
       }
-      if (!this.viewVisible || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) return;
-    }
-    let plan = this.opts.readQuotaPlan ? this.opts.readQuotaPlan() : readPlanSelection();
-    if (model && isStartPlanProvider(model.providerId)) {
-      const family = model.providerId.includes("bigmodel") ? "bigmodel" : model.providerId.includes("zai") ? "zai" : null;
-      plan = family ? { family, kind: "start-plan", providerId: model.providerId } : null;
-    } else if (model && isAccountPlanProvider(model.providerId) && model.providerId.includes("individual-coding-plan") ||
-        (!plan && model?.providerId.endsWith("-coding-plan") && this.reusableRuntime(model)?.source === "desktop-personal-oauth")) {
-      const family = model.providerId.includes("bigmodel") ? "bigmodel" : model.providerId.includes("zai") ? "zai" : null;
-      plan = family ? { family, kind: "individual-coding-plan", providerId: model.providerId } : null;
-    } else if (model && isAccountPlanProvider(model.providerId) && model.providerId.includes("team-coding-plan") &&
-        (plan?.kind !== "team-coding-plan" || !model.providerId.includes(plan.family))) {
-      plan = null;
-    }
-    if (!plan) {
-      if (this.lastQuota.length > 0 || this.lastPlanQuota.length > 0) {
-        this.lastPlanQuota = [];
-        this.lastQuota = [];
+      let plan = this.opts.readQuotaPlan ? this.opts.readQuotaPlan() : readPlanSelection();
+      if (model && isStartPlanProvider(model.providerId)) {
+        const family = model.providerId.includes("bigmodel") ? "bigmodel" : model.providerId.includes("zai") ? "zai" : null;
+        plan = family ? { family, kind: "start-plan", providerId: model.providerId } : null;
+      } else if (model && isAccountPlanProvider(model.providerId) && model.providerId.includes("individual-coding-plan") ||
+          (!plan && model?.providerId.endsWith("-coding-plan") && this.reusableRuntime(model)?.source === "desktop-personal-oauth")) {
+        const family = model.providerId.includes("bigmodel") ? "bigmodel" : model.providerId.includes("zai") ? "zai" : null;
+        plan = family ? { family, kind: "individual-coding-plan", providerId: model.providerId } : null;
+      } else if (model && isAccountPlanProvider(model.providerId) && model.providerId.includes("team-coding-plan") &&
+          (plan?.kind !== "team-coding-plan" || !model.providerId.includes(plan.family))) {
+        plan = null;
+      }
+      if (!plan) {
+        if (this.lastQuota.length > 0 || this.lastPlanQuota.length > 0) {
+          this.lastPlanQuota = [];
+          this.lastQuota = [];
+          this.lastQuotaProviderId = undefined;
+          this.publishUsage();
+        }
+        if (providerError) return { ok: false, hasQuota: false, message: userFacingError(providerError) };
+        return { ok: true, hasQuota: false };
+      }
+      try {
+        const readPlan = this.opts.fetchPlanQuota ?? fetchPlanQuota;
+        const quota = await readPlan(plan, this.desktopAppVersion, startPlanAccess);
+        if ((!manual && !this.viewVisible) || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) {
+          return staleOutcome();
+        }
+        this.lastPlanQuota = quota;
+        this.lastQuota = quota;
         this.lastQuotaProviderId = undefined;
         this.publishUsage();
+        return { ok: true, hasQuota: quota.length > 0 };
+      } catch (e) {
+        logWarn("Plan quota refresh failed", e);
+        if ((!manual && !this.viewVisible) || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) {
+          return staleOutcome();
+        }
+        // A failed provider adapter must never leave its old balance in the panel.
+        // Reuse only the last known ZCode plan quota as the fallback.
+        this.lastQuota = this.lastPlanQuota;
+        this.lastQuotaProviderId = undefined;
+        this.publishUsage();
+        return { ok: false, hasQuota: this.lastQuota.length > 0, message: userFacingError(e) };
       }
-      return;
-    }
-    try {
-      const readPlan = this.opts.fetchPlanQuota ?? fetchPlanQuota;
-      const quota = await readPlan(plan, this.desktopAppVersion, startPlanAccess);
-      if (!this.viewVisible || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) return;
-      this.lastPlanQuota = quota;
-      this.lastQuota = quota;
-      this.lastQuotaProviderId = undefined;
-      this.publishUsage();
-    } catch (e) {
-      logWarn("Plan quota refresh failed", e);
-      if (!this.viewVisible || !isCurrent() || !isModelCurrent() || request !== this.quotaRequest) return;
-      // A failed provider adapter must never leave its old balance in the panel.
-      // Reuse only the last known ZCode plan quota as the fallback.
-      this.lastQuota = this.lastPlanQuota;
-      this.lastQuotaProviderId = undefined;
-      this.publishUsage();
+    } finally {
+      if (manual) this.manualQuotaInFlight = Math.max(0, this.manualQuotaInFlight - 1);
     }
   }
 
@@ -3810,6 +3897,31 @@ export class ZCodeClient {
 
   async sendQueuedNow(queueItemId: string): Promise<void> {
     await this.v4Cas("sendQueuedNow", { queueItemId });
+  }
+
+  async retryTurn(target: RowTarget): Promise<void> {
+    const isCurrent = this.sessionScope();
+    await this.requireAvailableSessionModel();
+    if (!isCurrent()) throw new LocalizedError("会话已切换，请在当前会话重新发送。");
+    this.releaseStopWait();
+    this.seenToolCallIds.clear();
+    const reply = await this.v4Cas("retryTurn", { target });
+    if (reply.status && reply.status !== "accepted" && reply.status !== "duplicate") {
+      throw new Error(reply.message || reply.reasonCode || reply.status);
+    }
+  }
+
+  async forkAssistant(target: RowTarget): Promise<string> {
+    const reply = await this.v4Cas("forkAssistant", { target });
+    if (reply.status && reply.status !== "accepted" && reply.status !== "duplicate") {
+      throw new Error(reply.message || reply.reasonCode || reply.status);
+    }
+    const body = reply.result as { type?: string; sessionId?: string } | undefined;
+    const childSessionId = typeof body?.sessionId === "string" && body.sessionId.trim() ? body.sessionId.trim() : "";
+    if (!childSessionId) {
+      throw new LocalizedError("分叉会话未返回新会话，请稍后重试。");
+    }
+    return childSessionId;
   }
 
   private async v4Cas(
@@ -5439,4 +5551,43 @@ function permissionDecisionFromOption(
     return option?.response ?? { decision: "allow", reason: "Approved for this project" };
   }
   return { decision: "deny", reason: "Denied" };
+}
+
+const BACKGROUND_BASH_STATUSES: ReadonlySet<string> = new Set([
+  "running",
+  "completed",
+  "failed",
+  "timed_out",
+  "cancelled",
+  "spawn_error",
+]);
+
+export function normalizeBackgroundBashOutput(raw: unknown, fallbackWorkId: string): BackgroundBashOutputResult {
+  if (!raw || typeof raw !== "object") return { kind: "read_failed", workId: fallbackWorkId };
+  const record = raw as Record<string, unknown>;
+  const workId = typeof record.workId === "string" && record.workId ? record.workId : fallbackWorkId;
+  if (record.kind === "output") {
+    const status = typeof record.status === "string" && BACKGROUND_BASH_STATUSES.has(record.status)
+      ? (record.status as BackgroundBashOutputStatus)
+      : null;
+    if (!status || typeof record.output !== "string" || typeof record.outputPath !== "string" || !record.outputPath) {
+      return { kind: "read_failed", workId };
+    }
+    return {
+      kind: "output",
+      workId,
+      status,
+      output: record.output,
+      truncated: record.truncated === true,
+      outputPath: record.outputPath,
+    };
+  }
+  if (record.kind === "unavailable" || record.kind === "unsupported" || record.kind === "read_failed") {
+    return {
+      kind: record.kind,
+      workId,
+      ...(typeof record.code === "string" && record.code ? { code: record.code } : {}),
+    };
+  }
+  return { kind: "read_failed", workId };
 }

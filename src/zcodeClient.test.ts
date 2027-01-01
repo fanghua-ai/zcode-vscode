@@ -3,7 +3,7 @@ import { ChildProcess } from "child_process";
 import test, { type TestContext } from "node:test";
 import * as fs from "fs";
 import * as path from "path";
-import { ZCodeClient, SendStatusUnknownError, isModelRegistryRejection, type ZCodeEvent, type ZCodeRequest, type HistoryItem, type PermissionRequest, type UserInputRequest, type SessionControls } from "./zcodeClient";
+import { ZCodeClient, SendStatusUnknownError, isModelRegistryRejection, normalizeBackgroundBashOutput, type ZCodeEvent, type ZCodeRequest, type HistoryItem, type PermissionRequest, type UserInputRequest, type SessionControls } from "./zcodeClient";
 import type { ResolvedRuntime } from "./desktop";
 import { ConversationReplica } from "./conversation";
 import { handoffScenario } from "./testSupport/handoffScenario";
@@ -3957,6 +3957,142 @@ test("context_usage carries cumulative cacheHitRate from snapshot or patch and i
   });
   const afterNullFresh = events.filter(event => event.type === "context_usage").at(-1)?.data as Record<string, unknown>;
   assert.equal("cacheHitRate" in afterNullFresh, false);
+
+  client.dispose();
+});
+
+test("publishProjectionStatus carries apiRetry while running and clears it on recovery or terminal phase", () => {
+  const { client, events, state } = fixture();
+  const s = state as unknown as {
+    sessionId: string | null;
+    replica: ConversationReplica | null;
+    publishProjectionStatus: (force?: boolean) => void;
+  };
+  s.sessionId = "S1";
+  const replica = new ConversationReplica("conversation/S1", "sub-1");
+  s.replica = replica;
+
+  replica.receive({
+    topic: "conversation/S1",
+    subscriptionId: "sub-1",
+    fromSeq: 0,
+    toSeq: 1,
+    payload: {
+      kind: "snapshot",
+      snapshot: {
+        logEpoch: "e1",
+        seq: 1,
+        control: { phase: "running", apiRetry: { attempt: 3, maxAttempts: 11, nextRetryAt: 9999, reasonCode: "429" } },
+        rows: { window: [] },
+      },
+    },
+  });
+  s.publishProjectionStatus();
+  const retrying = events.filter(e => e.type === "status").at(-1)?.data as Record<string, unknown>;
+  assert.equal(retrying.status, "running");
+  assert.deepEqual(retrying.apiRetry, { attempt: 3, maxAttempts: 11, nextRetryAt: 9999, reasonCode: "429" });
+
+  replica.receive({
+    topic: "conversation/S1",
+    subscriptionId: "sub-1",
+    fromSeq: 1,
+    toSeq: 2,
+    payload: {
+      kind: "deltas",
+      deltas: [{ op: "state.updated", patch: { control: { phase: "running", apiRetry: null } } }],
+    },
+  });
+  s.publishProjectionStatus();
+  const recovered = events.filter(e => e.type === "status").at(-1)?.data as Record<string, unknown>;
+  assert.equal(recovered.status, "running");
+  assert.equal("apiRetry" in recovered, false);
+
+  client.dispose();
+});
+
+test("readBackgroundBashOutput normalizes output, error kinds, and older CLI -32601 fallback", async () => {
+  assert.deepEqual(
+    normalizeBackgroundBashOutput({
+      kind: "output", workId: "w1", status: "running", output: "hello", truncated: false, outputPath: "/tmp/out.log",
+    }, "w1"),
+    { kind: "output", workId: "w1", status: "running", output: "hello", truncated: false, outputPath: "/tmp/out.log" },
+  );
+  assert.deepEqual(normalizeBackgroundBashOutput({ kind: "unavailable", workId: "w1" }, "w1"), { kind: "unavailable", workId: "w1" });
+  assert.deepEqual(normalizeBackgroundBashOutput({ kind: "output", workId: "w1", status: "bogus" }, "w1"), { kind: "read_failed", workId: "w1" });
+
+  const { client, state } = fixture();
+  const s = state as unknown as {
+    sessionId: string | null;
+    sendRequest: (method: string, params: unknown, timeoutMs?: number) => Promise<unknown>;
+  };
+  s.sessionId = "S1";
+  let lastReq: { method: string; params: unknown } | undefined;
+  s.sendRequest = async (method, params) => {
+    lastReq = { method, params };
+    return { kind: "output", workId: "bash-7", status: "completed", output: "done\n", truncated: true, outputPath: "/tmp/bash-7.log" };
+  };
+  const ok = await client.readBackgroundBashOutput("bash-7");
+  assert.deepEqual(lastReq, { method: "v4/conversation/backgroundBashOutput", params: { sessionId: "S1", workId: "bash-7" } });
+  assert.equal(ok.kind, "output");
+  assert.equal(ok.kind === "output" && ok.outputPath, "/tmp/bash-7.log");
+
+  s.sendRequest = async () => { throw new Error("ZCode error -32601: Method not found"); };
+  assert.deepEqual(await client.readBackgroundBashOutput("bash-7"), { kind: "unsupported", workId: "bash-7" });
+
+  client.dispose();
+});
+
+test("refreshQuotaNow manual mode returns structured outcome for success, empty plan, and failure", async () => {
+  let quotaMode: "ok" | "empty" | "fail" = "ok";
+  const client = new ZCodeClient({
+    binaryPath: "/tmp/zcode",
+    workspacePath: "/tmp/ws",
+    onEvent() {},
+    readQuotaPlan: () => quotaMode === "empty" ? null : { family: "bigmodel", kind: "individual-coding-plan", providerId: "account:bigmodel-individual-coding-plan" },
+    fetchPlanQuota: async () => {
+      if (quotaMode === "fail") throw new Error("network down");
+      return [{ label: "5 小时", usedPercent: 20, remainingPercent: 80 }];
+    },
+  });
+  const ok = await client.refreshQuotaNow({ manual: true });
+  assert.deepEqual(ok, { ok: true, hasQuota: true });
+  quotaMode = "empty";
+  assert.deepEqual(await client.refreshQuotaNow({ manual: true }), { ok: true, hasQuota: false });
+  quotaMode = "fail";
+  const failed = await client.refreshQuotaNow({ manual: true });
+  assert.equal(failed.ok, false);
+  assert.match(failed.message ?? "", /network down/);
+  client.dispose();
+});
+
+test("retryTurn and forkAssistant dispatch authoritative v4Cas commands", async () => {
+  const { client, state } = fixture();
+  const s = state as unknown as {
+    sessionId: string | null;
+    requireAvailableSessionModel: () => Promise<void>;
+    v4Cas: (type: string, payload: Record<string, unknown>) => Promise<{ status?: string; reasonCode?: string; message?: string; result?: unknown }>;
+  };
+  s.sessionId = "S1";
+  s.requireAvailableSessionModel = async () => {};
+  const calls: Array<{ type: string; payload: Record<string, unknown> }> = [];
+  s.v4Cas = async (type, payload) => {
+    calls.push({ type, payload });
+    if (type === "forkAssistant") return { status: "accepted", result: { type: "forkAssistant", sessionId: "S_FORK_2" } };
+    return { status: "accepted" };
+  };
+
+  await client.retryTurn({ rowId: 9, entityId: "a9" });
+  assert.deepEqual(calls.at(-1), { type: "retryTurn", payload: { target: { rowId: 9, entityId: "a9" } } });
+
+  const childId = await client.forkAssistant({ rowId: 9, entityId: "a9" });
+  assert.equal(childId, "S_FORK_2");
+  assert.deepEqual(calls.at(-1), { type: "forkAssistant", payload: { target: { rowId: 9, entityId: "a9" } } });
+
+  s.v4Cas = async () => ({ status: "rejected", reasonCode: "guard.actionUnavailable" });
+  await assert.rejects(() => client.retryTurn({ rowId: 9, entityId: "a9" }), /actionUnavailable/);
+
+  s.v4Cas = async () => ({ status: "accepted", result: {} });
+  await assert.rejects(() => client.forkAssistant({ rowId: 9, entityId: "a9" }), /分叉会话未返回新会话/);
 
   client.dispose();
 });

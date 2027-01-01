@@ -374,18 +374,18 @@ test("Windows legacy workspace keys keep title and flags when synchronized for d
   db.prepare("INSERT INTO tasks (workspace_key, task_id, title, title_overridden, archived, pinned, mode, updated_at) VALUES (?, 'old', 'My title', 1, 1, 1, 'plan', 10)").run(oldPath);
   assert.deepEqual(listWorkspacePathVariants(canonical), [canonical, oldPath]);
   assert.deepEqual(loadOverriddenTitles(canonical), { old: "My title" });
-  assert.deepEqual(loadTaskFlags(canonical), { archived: ["old"], deleted: [] });
+  assert.deepEqual(loadTaskFlags(canonical), { archived: ["old"], deleted: [], pinned: [] });
   assert.ok(upsertDesktopTask({workspacePath: canonical, sessionId: "old", title: "Generated"}));
   const row = db.prepare("SELECT * FROM tasks WHERE workspace_key=? AND task_id='old'").get(oldPath);
   assert.equal(row.title, "My title"); assert.equal(row.archived, 1); assert.equal(row.pinned, 1); assert.equal(row.mode, "plan");
   assert.equal(db.prepare("SELECT count(*) AS n FROM tasks WHERE task_id='old'").get().n, 1);
   setTaskArchived(canonical, "old", false);
-  assert.deepEqual(loadTaskFlags(oldPath), { archived: [], deleted: [] });
+  assert.deepEqual(loadTaskFlags(oldPath), { archived: [], deleted: [], pinned: ["old"] });
   assert.ok(upsertDesktopTask({workspacePath: canonical, sessionId: "old", title: "Renamed", overrideTitle: true}));
   assert.equal(db.prepare("SELECT title FROM tasks WHERE workspace_key=? AND task_id='old'").get(oldPath).title, "Renamed");
   setTaskArchived(canonical, "old", true);
   setTaskDeleted(canonical, "old");
-  assert.deepEqual(loadTaskFlags(oldPath), { archived: [], deleted: ["old"] });
+  assert.deepEqual(loadTaskFlags(oldPath), { archived: [], deleted: ["old"], pinned: [] });
   assert.ok(upsertDesktopTask({workspacePath: canonical, sessionId: "old", title: "Generated"}));
   assert.equal(db.prepare("SELECT deleted FROM tasks WHERE workspace_key=? AND task_id='old'").get(oldPath).deleted, 1);
 });
@@ -406,7 +406,7 @@ test("Windows workspace variants include CLI-only paths and exclude other direct
 test("Linux desktop flags remain isolated between case-distinct directories", { skip: process.platform === "win32" }, t => {
   const { db } = fixture(t);
   db.exec("INSERT INTO tasks (workspace_key, task_id, deleted) VALUES ('/project/A', 'upper', 1), ('/project/a', 'lower', 1)");
-  assert.deepEqual(loadTaskFlags("/project/A"), { archived: [], deleted: ["upper"] });
+  assert.deepEqual(loadTaskFlags("/project/A"), { archived: [], deleted: ["upper"], pinned: [] });
   assert.deepEqual(listWorkspacePathVariants("/project/A"), ["/project/A"]);
 });
 

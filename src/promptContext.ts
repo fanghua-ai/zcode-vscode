@@ -55,7 +55,12 @@ export function chipLabel(chip: ContextChip): string {
   return chip.isDirectory ? `${name}/` : name;
 }
 
-export function chipTitle(chip: ContextChip): string {
+export function chipTitle(
+  chip: ContextChip,
+  localize?: (key: string, values?: Record<number, string | number>) => string
+): string {
+  const fmt = (key: string, value: string) =>
+    localize ? localize(key, { 0: value }) : key.replace("{0}", value);
   if (chip.selectionStart && chip.selectionEnd) {
     const range =
       chip.selectionStart === chip.selectionEnd
@@ -63,10 +68,10 @@ export function chipTitle(chip: ContextChip): string {
         : `L${chip.selectionStart}-L${chip.selectionEnd}`;
     return `${chip.relPath} (${range})`;
   }
-  if (chip.hidden) return `已对模型隐藏 · 点击重新附带：${chip.relPath}`;
+  if (chip.hidden) return fmt("已对模型隐藏 · 点击重新附带：{0}", chip.relPath);
   if (chip.isDirectory) return chip.relPath === "." || chip.relPath === "" ? chipName(chip) : chip.relPath;
   return chip.implicit
-    ? `当前打开的文件（点击可对模型隐藏）：${chip.relPath}`
+    ? fmt("当前打开的文件（点击可对模型隐藏）：{0}", chip.relPath)
     : chip.relPath;
 }
 

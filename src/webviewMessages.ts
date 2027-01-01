@@ -21,15 +21,16 @@ type Kind = "string" | "longString" | "path" | "dataUrl" | "number" | "boolean" 
 
 export const KNOWN_WEBVIEW_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   "archiveSession", "attachFileUris", "copy", "copyDiagnostics", "copyLog", "deleteSession", "editLast",
-  "fileReferenceDetails", "historyRenderTiming", "insert", "installMathFonts", "listSessions", "loadFileChanges",
-  "loadOlder", "loadPreviewFiles", "loadSubagentDetails", "loadThrough", "newSession", "openCommunity", "openDiff",
-  "openFile", "openGitDiff", "openMarkdownFile", "openRecoverySettings", "openWorkspacePathSettings", "permissionAnswer",
-  "promptDesktopPluginSkill",
-  "pickAttachments", "previewImage", "queueDelete", "queueEdit", "queueReorder", "queueSendNow",
-  "ready", "refreshReferenceCatalog", "renameSession", "responsePainted", "retry", "retryLast", "rewindFile", "rewindFiles",
-  "searchWorkspaceFiles", "selectModel", "send", "setChrome", "setDesktopPlugins", "setLanguage", "setMode", "setModelInitialsOnly",
-  "setNewSessionDefaults", "setShowTurnSpeed", "setThoughtLevel", "showLog", "stop", "stopBackgroundActivity", "switchSession",
-  "thumbnailImage", "unarchiveSession", "uploadImage", "userInputAnswer",
+  "fileReferenceDetails", "forkAssistant", "historyRenderTiming", "insert", "insertCode", "installMathFonts",
+  "listSessions", "loadFileChanges", "loadOlder", "loadPreviewFiles", "loadSubagentDetails", "loadThrough",
+  "newSession", "openBackgroundBashOutputFile", "openCommunity", "openDiff", "openFile", "openGitDiff",
+  "openMarkdownFile", "openRecoverySettings", "openWorkspacePathSettings", "permissionAnswer", "pinSession",
+  "promptDesktopPluginSkill", "pickAttachments", "previewImage", "queueDelete", "queueEdit", "queueReorder",
+  "queueSendNow", "readBackgroundBashOutput", "ready", "refreshQuota", "refreshReferenceCatalog", "renameSession",
+  "responsePainted", "retry", "retryLast", "retryTurn", "rewindFile", "rewindFiles", "searchWorkspaceFiles",
+  "selectModel", "send", "setChrome", "setDesktopPlugins", "setLanguage", "setMode", "setModelAbbreviation", "setModelInitialsOnly",
+  "setNewSessionDefaults", "setShowTurnSpeed", "setThoughtLevel", "showLog", "stop", "stopBackgroundActivity",
+  "switchSession", "thumbnailImage", "unarchiveSession", "unpinSession", "uploadImage", "userInputAnswer",
 ]);
 
 const FIELD_KINDS = {
@@ -39,8 +40,9 @@ const FIELD_KINDS = {
   historyTruncated: "boolean", historyVisible: "boolean", historyRenderSource: "string",
   historyRenderMode: "string", renderSource: "string", sentAt: "number", setting: "string",
   attachments: "attachments", imageId: "string", maxImages: "number", attachmentIndex: "number",
-  dataUrl: "dataUrl", uris: "fileUris", fileName: "string", language: "string", chrome: "settingsObject",
+  dataUrl: "dataUrl", uris: "fileUris", fileName: "string", language: "string", codeLanguage: "string", chrome: "settingsObject",
   defaults: "settingsObject", chromeKey: "string", enabled: "boolean", text: "longString",
+  abbreviationKey: "string", abbreviation: "string",
   workId: "string", sessionId: "string", parentToolCallId: "string", childSessionId: "string", providerId: "string", modelId: "string", restart: "boolean",
   includeArchived: "boolean", listVisible: "boolean", loadMore: "boolean", requestId: "string", actionRequestId: "string", optionId: "string",
   mode: "string", planMode: "boolean", recoveryText: "longString", thoughtLevel: "string",
@@ -176,6 +178,12 @@ const REQUIRED_FIELDS: Readonly<Record<string, readonly (keyof WebviewIn)[]>> = 
   uploadImage: ["dataUrl", "sessionId", "imageId"],
   loadSubagentDetails: ["sessionId", "parentToolCallId", "childSessionId"],
   stopBackgroundActivity: ["sessionId", "workId"],
+  readBackgroundBashOutput: ["sessionId", "workId"],
+  openBackgroundBashOutputFile: ["sessionId", "workId"],
+  retryTurn: ["sessionId", "rowId", "entityId"],
+  forkAssistant: ["sessionId", "rowId", "entityId"],
+  insertCode: ["text"],
+  setModelAbbreviation: ["abbreviationKey", "abbreviation"],
 };
 
 export type WebviewMessageRejection = { reason: "not-object" | "unknown-type" | "bad-field" | "missing-field"; field?: string };

@@ -193,3 +193,58 @@ test("model initials-only setting messages accept only boolean enabled flags", (
   assert.deepEqual(parseWebviewMessage({ type: "setModelInitialsOnly", enabled: "true" }),
     { ok: false, rejection: { reason: "bad-field", field: "enabled" } });
 });
+
+test("model abbreviation messages validate key and value", () => {
+  assert.deepEqual(
+    parseWebviewMessage({ type: "setModelAbbreviation", abbreviationKey: "*", abbreviation: "模型: {initial}" }),
+    { ok: true, message: { type: "setModelAbbreviation", abbreviationKey: "*", abbreviation: "模型: {initial}" } },
+  );
+  assert.deepEqual(
+    parseWebviewMessage({ type: "setModelAbbreviation", abbreviationKey: "GLM-5.4", abbreviation: "" }),
+    { ok: true, message: { type: "setModelAbbreviation", abbreviationKey: "GLM-5.4", abbreviation: "" } },
+  );
+  assert.deepEqual(
+    parseWebviewMessage({ type: "setModelAbbreviation", abbreviationKey: "GLM-5.4" }),
+    { ok: false, rejection: { reason: "missing-field", field: "abbreviation" } },
+  );
+  assert.deepEqual(
+    parseWebviewMessage({ type: "setModelAbbreviation", abbreviation: "G5" }),
+    { ok: false, rejection: { reason: "missing-field", field: "abbreviationKey" } },
+  );
+  assert.deepEqual(
+    parseWebviewMessage({ type: "setModelAbbreviation", abbreviationKey: 123, abbreviation: "G5" }),
+    { ok: false, rejection: { reason: "bad-field", field: "abbreviationKey" } },
+  );
+});
+
+test("background bash output, quota refresh, and session pin messages validate required fields", () => {
+  assert.deepEqual(parseWebviewMessage({ type: "readBackgroundBashOutput", sessionId: "S1", workId: "w1", requestId: "r1" }),
+    { ok: true, message: { type: "readBackgroundBashOutput", sessionId: "S1", workId: "w1", requestId: "r1" } });
+  assert.deepEqual(parseWebviewMessage({ type: "readBackgroundBashOutput", sessionId: "S1" }),
+    { ok: false, rejection: { reason: "missing-field", field: "workId" } });
+  assert.deepEqual(parseWebviewMessage({ type: "openBackgroundBashOutputFile", sessionId: "S1", workId: "w1" }),
+    { ok: true, message: { type: "openBackgroundBashOutputFile", sessionId: "S1", workId: "w1" } });
+  assert.deepEqual(parseWebviewMessage({ type: "openBackgroundBashOutputFile", workId: "w1" }),
+    { ok: false, rejection: { reason: "missing-field", field: "sessionId" } });
+  assert.deepEqual(parseWebviewMessage({ type: "refreshQuota", requestId: "q1" }),
+    { ok: true, message: { type: "refreshQuota", requestId: "q1" } });
+  assert.deepEqual(parseWebviewMessage({ type: "pinSession", sessionId: "S1", actionRequestId: "a1" }),
+    { ok: true, message: { type: "pinSession", sessionId: "S1", actionRequestId: "a1" } });
+  assert.deepEqual(parseWebviewMessage({ type: "unpinSession", sessionId: "S1", actionRequestId: "a2" }),
+    { ok: true, message: { type: "unpinSession", sessionId: "S1", actionRequestId: "a2" } });
+});
+
+test("retryTurn, forkAssistant, and insertCode validate required fields", () => {
+  assert.deepEqual(parseWebviewMessage({ type: "retryTurn", sessionId: "S1", rowId: 5, entityId: "a5", viewGen: 1, requestId: "r1" }),
+    { ok: true, message: { type: "retryTurn", sessionId: "S1", rowId: 5, entityId: "a5", viewGen: 1, requestId: "r1" } });
+  assert.deepEqual(parseWebviewMessage({ type: "retryTurn", sessionId: "S1", rowId: 5 }),
+    { ok: false, rejection: { reason: "missing-field", field: "entityId" } });
+  assert.deepEqual(parseWebviewMessage({ type: "forkAssistant", sessionId: "S1", rowId: 5, entityId: "a5" }),
+    { ok: true, message: { type: "forkAssistant", sessionId: "S1", rowId: 5, entityId: "a5" } });
+  assert.deepEqual(parseWebviewMessage({ type: "forkAssistant", sessionId: "S1", entityId: "a5" }),
+    { ok: false, rejection: { reason: "missing-field", field: "rowId" } });
+  assert.deepEqual(parseWebviewMessage({ type: "insertCode", text: "const x = 1;", codeLanguage: "ts" }),
+    { ok: true, message: { type: "insertCode", text: "const x = 1;", codeLanguage: "ts" } });
+  assert.deepEqual(parseWebviewMessage({ type: "insertCode" }),
+    { ok: false, rejection: { reason: "missing-field", field: "text" } });
+});
